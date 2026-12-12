@@ -851,7 +851,7 @@ static void save_backup_one(const char *dir, const char *backup_dir, const char 
     /* Live file and backup are both good now, so a legacy .new sidecar can only
      * ever be used to restore data older than either of them. Left in place it
      * would be promoted the day both copies break, bringing back a save (and
-     * its choices) from whichever old build wrote it. No current build writes
+     * its choices) from whichever old build wrote it. Only 1.11 and earlier wrote
      * .new, so this runs once per leftover. */
     if (file_size(sidecar) >= 0) {
         if (remove(sidecar) == 0) l_info("SAVEGUARD: removed stale legacy sidecar %s", sidecar);
