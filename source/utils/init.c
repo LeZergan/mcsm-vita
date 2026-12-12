@@ -22,6 +22,7 @@
 #include <reimpl/controls.h>
 
 #include <string.h>
+#include <strings.h>
 #include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -322,6 +323,7 @@ static void ensure_all_chapter_descriptors(void) {
  *    slot, options) and user.prop (account/user prefs) under Temp/ --
  *    the location the whole save system now uses. */
 static int save_name_is_backed_up(const char *name);
+static long long save_min_size(const char *name);
 
 /* Only an explicit rollback file proves that a missing destination was
  * being replaced. Orphan backups alone could belong to a deleted slot. */
@@ -357,7 +359,8 @@ static void scan_save_repairs(const char *dir, int migrate) {
             if ((size_t)snprintf(src, sizeof(src), "%s%s", dir, name) >= sizeof(src) ||
                 (size_t)snprintf(dst, sizeof(dst), DATA_PATH "Temp/%s", name) >= sizeof(dst)) continue;
             struct stat st;
-            if (stat(src, &st) || !S_ISREG(st.st_mode) || st.st_size <= 0) continue;
+            if (stat(src, &st) || !S_ISREG(st.st_mode) ||
+                st.st_size < save_min_size(name)) continue;
             if (stat(dst, &st) == 0 || errno != ENOENT) continue;
             if (rename(src, dst)) l_warn("SAVEMIGRATE: kept %s after failed move", src);
             continue;
@@ -367,11 +370,14 @@ static void scan_save_repairs(const char *dir, int migrate) {
         size_t len = strlen(prev) - (sizeof(suffix) - 1);
         memcpy(live, prev, len);
         live[len] = 0;
+        const char *base = live + strlen(dir);
+        if (!save_name_is_backed_up(base) && strcasecmp(base, "choice.prop")) continue;
+        long long minimum = save_min_size(base);
         struct stat st;
         if (!stat(live, &st)) {
-            if (S_ISREG(st.st_mode) && st.st_size > 0) {
+            if (S_ISREG(st.st_mode) && st.st_size >= minimum) {
                 if (remove(prev)) l_warn("SAVEGUARD: cannot retire %s", prev);
-            } else if (S_ISREG(st.st_mode) && file_size(prev) > 0) {
+            } else if (S_ISREG(st.st_mode) && file_size(prev) >= minimum) {
                 /* Preserve both if the live entry cannot safely be moved. */
                 char empty[544];
                 snprintf(empty, sizeof(empty), "%s.mcsm-empty", live);
@@ -380,7 +386,7 @@ static void scan_save_repairs(const char *dir, int migrate) {
                     else remove(empty);
                 }
             }
-        } else if (errno == ENOENT && rename(prev, live) != 0) {
+        } else if (errno == ENOENT && file_size(prev) >= minimum && rename(prev, live) != 0) {
             l_warn("SAVEGUARD: could not recover %s, kept %s", live, prev);
         }
     }
@@ -757,10 +763,10 @@ static int save_name_is_backed_up(const char *name) {
         { ".bundle", 7 }, { ".estore", 7 }, { ".epage", 6 }, { ".prop", 5 },
     };
     for (int i = 0; i < (int)(sizeof(exts) / sizeof(exts[0])); ++i) {
-        if (n > exts[i].len && strcmp(name + n - exts[i].len, exts[i].ext) == 0) {
+        if (n > exts[i].len && strcasecmp(name + n - exts[i].len, exts[i].ext) == 0) {
             /* choice.prop is the shipped read-only crowd dataset, not player data:
              * 114KB duplicated every boot for a file the game never writes. */
-            return strcmp(name, "choice.prop") != 0;
+            return strcasecmp(name, "choice.prop") != 0;
         }
     }
     return 0;
@@ -772,7 +778,7 @@ static int save_name_is_backed_up(const char *name) {
  * gets the one corruption signal that cannot be argued with, zero bytes. */
 static long long save_min_size(const char *name) {
     const size_t n = strlen(name);
-    if (n > 7 && strcmp(name + n - 7, ".bundle") == 0) {
+    if (n > 7 && strcasecmp(name + n - 7, ".bundle") == 0) {
         return 40;
     }
     return 1;
@@ -831,7 +837,7 @@ static void save_backup_one(const char *dir, const char *backup_dir, const char 
     }
 }
 
-#define SAVE_NAME_MAX 128
+#define SAVE_NAME_MAX 256
 
 void mcsm_save_backup_pass(void) {
     static const char *const kDir    = DATA_PATH "Temp/";
@@ -875,7 +881,8 @@ void mcsm_save_backup_pass(void) {
         }
         char probe[512];
         sceClibSnprintf(probe, sizeof(probe), "%s%s", kDir, e->d_name);
-        if (is_dir(probe)) {
+        struct stat st;
+        if (stat(probe, &st) != 0 || !S_ISREG(st.st_mode)) {
             continue;
         }
         if ((size_t)considered == capacity) {
