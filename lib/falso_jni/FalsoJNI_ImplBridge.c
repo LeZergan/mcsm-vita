@@ -24,7 +24,9 @@
 #include "converter.h"
 
 jfieldID getFieldIdByName(const char* name) {
-    for (int i = 0; i < nameToFieldId_size() / sizeof(NameToFieldID); i++) {
+    if (!name) return NULL;
+    const size_t count = nameToFieldId_size() / sizeof(NameToFieldID);
+    for (size_t i = 0; i < count; ++i) {
         if (strcmp(name, nameToFieldId[i].name) == 0) {
             return (jfieldID) nameToFieldId[i].id;
         }
@@ -158,133 +160,116 @@ void setDoubleFieldValueById(jfieldID id, jdouble value) {
 
 jmethodID getMethodIdByName(const char* name) {
     if (!name) return NULL;
+    static const NameToMethodID *cache[256];
+    uint32_t hash = 2166136261u;
+    for (const unsigned char *p = (const unsigned char *)name; *p; ++p)
+        hash = (hash ^ *p) * 16777619u;
+    const unsigned slot = hash & 255u;
+    const NameToMethodID *hit = __atomic_load_n(&cache[slot], __ATOMIC_RELAXED);
+    if (hit && !strcmp(name, hit->name)) return (jmethodID)(intptr_t)hit->id;
     const size_t count = nameToMethodId_size() / sizeof(NameToMethodID);
     for (size_t i = 0; i < count; ++i) {
         if (strcmp(name, nameToMethodId[i].name) == 0) {
-            return (jmethodID) nameToMethodId[i].id;
+            __atomic_store_n(&cache[slot], &nameToMethodId[i], __ATOMIC_RELAXED);
+            return (jmethodID)(intptr_t)nameToMethodId[i].id;
         }
     }
     return NULL;
 }
 
-jobject methodObjectCall(jmethodID id, va_list args) {
-    const size_t count = methodsObject_size() / sizeof(MethodsObject);
-    for (size_t i = 0; i < count; ++i) {
-        if (methodsObject[i].id == (int)id) {
-            return methodsObject[i].Method(id, args);
-        }
-    }
+/* Each return type has its own immutable table. Cache pointers to its
+ * entries, never results or arguments. A collision takes the original
+ * first-match path. All targets exist before any JNI calls, so these
+ * atomic hints need no publication barrier or per-call lock. */
+#define LOOKUP_METHOD(Type, method_id) ({ \
+    static const Methods##Type *slots[128]; \
+    const int key = (int)(intptr_t)(method_id); \
+    const unsigned slot = (unsigned)key & 127u; \
+    const Methods##Type *hit = __atomic_load_n(&slots[slot], __ATOMIC_RELAXED); \
+    if (!hit || hit->id != key) { \
+        hit = NULL; \
+        const size_t n = methods##Type##_size() / sizeof(Methods##Type); \
+        for (size_t k = 0; k < n; ++k) { \
+            if (methods##Type[k].id == key) { \
+                hit = &methods##Type[k]; \
+                __atomic_store_n(&slots[slot], hit, __ATOMIC_RELAXED); \
+                break; \
+            } \
+        } \
+    } \
+    hit; \
+})
 
+jobject methodObjectCall(jmethodID id, va_list args) {
+    const MethodsObject *entry = LOOKUP_METHOD(Object, id);
+    if (entry) return entry->Method(id, args);
     fjni_logv_warn("method ID %i not found!", (int)id);
     return NULL;
 }
 
 void methodVoidCall(jmethodID id, va_list args) {
-    const size_t count = methodsVoid_size() / sizeof(MethodsVoid);
-    for (size_t i = 0; i < count; ++i) {
-        if (methodsVoid[i].id == (int)id) {
-            return methodsVoid[i].Method(id, args);
-        }
-    }
-
+    const MethodsVoid *entry = LOOKUP_METHOD(Void, id);
+    if (entry) { entry->Method(id, args); return; }
     fjni_logv_warn("method ID %i not found!", (int)id);
 }
 
 jboolean methodBooleanCall(jmethodID id, va_list args) {
-    const size_t count = methodsBoolean_size() / sizeof(MethodsBoolean);
-    for (size_t i = 0; i < count; ++i) {
-        if (methodsBoolean[i].id == (int)id) {
-            return methodsBoolean[i].Method(id, args);
-        }
-    }
-
+    const MethodsBoolean *entry = LOOKUP_METHOD(Boolean, id);
+    if (entry) return entry->Method(id, args);
     fjni_logv_warn("method ID %i not found!", (int)id);
     return JNI_FALSE;
 }
 
 jbyte methodByteCall(jmethodID id, va_list args) {
-    const size_t count = methodsByte_size() / sizeof(MethodsByte);
-    for (size_t i = 0; i < count; ++i) {
-        if (methodsByte[i].id == (int)id) {
-            return methodsByte[i].Method(id, args);
-        }
-    }
-
+    const MethodsByte *entry = LOOKUP_METHOD(Byte, id);
+    if (entry) return entry->Method(id, args);
     fjni_logv_warn("method ID %i not found!", (int)id);
     return 0;
 }
 
 jshort methodShortCall(jmethodID id, va_list args) {
-    const size_t count = methodsShort_size() / sizeof(MethodsShort);
-    for (size_t i = 0; i < count; ++i) {
-        if (methodsShort[i].id == (int)id) {
-            return methodsShort[i].Method(id, args);
-        }
-    }
-
+    const MethodsShort *entry = LOOKUP_METHOD(Short, id);
+    if (entry) return entry->Method(id, args);
     fjni_logv_warn("method ID %i not found!", (int)id);
     return 0;
 }
 
 jdouble methodDoubleCall(jmethodID id, va_list args) {
-    const size_t count = methodsDouble_size() / sizeof(MethodsDouble);
-    for (size_t i = 0; i < count; ++i) {
-        if (methodsDouble[i].id == (int)id) {
-            return methodsDouble[i].Method(id, args);
-        }
-    }
-
+    const MethodsDouble *entry = LOOKUP_METHOD(Double, id);
+    if (entry) return entry->Method(id, args);
     fjni_logv_warn("method ID %i not found!", (int)id);
     return 0;
 }
 
 jchar methodCharCall(jmethodID id, va_list args) {
-    const size_t count = methodsChar_size() / sizeof(MethodsChar);
-    for (size_t i = 0; i < count; ++i) {
-        if (methodsChar[i].id == (int)id) {
-            return methodsChar[i].Method(id, args);
-        }
-    }
-
+    const MethodsChar *entry = LOOKUP_METHOD(Char, id);
+    if (entry) return entry->Method(id, args);
     fjni_logv_warn("method ID %i not found!", (int)id);
     return 0;
 }
 
 jlong methodLongCall(jmethodID id, va_list args) {
-    const size_t count = methodsLong_size() / sizeof(MethodsLong);
-    for (size_t i = 0; i < count; ++i) {
-        if (methodsLong[i].id == (int)id) {
-            return methodsLong[i].Method(id, args);
-        }
-    }
-
+    const MethodsLong *entry = LOOKUP_METHOD(Long, id);
+    if (entry) return entry->Method(id, args);
     fjni_logv_warn("method ID %i not found!", (int)id);
     return -1;
 }
 
 jint methodIntCall(jmethodID id, va_list args) {
-    const size_t count = methodsInt_size() / sizeof(MethodsInt);
-    for (size_t i = 0; i < count; ++i) {
-        if (methodsInt[i].id == (int)id) {
-            return methodsInt[i].Method(id, args);
-        }
-    }
-
+    const MethodsInt *entry = LOOKUP_METHOD(Int, id);
+    if (entry) return entry->Method(id, args);
     fjni_logv_warn("method ID %i not found!", (int)id);
     return -1;
 }
 
 jfloat methodFloatCall(jmethodID id, va_list args) {
-    const size_t count = methodsFloat_size() / sizeof(MethodsFloat);
-    for (size_t i = 0; i < count; ++i) {
-        if (methodsFloat[i].id == (int)id) {
-            return methodsFloat[i].Method(id, args);
-        }
-    }
-
+    const MethodsFloat *entry = LOOKUP_METHOD(Float, id);
+    if (entry) return entry->Method(id, args);
     fjni_logv_warn("method ID %i not found!", (int)id);
     return 96.0f;
 }
+
+#undef LOOKUP_METHOD
 
 JavaDynArray * jda_alloc(jsize len, FIELD_TYPE type) {
     if (len < 0) {
