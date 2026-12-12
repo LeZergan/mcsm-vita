@@ -7,6 +7,8 @@
 
 #include <stdio.h>
 #include <string.h>
+#include <pthread.h>
+#include <stdatomic.h>
 #include <stdlib.h>
 #include <psp2/io/fcntl.h>      /* raw settings read, see mcsm_flag_raw */
 #include <psp2/kernel/clib.h>   /* sceClibSnprintf */
@@ -14,7 +16,8 @@
 /* ---- graphics.txt (profiles) ------------------------------------------- */
 
 static McsmCfg g_cfg;
-static int     g_cfg_loaded = 0;
+static atomic_int g_cfg_loaded;
+static pthread_once_t cfg_once = PTHREAD_ONCE_INIT;
 
 /* Measured on device (79-minute session, performance profile): 23.9 fps average,
  * ~70% of frames spending over 20ms in SIM, only ~157 draw calls per frame, and
@@ -563,7 +566,7 @@ static void load_cfg(void) {
         if (upsc[0])  g_cfg.upscale_nearest = (upsc[0]=='n'||upsc[0]=='N'||upsc[0]=='s'||upsc[0]=='S') ? 1 : 0;
     }
 
-    g_cfg_loaded = 1;
+    atomic_store_explicit(&g_cfg_loaded, 1, memory_order_release);
     l_info("CONFIG(graphics): profile=%s res=%dx%d fps=%d vsync=%d outlines=%d shadows=%d dist=%d skinning=%s anim_rate=1/%d detail=%d/1000 rquality=%d gpu_tier=%d gpu_name=%s shader_opt=%d map_buffers=%d blit_flip=%d platform_vita=%d upscale=%s clock=%s(%dMHz)",
            prof, g_cfg.render_w, g_cfg.render_h, g_cfg.fps_cap, g_cfg.vsync, g_cfg.outlines,
            g_cfg.shadows, g_cfg.draw_distance, g_cfg.skinning_full ? "full" : "reduced", g_cfg.anim_rate, g_cfg.detail, g_cfg.render_quality, g_cfg.gpu_tier, g_cfg.gpu_name[0] ? g_cfg.gpu_name : "(tier)", g_cfg.shader_opt, g_cfg.map_buffers, g_cfg.blit_flip, g_cfg.platform_vita, g_cfg.upscale_nearest ? "nearest" : "linear",
@@ -571,14 +574,16 @@ static void load_cfg(void) {
 }
 
 const McsmCfg *mcsm_cfg(void) {
-    if (!g_cfg_loaded) load_cfg();
+    if (!atomic_load_explicit(&g_cfg_loaded, memory_order_acquire))
+        pthread_once(&cfg_once, load_cfg);
     return &g_cfg;
 }
 
 /* ---- game.txt (content) ------------------------------------------------ */
 
 static McsmGame g_game;
-static int      g_game_loaded = 0;
+static atomic_int g_game_loaded;
+static pthread_once_t game_once = PTHREAD_ONCE_INIT;
 
 /* Achievement-name -> trophy-id map, absorbed from the old trophies.txt. */
 #define GAME_TROPHY_MAP_MAX 128
@@ -628,28 +633,30 @@ int mcsm_flag_raw(const char *file, const char *key, int fallback) {
     sceClibSnprintf(path, sizeof(path), DATA_PATH "settings/%s", file);
     SceUID fd = sceIoOpen(path, SCE_O_RDONLY, 0);
     if (fd < 0) return fallback;
-    char buf[1024];
-    const int n = sceIoRead(fd, buf, (SceSize)(sizeof(buf) - 1));
-    sceIoClose(fd);
-    if (n <= 0) return fallback;
-    buf[n] = '\0';
-
+    char buf[1024], line[256], k[24], v[64];
     int result = fallback;
-    char line[160], k[24], v[64];
-    const char *p = buf;
-    while (*p) {
-        size_t len = 0;
-        while (p[len] && p[len] != '\n') len++;
-        if (len >= sizeof(line)) len = sizeof(line) - 1;
-        memcpy(line, p, len);
-        line[len] = '\0';
-        p += len;
-        while (*p == '\n' || *p == '\r') p++;
-        if (split_kv(line, k, sizeof(k), v, sizeof(v)) && !strcmp(k, key)) {
-            result = parse_bool(v, fallback);
-            break;
+    size_t used = 0;
+    int overflow = 0;
+    for (;;) {
+        int n = sceIoRead(fd, buf, sizeof(buf));
+        if (n < 0) break;
+        /* Treat EOF as a terminator even when the last line lacks LF. */
+        for (int i = 0; i < (n ? n : 1); ++i) {
+            char ch = n ? buf[i] : '\n';
+            if (ch != '\n' && ch != '\r') {
+                if (used + 1 < sizeof(line)) line[used++] = ch;
+                else overflow = 1;
+                continue;
+            }
+            line[used] = 0;
+            if (used && !overflow && split_kv(line, k, sizeof(k), v, sizeof(v)) &&
+                !strcmp(k, key)) result = parse_bool(v, fallback);
+            used = 0;
+            overflow = 0;
         }
+        if (!n) break;
     }
+    sceIoClose(fd);
     return result;
 }
 
@@ -714,7 +721,7 @@ static void load_game(void) {
         else if (!strcmp(o, "auto")) g_game.chapters[i] = -1;
     }
 
-    g_game_loaded = 1;
+    atomic_store_explicit(&g_game_loaded, 1, memory_order_release);
     l_info("CONFIG(game): logging=%d log_sync=%d legacy_touch=%d audio_gain=%d fmod_probe=%d commid=\"%s\" trophy_map=%d",
            g_game.logging, g_game.log_sync, g_game.legacy_touch, g_game.audio_gain,
            g_game.fmod_probe, g_game.trophy_commid, g_trophy_map_count);
@@ -725,6 +732,7 @@ static void load_game(void) {
 }
 
 const McsmGame *mcsm_game(void) {
-    if (!g_game_loaded) load_game();
+    if (!atomic_load_explicit(&g_game_loaded, memory_order_acquire))
+        pthread_once(&game_once, load_game);
     return &g_game;
 }
