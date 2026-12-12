@@ -19,7 +19,7 @@
 #include <string.h>
 #include <stdint.h>
 #include <psp2/kernel/processmgr.h>
-#include <psp2/rtc.h>
+#include <sys/time.h>
 #include <stdlib.h>
 #include <setjmp.h>
 #include <semaphore.h>
@@ -44,7 +44,6 @@
 #define BIONIC_CLOCK_SGI_CYCLE         10
 #define BIONIC_CLOCK_TAI               11
 
-#define __epoch 62135587294000000
 
 #define AUX_AT_PLATFORM       15
 #define AUX_AT_HWCAP          16
@@ -77,6 +76,7 @@ unsigned int SDL_GetTicks_soloader(void) {
 }
 
 int clock_gettime_soloader(clockid_t clock_id, struct timespec * tp) {
+    if (!tp) { errno = EFAULT; return -1; }
     switch (clock_id) {
         case BIONIC_CLOCK_MONOTONIC:
         case BIONIC_CLOCK_MONOTONIC_RAW:
@@ -87,29 +87,32 @@ int clock_gettime_soloader(clockid_t clock_id, struct timespec * tp) {
         case BIONIC_CLOCK_PROCESS_CPUTIME_ID:
         case BIONIC_CLOCK_THREAD_CPUTIME_ID: {
             uint64_t systime = sceKernelGetSystemTimeWide();
-            tp->tv_sec = (systime / 1000000);
-            tp->tv_nsec = ((systime - (tp->tv_sec * 1000000)) * 1000);
+            uint64_t seconds = systime / 1000000ULL;
+            tp->tv_sec = (time_t)seconds;
+            tp->tv_nsec = (long)((systime - seconds * 1000000ULL) * 1000ULL);
             break;
         }
         case BIONIC_CLOCK_REALTIME:
         case BIONIC_CLOCK_REALTIME_COARSE:
         case BIONIC_CLOCK_REALTIME_ALARM:
         case BIONIC_CLOCK_TAI: {
-            SceRtcTick tick;
-            sceRtcGetCurrentTick(&tick);
-            tick.tick -= __epoch;
-            tp->tv_sec = (tick.tick / 1000000);
-            tp->tv_nsec = ((tick.tick - (tp->tv_sec * 1000000)) * 1000);
+            /* Use the same epoch and clock as the absolute semaphore
+             * deadlines. Avoid the hard-coded RTC offset. */
+            struct timeval now;
+            if (gettimeofday(&now, NULL)) return -1;
+            tp->tv_sec = now.tv_sec;
+            tp->tv_nsec = now.tv_usec * 1000L;
             break;
         }
         default:
-            l_error("clock_gettime / unexpected clock id %lu", (unsigned long)clock_id);
+            errno = EINVAL;
+            return -1;
     }
     return 0;
 }
 
 int clock_getres_soloader(clockid_t clock_id, struct timespec * res) {
-    res->tv_sec = 0; res->tv_nsec = 1000;
+    if (res) { res->tv_sec = 0; res->tv_nsec = 1000; }
     return 0;
 }
 
