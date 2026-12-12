@@ -84,6 +84,18 @@ advanced_fbfetch_zero    = off       # on fixes solid-white glass/lights
 # ANIMATION: 1=full rate | 2=half rate | 3=third rate (explicit Advanced choice)
 #
 # ============================================================================
+#   EXPERIMENTAL
+# ============================================================================
+#
+# gl_flush = skip   ignores the game's mid-frame GPU flushes. On the Vita each
+#                   one makes the GPU finish its current pass early. Try it if
+#                   busy scenes run slowly; set it back to keep if anything draws
+#                   wrong. The logging build's PACING lines show how many
+#                   flushes the game sends.
+
+gl_flush = keep
+
+# ============================================================================
 #   RESET
 # ============================================================================
 #

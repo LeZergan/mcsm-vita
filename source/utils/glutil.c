@@ -1086,6 +1086,8 @@ unsigned int g_frame_flush_calls = 0;
 unsigned int g_frame_finish_calls = 0;
 static uint32_t s_window_flush_calls = 0, s_window_finish_calls = 0;
 #endif
+/* graphics.txt `gl_flush = skip`: latched once in gl_init, read per call. */
+static int s_skip_engine_flush = 0;
 
 #ifndef USE_PVR_PSP2
 void gl_preload() {
@@ -1313,6 +1315,9 @@ void gl_init() {
      * configure step prints the linked archive hash for unambiguous provenance. */
     l_info("gl_init: vitaGL scratch pool DISABLED (known-good compatibility rollback)");
 
+    s_skip_engine_flush = !mcsm_cfg()->gl_flush;
+    if (s_skip_engine_flush)
+        l_info("gl_init: engine glFlush calls are skipped (graphics.txt gl_flush=skip)");
     vglInitExtended(0, RS_NATIVE_W, RS_NATIVE_H, ram_reserve_mb * 1024 * 1024, SCE_GXM_MULTISAMPLE_NONE);
     /* vsync ON (helps a little) + a steady 30fps pacing cap in the game loop
      * (see hook_gameengine_loop / mcsm_pace_frame) is the real judder fix. Plain
@@ -2676,6 +2681,7 @@ void glFlush_soloader(void) {
 #ifdef DEBUG_SOLOADER
     g_frame_flush_calls++;
 #endif
+    if (s_skip_engine_flush) return;
     launch_state_mark_gl_phase(6);
     glFlush();
     launch_state_mark_gl_phase(0);

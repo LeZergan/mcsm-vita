@@ -214,6 +214,10 @@ typedef struct {
                                * 0 = leave the tiny defaults (was no_gxm_tune.txt,
                                * whose PRESENCE meant disable -- so this is that
                                * flag inverted).                                    */
+    int  gl_flush;            /* 1 = pass the engine's glFlush to vitaGL (default),
+                               * 0 = skip it (`gl_flush = skip`). On vitaGL a flush
+                               * ends the GPU scene mid-frame; GL only requires it
+                               * to start queued work, which the present does.      */
     int  render_hooks;        /* 1 = install the render-lever hooks (default),
                                * 0 = skip them (was no_render_hooks.txt, inverted). */
     int  keep_resident;       /* 1 = keep streamed scene resources resident. OFF by

@@ -63,6 +63,11 @@ release says otherwise.
 - **Texture downsampling under memory pressure tracks the right texture unit**,
   and only checks free VRAM when the texture is big enough to need it. Halving now
   writes into the buffer the upload already owns instead of allocating a new one.
+- **New experimental `gl_flush = skip` in `graphics.txt`.** On the Vita, each
+  `glFlush` the game sends makes the GPU finish its current pass early and
+  reload the frame from memory afterwards. GL only needs a flush to start queued
+  work, which the frame's present already does. Off by default (`keep`) until a
+  device log shows how often the game flushes; the logging build now counts them.
 - **Fallback audio gain uses the NEON path** that the FMOD output already used.
 - From the review branch: shader and uniform lookups are indexed; symbol and import
   lookups use one bounded index; asset opens and directory reads allocate less;

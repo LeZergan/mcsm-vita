@@ -125,6 +125,7 @@ static void apply_profile(McsmCfg *c, int prof) {
                                  * away in graphics.txt, but it is opt-in. */
     c->vram_reserve   = 48;     /* vram_reserve.txt default (MB)     */
     c->gxm_tune       = 1;      /* no_gxm_tune.txt absent = tuned    */
+    c->gl_flush       = 1;      /* engine glFlush passed through     */
     c->render_hooks   = 1;      /* no_render_hooks.txt absent = on   */
     c->keep_resident  = 0;      /* keep_resident.txt was OPT-IN      */
     c->gc_core3       = 1;      /* no_core3.txt absent = core 3 used */
@@ -331,6 +332,7 @@ static void load_cfg(void) {
     char aarate[16] = "";
     /* Absorbed one-off settings files (see config.h). */
     char mips[16] = "", mipmin[16] = "", dsmin[16] = "", vramres[16] = "", gxmt[16] = "";
+    char glflush[16] = "";
     char rhooks[16] = "", keepres[16] = "", core3[16] = "", anonskel[16] = "";
     char arate_hz[16] = "", dumpsh[16] = "", adiag[16] = "", adtrep[16] = "", simprb[16] = "";
     char prefpp[16] = "", reslocr[16] = "", prefcr[16] = "", uspace[16] = "", prefrl[16] = "";
@@ -392,6 +394,7 @@ static void load_cfg(void) {
             else if (!strcmp(k, "downsample_min")) cfg_set(dsmin, sizeof(dsmin), v);
             else if (!strcmp(k, "vram_reserve"))   cfg_set(vramres, sizeof(vramres), v);
             else if (!strcmp(k, "gxm_tune"))       cfg_set(gxmt, sizeof(gxmt), v);
+            else if (!strcmp(k, "gl_flush"))       cfg_set(glflush, sizeof(glflush), v);
             else if (!strcmp(k, "render_hooks"))   cfg_set(rhooks, sizeof(rhooks), v);
             else if (!strcmp(k, "keep_resident"))  cfg_set(keepres, sizeof(keepres), v);
             else if (!strcmp(k, "gc_core3"))       cfg_set(core3, sizeof(core3), v);
@@ -544,6 +547,8 @@ static void load_cfg(void) {
         if (dsmin[0])    { int d = atoi(dsmin);    if (d >= 1 && d <= 4096) g_cfg.downsample_min = d; }
         if (vramres[0])  { int r = atoi(vramres);  if (r >= 32 && r <= 208) g_cfg.vram_reserve = r; }
         if (gxmt[0])     g_cfg.gxm_tune      = parse_bool(gxmt, g_cfg.gxm_tune);
+        if (glflush[0])  g_cfg.gl_flush      = !strcmp(glflush, "skip") ? 0
+                                             : parse_bool(glflush, g_cfg.gl_flush);
         if (rhooks[0])   g_cfg.render_hooks  = parse_bool(rhooks, g_cfg.render_hooks);
         if (keepres[0])  g_cfg.keep_resident = parse_bool(keepres, g_cfg.keep_resident);
         if (core3[0])    g_cfg.gc_core3      = parse_bool(core3, g_cfg.gc_core3);
