@@ -287,6 +287,10 @@ static int audio_ensure_scratch(int samples) {
 /* Exposed so the FMOD output plugin can hand the port to sceAudioOutOutput from
  * its own drain thread; the port itself stays owned by this file. */
 int mcsm_audio_port_id(void) { return g_audio_port; }
+/* The rate the port was ACTUALLY opened at -- 48000 whenever the requested rate was
+ * unsupported or the BGM port refused it. A mixer that reports its own requested
+ * rate instead would play at the wrong speed. */
+int mcsm_audio_port_rate(void) { return g_audio_port >= 0 ? g_audio_port_rate : 0; }
 
 int audio_open_port(int sample_rate, int channels, int desired_frames) {
     const int rate = clamp_audio_rate(sample_rate);

@@ -72,6 +72,7 @@ static inline void audio_gain_block(int16_t *dst, const int16_t *src,
 /* Hardware port accessors implemented by the existing Java audio bridge. */
 int audio_open_port(int sample_rate, int channels, int desired_frames);
 int mcsm_audio_port_id(void);
+int mcsm_audio_port_rate(void);
 void audio_close_port(void);
 
 #ifdef __cplusplus

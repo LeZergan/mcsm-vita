@@ -1670,7 +1670,7 @@ jboolean* GetBooleanArrayElements(JNIEnv* env, jbooleanArray array, jboolean* is
 
     fjni_logv_dbg("[JNI] GetBooleanArrayElements(env, 0x%x, 0x%x)", (int)array, (int)isCopy);
     if (isCopy != NULL) *isCopy = JNI_FALSE;
-    return jda->len ? jda->array : NULL;
+    return jda->array;
 }
 
 jbyte* GetByteArrayElements(JNIEnv* env, jbyteArray array, jboolean* isCopy) {
@@ -1682,7 +1682,7 @@ jbyte* GetByteArrayElements(JNIEnv* env, jbyteArray array, jboolean* isCopy) {
 
     fjni_logv_dbg("[JNI] GetByteArrayElements(env, 0x%x, 0x%x)", (int)array, (int)isCopy);
     if (isCopy != NULL) *isCopy = JNI_FALSE;
-    return jda->len ? jda->array : NULL;
+    return jda->array;
 }
 
 jchar* GetCharArrayElements(JNIEnv* env, jcharArray array, jboolean* isCopy) {
@@ -1694,7 +1694,7 @@ jchar* GetCharArrayElements(JNIEnv* env, jcharArray array, jboolean* isCopy) {
 
     fjni_logv_dbg("[JNI] GetCharArrayElements(env, 0x%x, 0x%x)", (int)array, (int)isCopy);
     if (isCopy != NULL) *isCopy = JNI_FALSE;
-    return jda->len ? jda->array : NULL;
+    return jda->array;
 }
 
 jshort* GetShortArrayElements(JNIEnv* env, jshortArray array, jboolean* isCopy) {
@@ -1706,7 +1706,7 @@ jshort* GetShortArrayElements(JNIEnv* env, jshortArray array, jboolean* isCopy) 
 
     fjni_logv_dbg("[JNI] GetShortArrayElements(env, 0x%x, 0x%x)", (int)array, (int)isCopy);
     if (isCopy != NULL) *isCopy = JNI_FALSE;
-    return jda->len ? jda->array : NULL;
+    return jda->array;
 }
 
 jint* GetIntArrayElements(JNIEnv* env, jintArray array, jboolean* isCopy) {
@@ -1718,7 +1718,7 @@ jint* GetIntArrayElements(JNIEnv* env, jintArray array, jboolean* isCopy) {
 
     fjni_logv_dbg("[JNI] GetIntArrayElements(env, 0x%x, 0x%x)", (int)array, (int)isCopy);
     if (isCopy != NULL) *isCopy = JNI_FALSE;
-    return jda->len ? jda->array : NULL;
+    return jda->array;
 }
 
 jlong* GetLongArrayElements(JNIEnv* env, jlongArray array, jboolean* isCopy) {
@@ -1730,7 +1730,7 @@ jlong* GetLongArrayElements(JNIEnv* env, jlongArray array, jboolean* isCopy) {
 
     fjni_logv_dbg("[JNI] GetLongArrayElements(env, 0x%x, 0x%x)", (int)array, (int)isCopy);
     if (isCopy != NULL) *isCopy = JNI_FALSE;
-    return jda->len ? jda->array : NULL;
+    return jda->array;
 }
 
 jfloat* GetFloatArrayElements(JNIEnv* env, jfloatArray array, jboolean* isCopy) {
@@ -1742,7 +1742,7 @@ jfloat* GetFloatArrayElements(JNIEnv* env, jfloatArray array, jboolean* isCopy) 
 
     fjni_logv_dbg("[JNI] GetFloatArrayElements(env, 0x%x, 0x%x)", (int)array, (int)isCopy);
     if (isCopy != NULL) *isCopy = JNI_FALSE;
-    return jda->len ? jda->array : NULL;
+    return jda->array;
 }
 
 jdouble* GetDoubleArrayElements(JNIEnv* env, jdoubleArray array, jboolean* isCopy) {
@@ -1754,7 +1754,7 @@ jdouble* GetDoubleArrayElements(JNIEnv* env, jdoubleArray array, jboolean* isCop
 
     fjni_logv_dbg("[JNI] GetDoubleArrayElements(env, 0x%x, 0x%x)", (int)array, (int)isCopy);
     if (isCopy != NULL) *isCopy = JNI_FALSE;
-    return jda->len ? jda->array : NULL;
+    return jda->array;
 }
 
 // In Get<type>ArrayElements we never make copies, so Release<type>ArrayElements can be ignored
@@ -1897,11 +1897,14 @@ void GetStringUTFRegion(JNIEnv* env, jstring str, jsize start, jsize len, char* 
         return;
     }
 
-    /* JNI indexes UTF-16 code units. The caller need not reserve a byte
-     * for a trailing NUL in a region buffer. */
+    /* JNI indexes UTF-16 code units. Dalvik (and the previous version of
+     * this function) NUL-terminate the region, and callers use it as a C
+     * string, so keep writing the terminator. */
+    size_t written = 0;
     if (len && (size_t)len <= SIZE_MAX / 3u)
-        utf16_to_utf8((const utf16_t *)string->utf16->array + start,
-                      (size_t)len, (utf8_t *)buf, (size_t)len * 3u);
+        written = utf16_to_utf8((const utf16_t *)string->utf16->array + start,
+                                (size_t)len, (utf8_t *)buf, (size_t)len * 3u);
+    buf[written] = '\0';
 }
 
 void* GetPrimitiveArrayCritical(JNIEnv* env, jarray array, jboolean* isCopy) {

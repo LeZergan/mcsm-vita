@@ -215,6 +215,17 @@ static FMOD_RESULT_T init_locked(FMOD_OUTPUT_STATE_T *s, int driver, unsigned in
     if (actual_grain <= 0 || actual_grain > 8192 || g_out.port < 0)
         return FMOD_ERR_INTERNAL_T;
     grain = (unsigned)actual_grain;
+    /* Report the rate the hardware port really runs at, not the one requested:
+     * an unsupported request is opened at 48000, and telling FMOD otherwise makes
+     * it mix at the wrong speed. */
+    {
+        const int port_rate = mcsm_audio_port_rate();
+        if (port_rate > 0 && port_rate != rate) {
+            l_warn("FMODOUT: requested %d Hz, hardware port opened at %d Hz -- mixing at %d",
+                   rate, port_rate, port_rate);
+            rate = port_rate;
+        }
+    }
     g_out.grain    = grain;
     g_out.channels = chans;
     g_out.rate     = rate;

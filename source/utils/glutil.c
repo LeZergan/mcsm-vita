@@ -1923,6 +1923,7 @@ static GLenum g_diag_active_texture = GL_TEXTURE0;
 #endif
 static int g_diag_active_texture_index = 0;
 static GLuint g_diag_bound_texture_2d[GL_DIAG_TEX_UNIT_CAP];
+static GLuint s_texlru_bound = 0;
 
 /* ★ ALL THREE REDUNDANT-CALL DEDUPS ARE NOW GONE, EACH RETIRED BY MEASUREMENT.
  * The skip counters added on 2026-07-30 existed to answer "does this ever fire", and
@@ -2026,6 +2027,7 @@ void glActiveTexture_soloader(GLenum texture) {
     glActiveTexture(texture);
     if (texture_index >= 0) {
         g_diag_active_texture_index = texture_index;
+        s_texlru_bound = g_diag_bound_texture_2d[texture_index];
     }
 #else
     GLenum pre_err = drain_gl_errors_limited();
@@ -2035,6 +2037,7 @@ void glActiveTexture_soloader(GLenum texture) {
     if (err == GL_NO_ERROR && texture_index >= 0) {
         g_diag_active_texture = texture;
         g_diag_active_texture_index = texture_index;
+        s_texlru_bound = g_diag_bound_texture_2d[texture_index];
     }
 
     if (gl_sampler_diag_should_log(s_count, pre_err, err)) {
@@ -2063,9 +2066,6 @@ void glActiveTexture_soloader(GLenum texture) {
  * the live working set is preserved. All map mutation is confined to the one
  * GL thread (the upload thread) to stay lock-free and safe.
  * ------------------------------------------------------------------------- */
-/* The currently bound id is functional state used by texture conversion, POT/wrap,
- * depth-texture emulation, and upload paths on both backends. */
-static GLuint s_texlru_bound = 0;
 
 /* vitaGL reclaim is deliberately disabled after three device-proven corruption
  * failures. Do not keep paying an 8192-entry LRU hash probe on every bind for a
@@ -3161,12 +3161,14 @@ void glCompressedTexSubImage2D_soloader(GLenum target, GLint level, GLint xoffse
  * frees) or NULL on failure. Used to shrink the menu's large 1024² RGBA art:
  * those are the dominant GPU consumer (~32MB of the ~47MB texture load) and the
  * engine samples with normalized UVs, so a half-res copy renders identically. */
-static uint8_t *downsample_rgba8888_2x(const uint8_t *src, int w, int h) {
+static uint8_t *downsample_rgba8888_2x(const uint8_t *src, int w, int h, uint8_t *owned) {
     size_t bytes;
     if (!src || !rgba8888_byte_count(w, h, &bytes)) return NULL;
     int dw = w >> 1, dh = h >> 1;
     if (dw < 1 || dh < 1) return NULL;
-    uint8_t *dst = (uint8_t *)malloc((size_t)dw * (size_t)dh * 4u);
+    /* A forward 2x2 reduction writes behind its input. Reuse only our
+     * conversion buffer, never the game's source memory. */
+    uint8_t *dst = owned ? owned : (uint8_t *)malloc((size_t)dw * (size_t)dh * 4u);
     if (!dst) return NULL;
     for (int y = 0; y < dh; y++) {
         const uint8_t *r0 = src + (size_t)(y * 2) * w * 4;
@@ -3227,6 +3229,11 @@ static int dsamp_is(GLuint id) {
  * MCSM_DIAG_HELPER. It is defined rather than deleted so the PVR backend links
  * and so re-enabling reclaim does not silently reintroduce stale name state. */
 static void texture_name_forget(GLuint id) {
+    if (id) {
+        if (s_texlru_bound == id) s_texlru_bound = 0;
+        for (int unit = 0; unit < GL_DIAG_TEX_UNIT_CAP; ++unit)
+            if (g_diag_bound_texture_2d[unit] == id) g_diag_bound_texture_2d[unit] = 0;
+    }
     if (!id || id >= GL_TEX_POT_CAP) return;
     g_tex_pot[id] = 0u;
     g_tex_want_repeat[id] = 0u;
@@ -3580,7 +3587,13 @@ void glTexImage2D_soloader(GLenum target, GLint level, GLint internalformat,
      * that can be halved. Normal scenes never reach either and are byte-identical
      * to before. The alternative in a scene that does reach them is not sharper
      * textures, it is a hang. */
-    {
+    const int can_halve = target == GL_TEXTURE_2D && level == 0 &&
+        s_texlru_bound && s_texlru_bound < GL_TEX_POT_CAP && pixels && upload_pixels &&
+        upload_type == GL_UNSIGNED_BYTE && upload_format == GL_RGBA;
+#ifndef USE_PVR_PSP2
+    /* Query both pools only if pressure could change the result. */
+    if (can_halve && width >= 256 && height >= 256 &&
+        (width < dsamp_min_dim || height < dsamp_min_dim)) {
         const unsigned free_vram_kb = (unsigned)(vglMemFree(VGL_MEM_VRAM) / 1024u);
         const unsigned free_ram_kb  = (unsigned)(vglMemFree(VGL_MEM_RAM) / 1024u);
         /* Both pools matter: textures spill from VRAM into the RAM pool, so the
@@ -3605,6 +3618,7 @@ void glTexImage2D_soloader(GLenum target, GLint level, GLint internalformat,
             dsamp_min_dim_effective = dsamp_min_dim;
         }
     }
+#endif
 
     uint8_t *downsampled = NULL;
     /* RENDER-TARGET-SAFE downsample (2026-07-16): ONLY halve textures that arrive
@@ -3613,10 +3627,8 @@ void glTexImage2D_soloader(GLenum target, GLint level, GLint internalformat,
      * glTexSubImage2D); halving their storage while the engine still renders at
      * full size corrupts CDRAM (black menu / GPUCRASH). Requiring upload_pixels
      * makes the 512 threshold SAFE. */
-    if (level == 0 && upload_pixels &&
-        width >= dsamp_min_dim_effective && height >= dsamp_min_dim_effective &&
-        upload_type == GL_UNSIGNED_BYTE && upload_format == GL_RGBA) {
-        downsampled = downsample_rgba8888_2x((const uint8_t *)upload_pixels, width, height);
+    if (can_halve && width >= dsamp_min_dim_effective && height >= dsamp_min_dim_effective) {
+        downsampled = downsample_rgba8888_2x(upload_pixels, width, height, converted);
         if (downsampled) {
             upload_pixels = downsampled;
             dsamp_mark((GLuint)s_texlru_bound);
@@ -3630,7 +3642,7 @@ void glTexImage2D_soloader(GLenum target, GLint level, GLint internalformat,
             height >>= 1;
         }
     }
-    if (level == 0 && !downsampled) {
+    if (target == GL_TEXTURE_2D && level == 0 && !downsampled) {
         /* Full-res (re-)spec of this id: clear any stale half-res mark so a later
          * glTexSubImage2D does NOT halve sub-data into this full-res storage
          * (id reuse via glTexImage2D re-spec, or a recycled id after delete). */
@@ -3728,8 +3740,8 @@ void glTexImage2D_soloader(GLenum target, GLint level, GLint internalformat,
                (unsigned)err);
     }
 
+    if (downsampled != converted) free(downsampled);
     free(converted);
-    free(downsampled);
 }
 
 void glTexSubImage2D_soloader(GLenum target, GLint level, GLint xoffset,
@@ -3797,7 +3809,8 @@ void glTexSubImage2D_soloader(GLenum target, GLint level, GLint xoffset,
     uint8_t *sub_ds = NULL;
     if (level == 0 && upload_type == GL_UNSIGNED_BYTE && upload_format == GL_RGBA &&
         upload_pixels && width >= 2 && height >= 2 && dsamp_is((GLuint)s_texlru_bound)) {
-        sub_ds = downsample_rgba8888_2x((const uint8_t *)upload_pixels, width, height);
+        sub_ds = downsample_rgba8888_2x(upload_pixels, width, height, converted);
+        if (!sub_ds) { free(converted); return; }
         if (sub_ds) {
             upload_pixels = sub_ds;
             xoffset >>= 1;
@@ -3824,7 +3837,7 @@ void glTexSubImage2D_soloader(GLenum target, GLint level, GLint xoffset,
      * glTexImage2D already pinned MIN_FILTER + wrap state; a sub-image data upload
      * doesn't change texture completeness. Saves a glTexParameteri + error drain per
      * glTexSubImage2D (streaming textures update many sub-tiles per scene load). */
-    free(sub_ds);
+    if (sub_ds != converted) free(sub_ds);
 
     if (texture_upload_should_log(s_count, err) ||
         pre_err != GL_NO_ERROR ||
