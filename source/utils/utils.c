@@ -13,6 +13,7 @@
 #include <psp2/io/fcntl.h>
 #include <psp2/io/stat.h>
 
+#include <strings.h>
 #include <pthread.h>
 #include <dirent.h>
 #include <errno.h>
@@ -103,9 +104,31 @@ int file_commit_staged(const char *staged, const char *path) {
         goto done;
     }
     if (!S_ISREG(dst.st_mode)) { errno = EISDIR; goto done; }
+    /* Keep the same lower bounds as the boot recovery pass. Do not
+     * replace an intact save with a partial header or an empty event log. */
+    const char *ext = strrchr(path, '.');
+    if (ext && (!strcasecmp(ext, ".bundle") || !strcasecmp(ext, ".estore") ||
+                !strcasecmp(ext, ".epage") || !strcasecmp(ext, ".prop"))) {
+        off_t minimum = !strcasecmp(ext, ".bundle") ? 40 : 1;
+        if (src.st_size < minimum && dst.st_size >= minimum) {
+            errno = EIO;
+            goto done;
+        }
+    }
     if (file_exists(prev)) { errno = EBUSY; goto done; }
     if (rename(path, prev) != 0) goto done;
     rc = rename(staged, path);
+    if (rc == 0 && file_size(path) != (long long)src.st_size) {
+        /* Keep the previous copy if publication cannot be confirmed. */
+        if (rename(path, staged) != 0) {
+            l_error("SAVEIO: size verification failed, rollback retained at %s", prev);
+            errno = EIO;
+            rc = -1;
+            goto done;
+        }
+        errno = EIO;
+        rc = -1;
+    }
     if (rc != 0) {
         int err = errno;
         if (rename(prev, path) != 0)
