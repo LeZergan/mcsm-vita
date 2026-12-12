@@ -202,6 +202,10 @@ static void log_emit_locked(int t, const char *fmt, va_list args) {
     log_write_file_locked(buffer_b, important || log_sync_locked());
 }
 
+int log_maybe_enabled(void) {
+    return atomic_load_explicit(&_log_enabled, memory_order_relaxed) != 0;
+}
+
 void _log_print(int t, const char *fmt, ...) {
     if (!fmt || atomic_load_explicit(&_log_enabled, memory_order_relaxed) == 0) return;
     int err = errno;

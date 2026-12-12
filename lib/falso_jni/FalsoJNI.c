@@ -25,6 +25,7 @@
 #include <string.h>
 #include <stdint.h>
 #include <stdatomic.h>
+#include <psp2/kernel/threadmgr.h>
 
 #include "FalsoJNI_ImplBridge.h"
 #include "FalsoJNI_Logger.h"
@@ -63,8 +64,13 @@ static TrackedRef **tracked_bucket(jobject obj) {
 }
 static atomic_flag g_tracked_refs_lock = ATOMIC_FLAG_INIT;
 
+/* The critical sections are a hash-chain walk. Spin briefly, then sleep: the
+ * Vita scheduler is strict-priority, so a waiter that only spins can keep a
+ * preempted lower-priority holder off its core indefinitely. */
 static void tracked_refs_lock(void) {
+    unsigned int spins = 0;
     while (atomic_flag_test_and_set_explicit(&g_tracked_refs_lock, memory_order_acquire)) {
+        if (++spins > 64u) sceKernelDelayThread(50);
     }
 }
 

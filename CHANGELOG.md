@@ -84,6 +84,15 @@ release says otherwise.
   copy 8 bytes at a time and read input a word at a time, were switched off on
   ARM, so the Vita ran the byte-by-byte loops. They are now on, using only access
   patterns the Vita's CPU handles in hardware. Not yet measured on a device.
+- **Opening a game archive costs less.** Every archive the engine opened was
+  first opened as a buffered stream (a 32 KB buffer and three seeks) that was
+  thrown away straight after, because the engine reads archives through a file
+  descriptor instead. Opening an asset now only checks its size; a stream is made
+  only if something reads the asset that way.
+- **Repeated JNI warnings no longer write to the card each time.** Warnings and
+  errors from the Java emulation are kept in release builds, and each one was
+  written to the card at once. A warning the game triggers over and over now
+  logs its first 8 occurrences and then 1 in 1024.
 - **A thread yield no longer sleeps for a millisecond.** The Vita pthread library
   implements `sched_yield` as a 1 ms sleep. On Android a yield costs microseconds,
   so every engine, FMOD or SDL wait loop built on it lost a full millisecond per
@@ -126,6 +135,10 @@ release says otherwise.
   `Get<Type>ArrayElements` return a copy, so a write through the returned pointer
   was lost. `GetStringUTFRegion` now ends its output with a NUL.
 - The `libshacccg.suprx` copy step logs whether it worked.
+- **The Java emulation's object lock can no longer starve a thread.** It only
+  spun, and on the Vita a spinning higher-priority thread can keep the
+  lower-priority thread holding the lock from ever running. It now sleeps
+  briefly after a short spin.
 - **Reused mutex memory is set up again.** If the game frees a mutex or
   condition variable without destroying it and creates a new one at the same
   address, the new one is now initialised instead of using the old pointer.

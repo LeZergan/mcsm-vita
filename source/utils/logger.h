@@ -78,6 +78,10 @@ void _log_print(int t, const char* fmt, ...)
 
 void log_reset_file(void);
 
+/* 0 only once game.txt `logging = off` has been read; lets a caller skip
+ * formatting a message nobody will see. Lock-free. */
+int log_maybe_enabled(void);
+
 #ifdef __cplusplus
 };
 #endif

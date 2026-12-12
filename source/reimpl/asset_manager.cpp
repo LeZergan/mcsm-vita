@@ -7,6 +7,7 @@
 #include <cstring>
 #include <cstdio>
 #include <dirent.h>
+#include <sys/stat.h>
 #include <libc_bridge/libc_bridge.h>
 #include <string>
 #include <fcntl.h>
@@ -83,6 +84,46 @@ static FILE *asset_fopen_with_retry(const char *path) {
     return f;
 }
 
+/* ★ LAZY STDIO. The engine opens every archive as AAssetManager_open +
+ * AAsset_openFileDescriptor, and the descriptor path (asset_vfd) opens the file
+ * itself. Opening a FILE here as well cost an fopen, a 32KB stdio buffer and
+ * three seeks per archive open, all thrown away by openFileDescriptor's fclose.
+ * AAssetManager_open now only stats the file; the stream is created on the
+ * first read/seek/getBuffer, positioned at the asset's logical offset. */
+static bool asset_ensure_open(aAsset *a) {
+    if (a->opened) return true;
+    if (!a->filename) return false;
+    FILE *f = asset_fopen_with_retry(a->filename);
+    if (!f) return false;
+#ifdef USE_SCELIBC_IO
+    if (a->bytesRead && sceLibcBridge_fseek(f, (long)a->bytesRead, SEEK_SET) != 0) {
+        sceLibcBridge_fclose(f);
+        return false;
+    }
+#else
+    setvbuf(f, NULL, _IOFBF, 32 * 1024);
+    if (a->bytesRead && fseek(f, (long)a->bytesRead, SEEK_SET) != 0) {
+        fclose(f);
+        return false;
+    }
+#endif
+    a->f = f;
+    a->opened = true;
+    return true;
+}
+
+/* Regular file (or anything not a directory, which fopen would refuse) whose
+ * size fits the long offsets stdio uses here. */
+static bool asset_stat_size(const char *path, size_t *size_out) {
+    struct stat st;
+    if (stat(path, &st) != 0 || S_ISDIR(st.st_mode) || st.st_size < 0 ||
+        (unsigned long long)st.st_size > (unsigned long long)LONG_MAX) {
+        return false;
+    }
+    *size_out = (size_t)st.st_size;
+    return true;
+}
+
 static std::string normalize_asset_dir_name(const char *dirName) {
     if (!dirName) return "";
     std::string normalized(dirName);
@@ -134,27 +175,15 @@ AAsset* AAssetManager_open(AAssetManager* mgr, const char* filename, int mode) {
     if (!a->filename) { delete a; return nullptr; }
     memcpy(a->filename, prefix, sizeof(prefix) - 1);
     memcpy(a->filename + sizeof(prefix) - 1, filename, n + 1);
-    a->f = asset_fopen_with_retry(a->filename);
-    if (!a->f) {
+    size_t length = 0;
+    bool found = asset_stat_size(a->filename, &length);
+    if (!found) {
         // Reuse the path allocation for the root-level fallback.
         memcpy(a->filename + sizeof(DATA_PATH) - 1, filename, n + 1);
-        a->f = asset_fopen_with_retry(a->filename);
+        found = asset_stat_size(a->filename, &length);
     }
-    if (!a->f) { free(a->filename); delete a; return nullptr; }
-    a->opened = true;
-#ifdef USE_SCELIBC_IO
-    long length = sceLibcBridge_fseek(a->f, 0, SEEK_END) == 0
-        ? sceLibcBridge_ftell(a->f) : -1;
-    if (length < 0 || sceLibcBridge_fseek(a->f, 0, SEEK_SET) != 0) {
-#else
-    setvbuf(a->f, NULL, _IOFBF, 32 * 1024);
-    long length = fseek(a->f, 0, SEEK_END) == 0 ? ftell(a->f) : -1;
-    if (length < 0 || fseek(a->f, 0, SEEK_SET) != 0) {
-#endif
-        AAsset_close((AAsset *)a);
-        return nullptr;
-    }
-    a->fileSize = (size_t)length;
+    if (!found) { free(a->filename); delete a; return nullptr; }
+    a->fileSize = length;   /* the stream itself opens lazily, see asset_ensure_open */
     return (AAsset *)a;
 }
 
@@ -179,9 +208,9 @@ int AAsset_read(AAsset* asset, void* buf, size_t count) {
     l_debug("AAsset_read<%p>(%p, %p, %zu)", __builtin_return_address(0), asset, buf, count);
     if (!asset) return -1;
     aAsset * a = (aAsset *) asset;
-    if (!a->opened) return -1;
     if (!count || a->bytesRead >= a->fileSize) return 0;
     if (!buf) return -1;
+    if (!asset_ensure_open(a)) return -1;
     if (count > a->fileSize - a->bytesRead) count = a->fileSize - a->bytesRead;
     if (count > INT_MAX) count = INT_MAX;
 #ifdef USE_SCELIBC_IO
@@ -203,24 +232,31 @@ off_t AAsset_seek(AAsset* asset, off_t offset, int whence) {
     l_debug("AAsset_seek(%p, %lld, %i)", asset, (long long)offset, whence);
     if (!asset) return (off_t)-1;
     aAsset * a = (aAsset *) asset;
-    if (!a->opened) return -1;
-    if (offset > LONG_MAX || offset < LONG_MIN) return -1;
+    /* The logical offset is tracked here, so the target needs no ftell, and a
+     * no-op seek (or any seek before the first read) touches no file at all. */
+    long long base;
+    switch (whence) {
+        case SEEK_SET: base = 0; break;
+        case SEEK_CUR: base = (long long)a->bytesRead; break;
+        case SEEK_END: base = (long long)a->fileSize; break;
+        default: return -1;
+    }
+    const long long target = base + (long long)offset;
+    if (target < 0 || target > (long long)LONG_MAX) return -1;
+    if (a->opened && (size_t)target != a->bytesRead) {
 #ifdef USE_SCELIBC_IO
-    if (sceLibcBridge_fseek(a->f, offset, whence) != 0) return -1;
-    long pos = sceLibcBridge_ftell(a->f);
+        if (sceLibcBridge_fseek(a->f, (long)target, SEEK_SET) != 0) return -1;
 #else
-    if (fseek(a->f, offset, whence) != 0) return -1;
-    long pos = ftell(a->f);
+        if (fseek(a->f, (long)target, SEEK_SET) != 0) return -1;
 #endif
-    if (pos < 0) return -1;
-    a->bytesRead = (size_t) pos;
-    return (off_t) pos;
+    }
+    a->bytesRead = (size_t)target;
+    return (off_t)target;
 }
 
 off_t AAsset_getRemainingLength(AAsset* asset) {
     if (!asset) return (off_t)-1;
     aAsset * a = (aAsset *) asset;
-    if (!a->opened) return -1;
     return a->bytesRead >= a->fileSize ? 0 : (off_t)(a->fileSize - a->bytesRead);
 }
 
@@ -314,11 +350,9 @@ const void * AAsset_getBuffer(AAsset* asset) {
 
     if (a->buffer) return a->buffer;
 
-    if (!a->opened && a->filename) {
-        a->f = asset_fopen_with_retry(a->filename);
-        if (!a->f) { l_error("AAsset_getBuffer: failed to re-open %s", a->filename); return NULL; }
-        a->opened = true;
-        a->bytesRead = 0;
+    if (!a->opened && a->filename && !asset_ensure_open(a)) {
+        l_error("AAsset_getBuffer: failed to open %s", a->filename);
+        return NULL;
     }
 
     if (!a->opened || !a->f) { l_error("AAsset_getBuffer: asset not open and no filename to re-open"); return NULL; }
