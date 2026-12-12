@@ -5,11 +5,20 @@ body:
   - type: markdown
     attributes:
       value: |
-        Thanks for testing MCSM Vita 1.10.
+        Thanks for testing MCSM Vita.
 
         This is a prerelease. New scenes can stutter while missing progcache entries compile, but freezes, dead stops, broken behavior, and severe or repeatable problems should still be reported.
 
         Do not upload APKs, OBBs, game assets, or private save data.
+
+  - type: input
+    id: version
+    attributes:
+      label: Loader version
+      description: The version in the VPK name you installed, for example `MCSM-1.11-logging.vpk` is 1.11.
+      placeholder: "Example: 1.11"
+    validations:
+      required: true
 
   - type: dropdown
     id: episode
@@ -62,6 +71,13 @@ body:
     validations:
       required: true
 
+  - type: input
+    id: slot
+    attributes:
+      label: Save slot
+      description: For missing choices or saves that do not load, say which slot you play in, and whether you started that slot on an older version.
+      placeholder: "Example: slot 2, started on 1.10"
+
   - type: dropdown
     id: frequency
     attributes:
@@ -112,7 +128,7 @@ body:
     attributes:
       label: Log file
       description: |
-        The current 1.10 build writes `ux0:data/mcsm/loader.log`. Drag the file in here.
+        The logging build writes `ux0:data/mcsm/loader.log`. Drag the file in here.
 
         To capture it: play until the problem happens, close the game (PS button, then close
         from the LiveArea if it is frozen), and copy the file off **before launching again** —
@@ -126,7 +142,7 @@ body:
     attributes:
       label: Checklist
       options:
-        - label: I am using the current MCSM 1.10 prerelease.
+        - label: I am using the latest MCSM Vita release.
           required: true
         - label: I know this build is a logging build and runs slower than normal, and I have not reported its framerate as a performance bug.
           required: false
