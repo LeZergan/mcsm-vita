@@ -1078,6 +1078,13 @@ static int resolve_tex_storage_format(GLenum internalformat, GLenum *format_out,
 #ifdef DEBUG_SOLOADER
 unsigned int g_frame_draw_calls = 0;
 unsigned long g_frame_draw_verts = 0;
+/* Engine glFlush/glFinish calls. On vitaGL each one ends the GXM scene (the next
+ * draw starts a new one and reloads the colour buffer); glFinish also waits for
+ * the GPU to go idle. Counted so a log can show whether the engine issues them
+ * every frame before anyone considers filtering them. */
+unsigned int g_frame_flush_calls = 0;
+unsigned int g_frame_finish_calls = 0;
+static uint32_t s_window_flush_calls = 0, s_window_finish_calls = 0;
 #endif
 
 #ifndef USE_PVR_PSP2
@@ -1686,8 +1693,9 @@ void gl_swap() {
              * self-slowing, WITH draws/verts + VRAM so we can read CPU-vs-GPU-vs-VRAM. */
             static unsigned s_dipc = 0;
             if (dt_ms > 40U && (s_dipc++ & 0xFU) == 0U) {
-                l_info("DIP-RENDER frame=%u dt=%ums draws=%u verts=%lu VRAM=%uKB RAM=%uKB",
+                l_info("DIP-RENDER frame=%u dt=%ums draws=%u verts=%lu flush=%u finish=%u VRAM=%uKB RAM=%uKB",
                        s_swap_counter, dt_ms, g_frame_draw_calls, g_frame_draw_verts,
+                       g_frame_flush_calls, g_frame_finish_calls,
                        (unsigned)(vglMemFree(VGL_MEM_VRAM) / 1024u), (unsigned)(vglMemFree(VGL_MEM_RAM) / 1024u));
             }
 
@@ -1723,12 +1731,15 @@ void gl_swap() {
                         if (!p95 && acc * 20U >= s_n * 19U) { p95 = i; break; }
                     }
                     l_info("PACING n=%u avg=%ufps p50=%uvb(%ufps) p95=%uvb(%ufps) max=%ums | "
-                           "vblanks 1:%u 2:%u 3:%u 4:%u 5:%u 6:%u 7:%u 7+:%u",
+                           "vblanks 1:%u 2:%u 3:%u 4:%u 5:%u 6:%u 7:%u 7+:%u | "
+                           "engine glFlush=%u glFinish=%u",
                            s_n, s_sum_ms ? (1000U * s_n / s_sum_ms) : 0U,
                            p50, p50 ? 60U / p50 : 0U,
                            p95, p95 ? 60U / p95 : 0U, s_max_ms,
                            s_bucket[1], s_bucket[2], s_bucket[3], s_bucket[4],
-                           s_bucket[5], s_bucket[6], s_bucket[7], s_bucket[0]);
+                           s_bucket[5], s_bucket[6], s_bucket[7], s_bucket[0],
+                           (unsigned)s_window_flush_calls, (unsigned)s_window_finish_calls);
+                    s_window_flush_calls = s_window_finish_calls = 0;
                     for (uint32_t i = 0; i < 8U; i++) s_bucket[i] = 0;
                     s_n = 0; s_max_ms = 0; s_sum_ms = 0;
                 }
@@ -1737,8 +1748,12 @@ void gl_swap() {
         }
         g_present_last_us = now_us;
 #ifdef DEBUG_SOLOADER
+        s_window_flush_calls += g_frame_flush_calls;
+        s_window_finish_calls += g_frame_finish_calls;
         g_frame_draw_calls = 0;
         g_frame_draw_verts = 0;
+        g_frame_flush_calls = 0;
+        g_frame_finish_calls = 0;
 #endif
     }
     // Record a real frame-present heartbeat so telemetry/watchdog can tell
@@ -2649,12 +2664,18 @@ void glDisable_soloader(GLenum cap) {
  * call shows up in the watchdog snapshot (glphase). glClear is non-blocking (mapped
  * straight to vitaGL), so it carries no marker. */
 void glFinish_soloader(void) {
+#ifdef DEBUG_SOLOADER
+    g_frame_finish_calls++;
+#endif
     launch_state_mark_gl_phase(5);
     glFinish();
     launch_state_mark_gl_phase(0);
 }
 
 void glFlush_soloader(void) {
+#ifdef DEBUG_SOLOADER
+    g_frame_flush_calls++;
+#endif
     launch_state_mark_gl_phase(6);
     glFlush();
     launch_state_mark_gl_phase(0);

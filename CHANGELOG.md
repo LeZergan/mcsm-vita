@@ -115,7 +115,12 @@ whether the change did what it should.
    line records the setting in use.
 5. **A fight QTE with the default `shoulders = both`.** It should still respond
    to L and R.
-6. **Audio pitch.** Sound should play at normal speed. A `FMODOUT: requested ...
+6. **Performance data.** Every `PACING` line now ends with `engine glFlush=N
+   glFinish=M` for the same window of frames. Each of those calls makes the Vita
+   GPU finish the scene it is drawing (and `glFinish` also waits for it), so a
+   count near the frame count means the engine does it every frame, which is
+   worth removing. Include a few `PACING` lines from a busy scene in a report.
+7. **Audio pitch.** Sound should play at normal speed. A `FMODOUT: requested ...
    Hz, hardware port opened at ... Hz` warning means the port opened at a
    different rate and FMOD was switched to it.
 
