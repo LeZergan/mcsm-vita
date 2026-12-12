@@ -2065,9 +2065,12 @@ static GLuint s_texlru_bound = 0;
  * legitimate TILING on power-of-two world textures -> stretched/garbage gameplay
  * surfaces. Record each texture's POT status at upload time so we can let POT
  * textures keep GL_REPEAT while still clamping NPOT (and unknown, to be safe).
- * 0 = unknown, 1 = POT, 2 = NPOT. Indexed by GL texture id. */
+ * One word holds both physical dimensions and the POT/half-size flags. */
 #define GL_TEX_POT_CAP 16384
-static uint8_t g_tex_pot[GL_TEX_POT_CAP];
+#define TEX_IS_HALF 0x80000000u
+#define TEX_IS_POT  0x40000000u
+#define TEX_DIM_MASK 0x7fffu
+static uint32_t g_tex_storage[GL_TEX_POT_CAP];
 
 /* ★ 2026-08-06 — the mip-completeness tracker that lived here has been REMOVED.
  *
@@ -2100,15 +2103,36 @@ static int gl_is_pow2(GLsizei v) {
     return v > 0 && (v & (v - 1)) == 0;
 }
 
-static void gl_tex_mark_pot(GLuint id, GLsizei w, GLsizei h) {
-    if (id == 0 || id >= GL_TEX_POT_CAP) {
-        return;
-    }
-    g_tex_pot[id] = (gl_is_pow2(w) && gl_is_pow2(h)) ? 1u : 2u;
+/* Keep byte counts representable, including the signed RGBA accounting
+ * below. The actual hardware texture limit is lower. */
+static int texture_dimensions_valid(GLsizei w, GLsizei h) {
+    return w > 0 && h > 0 && w <= 16384 && h <= 16384;
+}
+
+static void record_texture_storage(GLuint id, GLsizei w, GLsizei h, int half) {
+    if (!id || id >= GL_TEX_POT_CAP) return;
+    g_tex_storage[id] = (uint32_t)w | ((uint32_t)h << 15) |
+        ((gl_is_pow2(w) && gl_is_pow2(h)) ? TEX_IS_POT : 0u) |
+        (half ? TEX_IS_HALF : 0u);
 }
 
 static int gl_tex_is_known_pot(GLuint id) {
-    return id != 0 && id < GL_TEX_POT_CAP && g_tex_pot[id] == 1u;
+    return id && id < GL_TEX_POT_CAP && (g_tex_storage[id] & TEX_IS_POT);
+}
+
+static int dsamp_is(GLuint id) {
+    return id && id < GL_TEX_POT_CAP && (g_tex_storage[id] & TEX_IS_HALF);
+}
+
+/* Check physical coordinates before allocating conversion buffers. Avoid
+ * x+w overflow and leave untracked textures to the driver. */
+static int texture_region_valid(GLuint id, GLint x, GLint y, GLsizei w, GLsizei h) {
+    if (x < 0 || y < 0 || w <= 0 || h <= 0) return 0;
+    if (!id || id >= GL_TEX_POT_CAP || !g_tex_storage[id]) return 1;
+    const uint32_t storage = g_tex_storage[id];
+    const GLint tw = (GLint)(storage & TEX_DIM_MASK);
+    const GLint th = (GLint)((storage >> 15) & TEX_DIM_MASK);
+    return x <= tw && y <= th && w <= tw - x && h <= th - y;
 }
 /* Textures the engine asked to tile (REPEAT), recorded in clamp_repeat_wrap.
  * If a texture later proves POT, force_complete_filter restores REPEAT so POT
@@ -3182,7 +3206,7 @@ static inline void force_complete_filter_ex(GLenum target, int allow_nearest) {
     /* ELONGATION FIX (2026-07-16): if the engine asked for WRAP=REPEAT before the
      * upload (POT unknown then -> clamp_repeat_wrap forced CLAMP = stretched
      * tiling), restore REPEAT now that the upload has proved the texture POT. */
-    if (bt && bt < GL_TEX_POT_CAP && g_tex_want_repeat[bt] && g_tex_pot[bt] == 1u) {
+    if (gl_tex_is_known_pot(bt) && g_tex_want_repeat[bt]) {
         /* Restore REPEAT only on the axes the engine actually asked to tile. */
         if (g_tex_want_repeat[bt] & TEX_WANT_REPEAT_S)
             glTexParameteri(target, 0x2802 /*WRAP_S*/, 0x2901 /*GL_REPEAT*/);
@@ -3217,7 +3241,7 @@ void glCompressedTexImage2D_soloader(GLenum target, GLint level, GLenum internal
      * mostly 256x256). The real OOM is render-target/CPU-heap memory, not
      * texture size.) Keep the harmless mip-level>0 drop only — MIN_FILTER is
      * pinned LINEAR so level 0 alone stays complete. */
-    if (level > 0) {
+    if (level != 0 || imageSize <= 0 || !texture_dimensions_valid(width, height)) {
         return;
     }
 
@@ -3227,15 +3251,13 @@ void glCompressedTexImage2D_soloader(GLenum target, GLint level, GLenum internal
      * (a glGetIntegerv + up to 8 glGetError drains) on EVERY compressed upload
      * (~2900/scene load) — matches glTexImage2D_soloader's path. 2026-07-17. */
     GLint bound_texture = (GLint)s_texlru_bound;
-    gl_tex_mark_pot((GLuint)bound_texture, width, height);
     uint8_t *zero_compressed = NULL;
     const void *upload_data = data;
     int zero_upload = 0;
 
-    if (!data && imageSize > 0) {
-        zero_compressed = malloc((size_t)imageSize);
+    if (!data) {
+        zero_compressed = calloc(1, (size_t)imageSize);
         if (zero_compressed) {
-            memset(zero_compressed, 0, (size_t)imageSize);
             upload_data = zero_compressed;
             zero_upload = 1;
         } else {
@@ -3244,13 +3266,20 @@ void glCompressedTexImage2D_soloader(GLenum target, GLint level, GLenum internal
                    (unsigned)internalformat,
                    width,
                    height);
+            /* Use the same fallback as a driver allocation failure below.
+             * Never give a nonzero byte count with NULL compressed data. */
         }
     }
 
     texlru_before_upload((GLint)s_texlru_bound, imageSize);
-    glCompressedTexImage2D(target, level, internalformat, width, height, border, imageSize, upload_data);
-    GLenum err = glGetError();
-    texlru_after_upload((GLint)s_texlru_bound, imageSize, err);
+    GLenum err = 0x0505 /* GL_OUT_OF_MEMORY */;
+    if (upload_data) {
+        glCompressedTexImage2D(target, level, internalformat, width, height, border, imageSize, upload_data);
+        err = glGetError();
+    }
+    texlru_after_upload(bound_texture, imageSize, err);
+    if (target == GL_TEXTURE_2D && err == GL_NO_ERROR)
+        record_texture_storage((GLuint)bound_texture, width, height, 0);
     /* OOM FALLBACK (2026-06-22): when the compressed upload won't fit (PVR_PSP2
      * texture-object/pool ceiling — eviction gets close but a burst residual
      * remains), the texture is left empty/failed, and the engine's load-complete
@@ -3262,6 +3291,7 @@ void glCompressedTexImage2D_soloader(GLenum target, GLint level, GLenum internal
         (void)drain_gl_errors_limited();
         glTexImage2D(target, 0, GL_RGBA, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, ph_px);
         GLenum ph_err = glGetError();
+        if (ph_err == GL_NO_ERROR) record_texture_storage((GLuint)bound_texture, 1, 1, 0);
         static unsigned int s_ph = 0;
         if (s_ph++ < 24U)
             l_info("glCompressedTexImage2D: OOM -> 1x1 placeholder (tex=%d ph_err=0x%X)", bound_texture, (unsigned)ph_err);
@@ -3361,24 +3391,6 @@ static uint8_t *downsample_rgba8888_2x(const uint8_t *src, int w, int h,
     return dst;
 }
 
-/* Texture IDs whose storage we allocated at half-res, so glTexSubImage2D knows to
- * downsample its data and halve its region to match. Direct-indexed by texture id
- * (same convention/cap as g_tex_pot) so the mark can be CLEARED — a hash set could
- * only ever add, and a stale mark (id later re-specified at a non-downsampled size
- * or deleted+recycled) would make glTexSubImage2D halve sub-data into full-res
- * storage = corruption. Engine texture ids fit well under GL_TEX_POT_CAP (same as
- * the POT arrays). Single GL context -> no lock needed. */
-static uint8_t g_tex_dsamp[GL_TEX_POT_CAP];
-static void dsamp_mark(GLuint id) {
-    if (id && id < GL_TEX_POT_CAP) g_tex_dsamp[id] = 1u;
-}
-static void dsamp_unmark(GLuint id) {
-    if (id && id < GL_TEX_POT_CAP) g_tex_dsamp[id] = 0u;
-}
-static int dsamp_is(GLuint id) {
-    return id != 0 && id < GL_TEX_POT_CAP && g_tex_dsamp[id] == 1u;
-}
-
 /* Reset every per-texture-name table when a GL name goes away, so a recycled id
  * cannot inherit the previous texture's POT / wrap-intent / downsample state.
  * 1.10 declared this and never defined it. The live caller is the public
@@ -3395,28 +3407,21 @@ static void texture_name_forget(GLuint id) {
             if (g_diag_bound_texture_2d[unit] == id) g_diag_bound_texture_2d[unit] = 0;
     }
     if (!id || id >= GL_TEX_POT_CAP) return;
-    g_tex_pot[id] = 0u;
+    g_tex_storage[id] = 0u;
     g_tex_want_repeat[id] = 0u;
-    g_tex_dsamp[id] = 0u;
     texlru_forget(id);
 }
 
 /* ★ 2026-08-06 — THE MISSING glDeleteTextures WRAPPER.
  *
- * dynlib.c bound "glDeleteTextures" straight to vitaGL, so the loader never
- * learned that a texture name had been freed. Three per-NAME tables are indexed
- * by the GL id and were therefore never cleared:
- *
- *   g_tex_pot[id]          - is this texture power-of-two
- *   g_tex_want_repeat[id]  - the engine asked for WRAP=REPEAT on it
- *   g_tex_dsamp[id]        - its level 0 was downsampled, so glTexSubImage2D
- *                            must halve incoming sub-rectangles
+ * A deleted texture's physical dimensions, wrap intent and downsample flag
+ * must be cleared before GL reuses its name.
  *
  * GL recycles names aggressively: the id freed by one texture is handed straight
  * back by the next glGenTextures. The new texture then inherits the previous
  * one's flags. The damaging one is want_repeat, because force_complete_filter_ex
  * re-forces GL_REPEAT on both axes after an upload whenever
- * `g_tex_want_repeat[id] && g_tex_pot[id] == 1`. A character/face ATLAS that
+ * a POT texture has pending wrap intent. A character/face ATLAS that
  * lands on a name previously used by a tiling world texture is therefore given
  * REPEAT: UVs at the atlas cell edges wrap onto the neighbouring cell, which
  * tiles parts of the sheet across the model and puts dark seams along every cell
@@ -3424,7 +3429,7 @@ static void texture_name_forget(GLuint id) {
  * the "black lines on faces when zoomed out" report -- and it gets worse with
  * more NPCs on screen, because more texture churn means more name recycling.
  *
- * A stale g_tex_dsamp is the second hazard the tables' own comment warns about:
+ * A stale half-size flag is the second hazard the tables' own comment warns about:
  * it makes glTexSubImage2D halve sub-data into full-resolution storage.
  *
  * The reset function for exactly this already existed and was documented as
@@ -3508,6 +3513,7 @@ static void depthtex_forget(GLuint tex) {
 }
 
 static GLuint depthtex_make(GLuint tex, GLsizei w, GLsizei h) {
+    if (!tex || !texture_dimensions_valid(w, h)) return 0;
     int slot = -1;
     for (int i = 0; i < MCSM_DEPTHTEX_MAX; ++i) {
         if (g_depthtex_map[i].tex == tex) { slot = i; break; }          /* reuse */
@@ -3518,6 +3524,7 @@ static GLuint depthtex_make(GLuint tex, GLsizei w, GLsizei h) {
     GLint prev_rb = 0;
     glGetIntegerv(GL_RENDERBUFFER_BINDING, &prev_rb);
     if (!rbo) glGenRenderbuffers(1, &rbo);
+    if (!rbo) return 0;
     glBindRenderbuffer(GL_RENDERBUFFER, rbo);
     glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH24_STENCIL8, w, h);
     glBindRenderbuffer(GL_RENDERBUFFER, (GLuint)prev_rb);
@@ -3570,11 +3577,14 @@ void glTexImage2D_soloader(GLenum target, GLint level, GLint internalformat,
                            GLsizei width, GLsizei height, GLint border,
                            GLenum format, GLenum type, const void *pixels) {
     MCSM_DIAG_COUNT(s_count);
+    if (level < 0 || !texture_dimensions_valid(width, height)) return;
 
     /* Depth-stencil textures aren't supported by vitaGL -> back them with a
      * renderbuffer so the scene FBO actually gets a depth buffer (see shim note). */
     if ((GLenum)internalformat == GL_DEPTH_STENCIL || format == GL_DEPTH_STENCIL) {
         GLuint rbo = depthtex_make((GLuint)s_texlru_bound, width, height);
+        if (rbo && target == GL_TEXTURE_2D && level == 0 && s_texlru_bound < GL_TEX_POT_CAP)
+            g_tex_storage[s_texlru_bound] = 0;
         static unsigned int s = 0;
         if (s++ < 16U) {
             l_info("glTexImage2D: depth-stencil tex=%u %dx%d -> renderbuffer %u (vitaGL has no depth textures)",
@@ -3589,13 +3599,10 @@ void glTexImage2D_soloader(GLenum target, GLint level, GLint internalformat,
      * later glTexSubImage2D(level=N) targeting a non-existent level -> 795
      * GL_INVALID_OPERATION (0x502) errors that leaked driver texture-op slots
      * and ultimately caused the OOM. (MIN_FILTER is pinned LINEAR regardless.) */
-    if (level > 0 && dsamp_is((GLuint)s_texlru_bound)) {
+    if (target == GL_TEXTURE_2D && level > 0 && dsamp_is(s_texlru_bound)) {
         return;
     }
 
-    if (level == 0) {
-        gl_tex_mark_pot((GLuint)s_texlru_bound, width, height);
-    }
 
     const GLenum orig_internalformat = (GLenum)internalformat;
     const GLenum orig_format = format;
@@ -3799,7 +3806,6 @@ void glTexImage2D_soloader(GLenum target, GLint level, GLint internalformat,
         downsampled = downsample_rgba8888_2x(upload_pixels, width, height, converted, src_bgra);
         if (downsampled) {
             upload_pixels = downsampled;
-            dsamp_mark((GLuint)s_texlru_bound);
             static unsigned int s_ds = 0;
             if (s_ds++ < 16U) {
                 l_info("glTexImage2D: halve %dx%d RGBA -> %dx%d tex=%u (+data)",
@@ -3818,12 +3824,6 @@ void glTexImage2D_soloader(GLenum target, GLint level, GLint internalformat,
             l_error("glTexImage2D: cannot convert %dx%d BGRA, red and blue will be swapped",
                     width, height);
         }
-    }
-    if (target == GL_TEXTURE_2D && level == 0 && !downsampled) {
-        /* Full-res (re-)spec of this id: clear any stale half-res mark so a later
-         * glTexSubImage2D does NOT halve sub-data into this full-res storage
-         * (id reuse via glTexImage2D re-spec, or a recycled id after delete). */
-        dsamp_unmark((GLuint)s_texlru_bound);
     }
     GLint tlru_bound = (level == 0) ? (GLint)s_texlru_bound : 0;
     GLsizei tlru_bytes = (GLsizei)((long)width * (long)height * 4L); /* RGBA8888 (post-downsample) */
@@ -3858,6 +3858,10 @@ void glTexImage2D_soloader(GLenum target, GLint level, GLint internalformat,
                  upload_type,
                  upload_pixels);
     GLenum err = glGetError();
+    /* A failed replacement leaves the old allocation and its dimensions
+     * in force. Only commit the new metadata after a successful upload. */
+    if (target == GL_TEXTURE_2D && level == 0 && err == GL_NO_ERROR)
+        record_texture_storage((GLuint)tlru_bound, width, height, downsampled != NULL);
     texlru_after_upload(tlru_bound, tlru_bytes, err);
     pop_unpack_alignment(old_unpack_align);
     force_complete_filter(target);
@@ -3929,15 +3933,18 @@ void glTexImage2D_soloader(GLenum target, GLint level, GLint internalformat,
 void glCopyTexImage2D_soloader(GLenum target, GLint level, GLenum internalformat,
                                GLint x, GLint y, GLsizei width, GLsizei height,
                                GLint border) {
-    if (target == GL_TEXTURE_2D && level == 0) {
-        dsamp_unmark((GLuint)s_texlru_bound);
-    }
+    if (level < 0 || !texture_dimensions_valid(width, height)) return;
     glCopyTexImage2D(target, level, internalformat, x, y, width, height, border);
+    if (target == GL_TEXTURE_2D && level == 0)
+        record_texture_storage(s_texlru_bound, width, height, 0);
 }
 
 void glCopyTexSubImage2D_soloader(GLenum target, GLint level, GLint xoffset,
                                   GLint yoffset, GLint x, GLint y,
                                   GLsizei width, GLsizei height) {
+    if (level < 0 || xoffset < 0 || yoffset < 0 || !texture_dimensions_valid(width, height)) return;
+    if (target == GL_TEXTURE_2D && level == 0 &&
+        !texture_region_valid(s_texlru_bound, xoffset, yoffset, width, height)) return;
     if (target == GL_TEXTURE_2D && dsamp_is((GLuint)s_texlru_bound)) {
         static unsigned s_dropped = 0;
         if (s_dropped++ < 8U) {
@@ -3953,11 +3960,12 @@ void glTexSubImage2D_soloader(GLenum target, GLint level, GLint xoffset,
                               GLint yoffset, GLsizei width, GLsizei height,
                               GLenum format, GLenum type, const void *pixels) {
     MCSM_DIAG_COUNT(s_count);
+    if (level < 0 || xoffset < 0 || yoffset < 0 || !texture_dimensions_valid(width, height)) return;
 
     /* For downsampled textures we dropped level>0 in glTexImage2D, so drop their
      * level>0 sub-image fills too (the level doesn't exist). Normal textures keep
      * all levels — do NOT blanket-drop, that caused 795 0x502 errors. */
-    if (level > 0 && dsamp_is((GLuint)s_texlru_bound)) {
+    if (target == GL_TEXTURE_2D && level > 0 && dsamp_is(s_texlru_bound)) {
         return;
     }
 
@@ -3969,6 +3977,15 @@ void glTexSubImage2D_soloader(GLenum target, GLint level, GLint xoffset,
     uint8_t *converted_heap = NULL; /* what this call must free: never the scratch */
 
     const int into_halved = target == GL_TEXTURE_2D && level == 0 && dsamp_is(s_texlru_bound);
+    if (target == GL_TEXTURE_2D && level == 0 &&
+        !texture_region_valid(s_texlru_bound, xoffset >> into_halved, yoffset >> into_halved,
+                              width >> into_halved, height >> into_halved)) {
+        static unsigned dropped = 0;
+        if (dropped++ < 8u)
+            l_warn("glTexSubImage2D: dropped out-of-bounds %dx%d at %d,%d for texture %u",
+                   width, height, xoffset, yoffset, (unsigned)s_texlru_bound);
+        return;
+    }
     const int src_bgra = format == GL_BGRA_EXT && type == GL_UNSIGNED_BYTE;
     if (src_bgra) {
         upload_format = GL_RGBA;
@@ -4354,7 +4371,7 @@ void glUniformMatrix4fv_soloader(GLint location, GLsizei count, GLboolean transp
 
 void glTexStorage2D_soloader(GLenum target, GLsizei levels, GLenum internalformat,
                              GLsizei width, GLsizei height) {
-    if (levels <= 0 || width <= 0 || height <= 0) {
+    if (levels <= 0 || !texture_dimensions_valid(width, height)) {
         return;
     }
 
@@ -4382,6 +4399,7 @@ void glTexStorage2D_soloader(GLenum target, GLsizei levels, GLenum internalforma
     GLsizei h = height;
     for (GLsizei level = 0; level < levels; ++level) {
         glTexImage2D_soloader(target, level, format, w, h, 0, format, type, NULL);
+        if (w == 1 && h == 1) break;
         if (w > 1) {
             w >>= 1;
         }
