@@ -9,7 +9,7 @@
 #include <dirent.h>
 #include <sys/stat.h>
 #include <libc_bridge/libc_bridge.h>
-#include <string>
+#include <cstdlib>
 #include <fcntl.h>
 #include <cerrno>
 #include <new>
@@ -21,12 +21,19 @@ typedef struct aAsset {
     FILE* f;
     size_t bytesRead;
     size_t fileSize;
-    bool opened = false;
     void *buffer;
-    size_t bufferSize;
 } aAsset;
 
+/* Directory names must stay valid until close, even after sorting or
+ * growing the pointer array. Pack them into non-moving blocks. */
+struct AssetNames {
+    AssetNames *next;
+    size_t used;
+    size_t capacity;
+};
+
 typedef struct aAssetDirState {
+    AssetNames *names;
     char **entries;
     size_t count;
     size_t capacity;
@@ -89,10 +96,19 @@ static FILE *asset_fopen_with_retry(const char *path) {
  * itself. Opening a FILE here as well cost an fopen, a 32KB stdio buffer and
  * three seeks per archive open, all thrown away by openFileDescriptor's fclose.
  * AAssetManager_open now only stats the file; the stream is created on the
- * first read/seek/getBuffer, positioned at the asset's logical offset. */
+ * first stream read, positioned at the logical offset. */
+static void asset_close_stream(aAsset *a) {
+    if (!a->f) return;
+#ifdef USE_SCELIBC_IO
+    sceLibcBridge_fclose(a->f);
+#else
+    fclose(a->f);
+#endif
+    a->f = nullptr;
+}
+
 static bool asset_ensure_open(aAsset *a) {
-    if (a->opened) return true;
-    if (!a->filename) return false;
+    if (a->f) return true;
     FILE *f = asset_fopen_with_retry(a->filename);
     if (!f) return false;
 #ifdef USE_SCELIBC_IO
@@ -108,7 +124,6 @@ static bool asset_ensure_open(aAsset *a) {
     }
 #endif
     a->f = f;
-    a->opened = true;
     return true;
 }
 
@@ -124,21 +139,14 @@ static bool asset_stat_size(const char *path, size_t *size_out) {
     return true;
 }
 
-static std::string normalize_asset_dir_name(const char *dirName) {
-    if (!dirName) return "";
-    std::string normalized(dirName);
-    while (!normalized.empty() && normalized.front() == '/') normalized.erase(normalized.begin());
-    while (!normalized.empty() && normalized.back() == '/') normalized.pop_back();
-    return normalized;
-}
-
 static int asset_dir_entry_cmp(const void *a, const void *b) {
     const char *lhs = *(const char * const *)a;
     const char *rhs = *(const char * const *)b;
     return strcmp(lhs, rhs);
 }
 
-static bool asset_dir_push_entry(aAssetDirState *dir, const char *name) {
+static bool asset_dir_push_entry(aAssetDirState *dir, const char *prefix,
+                                 size_t prefix_len, const char *leaf) {
     if (dir->count == dir->capacity) {
         if (dir->capacity > SIZE_MAX / sizeof(char *) / 2) return false;
         size_t next = dir->capacity ? dir->capacity * 2 : 16;
@@ -147,9 +155,23 @@ static bool asset_dir_push_entry(aAssetDirState *dir, const char *name) {
         dir->entries = entries;
         dir->capacity = next;
     }
-    dir->entries[dir->count] = strdup(name);
-    if (!dir->entries[dir->count]) return false;
-    dir->count += 1;
+    const size_t leaf_len = strlen(leaf);
+    if (leaf_len == SIZE_MAX || prefix_len > SIZE_MAX - leaf_len - 1) return false;
+    const size_t bytes = prefix_len + leaf_len + 1;
+    AssetNames *b = dir->names;
+    if (!b || bytes > b->capacity - b->used) {
+        const size_t cap = bytes > 4096 ? bytes : 4096;
+        if (cap > SIZE_MAX - sizeof(AssetNames)) return false;
+        void *storage = malloc(sizeof(AssetNames) + cap);
+        if (!storage) return false;
+        b = new (storage) AssetNames{dir->names, 0, cap};
+        dir->names = b;
+    }
+    char *name = reinterpret_cast<char *>(b + 1) + b->used;
+    memcpy(name, prefix, prefix_len);
+    memcpy(name + prefix_len, leaf, leaf_len + 1);
+    b->used += bytes;
+    dir->entries[dir->count++] = name;
     return true;
 }
 
@@ -168,11 +190,11 @@ AAsset* AAssetManager_open(AAssetManager* mgr, const char* filename, int mode) {
     if (!filename || !*filename) return nullptr;
     constexpr char prefix[] = DATA_PATH "assets/";
     const size_t n = strlen(filename);
-    if (n > SIZE_MAX - sizeof(prefix)) return nullptr;
-    auto *a = new (std::nothrow) aAsset{};
-    if (!a) return nullptr;
-    a->filename = (char *)malloc(sizeof(prefix) + n);
-    if (!a->filename) { delete a; return nullptr; }
+    if (n > SIZE_MAX - sizeof(prefix) - sizeof(aAsset)) return nullptr;
+    void *storage = malloc(sizeof(aAsset) + sizeof(prefix) + n);
+    if (!storage) return nullptr;
+    auto *a = new (storage) aAsset{};
+    a->filename = reinterpret_cast<char *>(a + 1);
     memcpy(a->filename, prefix, sizeof(prefix) - 1);
     memcpy(a->filename + sizeof(prefix) - 1, filename, n + 1);
     size_t length = 0;
@@ -182,7 +204,7 @@ AAsset* AAssetManager_open(AAssetManager* mgr, const char* filename, int mode) {
         memcpy(a->filename + sizeof(DATA_PATH) - 1, filename, n + 1);
         found = asset_stat_size(a->filename, &length);
     }
-    if (!found) { free(a->filename); delete a; return nullptr; }
+    if (!found) { free(a); return nullptr; }
     a->fileSize = length;   /* the stream itself opens lazily, see asset_ensure_open */
     return (AAsset *)a;
 }
@@ -191,16 +213,9 @@ void AAsset_close(AAsset* asset) {
     l_debug("AAsset_close<%p>(%p)", __builtin_return_address(0), asset);
     if (asset) {
         aAsset * a = (aAsset *) asset;
-        free(a->filename);
-        if (a->opened) {
-#ifdef USE_SCELIBC_IO
-            sceLibcBridge_fclose(a->f);
-#else
-            fclose(a->f);
-#endif
-        }
-        if (a->buffer) { free(a->buffer); a->buffer = NULL; a->bufferSize = 0; }
-        delete a;
+        asset_close_stream(a);
+        free(a->buffer);
+        free(a);
     }
 }
 
@@ -210,9 +225,14 @@ int AAsset_read(AAsset* asset, void* buf, size_t count) {
     aAsset * a = (aAsset *) asset;
     if (!count || a->bytesRead >= a->fileSize) return 0;
     if (!buf) return -1;
-    if (!asset_ensure_open(a)) return -1;
     if (count > a->fileSize - a->bytesRead) count = a->fileSize - a->bytesRead;
     if (count > INT_MAX) count = INT_MAX;
+    if (a->buffer) {
+        memmove(buf, static_cast<const unsigned char *>(a->buffer) + a->bytesRead, count);
+        a->bytesRead += count;
+        return (int)count;
+    }
+    if (!asset_ensure_open(a)) return -1;
 #ifdef USE_SCELIBC_IO
     size_t ret = sceLibcBridge_fread(buf, 1, count, a->f);
 #else
@@ -241,9 +261,9 @@ off_t AAsset_seek(AAsset* asset, off_t offset, int whence) {
         case SEEK_END: base = (long long)a->fileSize; break;
         default: return -1;
     }
+    if (offset < -base || offset > (long long)LONG_MAX - base) return -1;
     const long long target = base + (long long)offset;
-    if (target < 0 || target > (long long)LONG_MAX) return -1;
-    if (a->opened && (size_t)target != a->bytesRead) {
+    if (a->f && (size_t)target != a->bytesRead) {
 #ifdef USE_SCELIBC_IO
         if (sceLibcBridge_fseek(a->f, (long)target, SEEK_SET) != 0) return -1;
 #else
@@ -267,35 +287,49 @@ off_t AAsset_getLength(AAsset* asset) {
 }
 
 AAssetDir* AAssetManager_openDir(AAssetManager* mgr, const char* dirName) {
-    std::string normalizedDirName = normalize_asset_dir_name(dirName);
-    std::string realDirPath = std::string(DATA_PATH) + "assets/";
-    std::string fallbackDirPath = std::string(DATA_PATH);
-    if (!normalizedDirName.empty()) { realDirPath += normalizedDirName + "/"; fallbackDirPath += normalizedDirName + "/"; }
-
+    /* Trim the two ends once and reuse one path allocation for both
+     * probes. No throwing std::string work in this -fno-exceptions build. */
+    const char *start = dirName ? dirName : "";
+    while (*start == '/') ++start;
+    size_t len = strlen(start);
+    while (len && start[len - 1] == '/') --len;
+    constexpr char root[] = DATA_PATH "assets/";
+    if (len > SIZE_MAX - sizeof(root) - 1) return nullptr;
     auto *dir = new (std::nothrow) aAssetDirState{};
     if (!dir) return nullptr;
-
-    DIR *osDir = opendir(realDirPath.c_str());
-    bool usingFallbackDir = false;
-    if (!osDir) { osDir = opendir(fallbackDirPath.c_str()); usingFallbackDir = osDir != NULL; }
+    char *path = static_cast<char *>(malloc(sizeof(root) + len + 1));
+    if (!path) { delete dir; return nullptr; }
+    memcpy(path, root, sizeof(root) - 1);
+    char *prefix = path + sizeof(root) - 1;
+    memcpy(prefix, start, len);
+    if (len) prefix[len++] = '/';
+    prefix[len] = 0;
+    DIR *osDir = opendir(path);
+    const bool usingFallbackDir = !osDir;
     if (!osDir) {
-        l_warn("AAssetManager_openDir<%p>(%p, %s): opendir failed for %s",
-               __builtin_return_address(0), mgr, dirName ? dirName : "(null)", realDirPath.c_str());
+        char *alt = path + sizeof(DATA_PATH) - 1;
+        memmove(alt, prefix, len + 1);
+        prefix = alt;
+        osDir = opendir(path);
+    }
+    if (!osDir) {
+        l_warn("AAssetManager_openDir: cannot open %s", path);
+        free(path);
         return (AAssetDir *)dir;
     }
+    (void)usingFallbackDir;
 
     struct dirent *entry = NULL;
     while ((entry = readdir(osDir)) != NULL) {
         if (strcmp(entry->d_name, ".") == 0 || strcmp(entry->d_name, "..") == 0) continue;
-        std::string assetName = normalizedDirName;
-        if (!assetName.empty()) assetName += "/";
-        assetName += entry->d_name;
-        if (!asset_dir_push_entry(dir, assetName.c_str())) {
+        if (!asset_dir_push_entry(dir, prefix, len, entry->d_name)) {
+            free(path);
             closedir(osDir);
             AAssetDir_close((AAssetDir *)dir);
             return nullptr;
         }
     }
+    free(path);
     closedir(osDir);
     if (dir->count > 1) qsort(dir->entries, dir->count, sizeof(char *), asset_dir_entry_cmp);
     l_debug("AAssetManager_openDir<%p>(%p, %s): %zu entries (%s)",
@@ -315,7 +349,11 @@ const char* AAssetDir_getNextFileName(AAssetDir* assetDir) {
 void AAssetDir_close(AAssetDir* assetDir) {
     if (assetDir) {
         aAssetDirState *dir = (aAssetDirState *)assetDir;
-        for (size_t i = 0; i < dir->count; ++i) free(dir->entries[i]);
+        while (dir->names) {
+            AssetNames *block = dir->names;
+            dir->names = block->next;
+            free(block);
+        }
         free(dir->entries);
         delete dir;
     }
@@ -326,15 +364,7 @@ int AAsset_openFileDescriptor(AAsset* asset, off_t* outStart, off_t* outLength) 
     aAsset * a = (aAsset *) asset;
     if (outStart) *outStart = 0;
     if (outLength) *outLength = a->fileSize;
-    if (a->opened) {
-#ifdef USE_SCELIBC_IO
-        sceLibcBridge_fclose(a->f);
-#else
-        fclose(a->f);
-#endif
-        a->opened = false;
-        a->f = NULL;
-    }
+    asset_close_stream(a);
     int ret = asset_vfd_open(a->filename, (off_t)a->fileSize);
     l_debug("AAsset_openFileDescriptor(%p/\"%s\", %p, %p): ret %i", asset, a->filename, outStart, outLength, ret);
     return ret;
@@ -350,13 +380,6 @@ const void * AAsset_getBuffer(AAsset* asset) {
 
     if (a->buffer) return a->buffer;
 
-    if (!a->opened && a->filename && !asset_ensure_open(a)) {
-        l_error("AAsset_getBuffer: failed to open %s", a->filename);
-        return NULL;
-    }
-
-    if (!a->opened || !a->f) { l_error("AAsset_getBuffer: asset not open and no filename to re-open"); return NULL; }
-
     if (a->fileSize == 0) {
 #ifdef DEBUG_SOLOADER
         if (log_count < 4U) { l_warn("AAsset_getBuffer: asset %s has 0 size", a->filename ? a->filename : "(null)"); log_count++; }
@@ -367,26 +390,33 @@ const void * AAsset_getBuffer(AAsset* asset) {
     void *buf = malloc(a->fileSize);
     if (!buf) { l_error("AAsset_getBuffer: malloc(%zu) failed for %s", a->fileSize, a->filename ? a->filename : "(null)"); return NULL; }
 
-    const long saved = (long)a->bytesRead;
+    /* A full read never moves the logical cursor. On failure the next
+     * stream read reopens there. On success it reads from memory. */
+    const size_t saved = a->bytesRead;
+    a->bytesRead = 0;
+    bool ready = true;
+    if (!a->f) ready = asset_ensure_open(a);
+    else {
 #ifdef USE_SCELIBC_IO
-    if (sceLibcBridge_fseek(a->f, 0, SEEK_SET)) { free(buf); return NULL; }
-    size_t nread = sceLibcBridge_fread(buf, 1, a->fileSize, a->f);
-    int restored = sceLibcBridge_fseek(a->f, saved, SEEK_SET);
+        ready = sceLibcBridge_fseek(a->f, 0, SEEK_SET) == 0;
 #else
-    if (fseek(a->f, 0, SEEK_SET)) { free(buf); return NULL; }
-    size_t nread = fread(buf, 1, a->fileSize, a->f);
-    int restored = fseek(a->f, saved, SEEK_SET);
+        ready = fseek(a->f, 0, SEEK_SET) == 0;
 #endif
-    if (restored != 0) {
-        a->bytesRead = nread;
-        free(buf);
-        return NULL;
     }
+    a->bytesRead = saved;
+    size_t nread = 0;
+    if (ready) {
+#ifdef USE_SCELIBC_IO
+        nread = sceLibcBridge_fread(buf, 1, a->fileSize, a->f);
+#else
+        nread = fread(buf, 1, a->fileSize, a->f);
+#endif
+    }
+    asset_close_stream(a);
 
     if (nread != a->fileSize) { l_error("AAsset_getBuffer: read %zu/%zu bytes for %s", nread, a->fileSize, a->filename ? a->filename : "(null)"); free(buf); return NULL; }
 
     a->buffer = buf;
-    a->bufferSize = a->fileSize;
 
 #ifdef DEBUG_SOLOADER
     if (log_count < 8U) { l_info("AAsset_getBuffer: %s -> %p (%zu bytes)", a->filename ? a->filename : "(null)", buf, a->fileSize); log_count++; }
