@@ -4,10 +4,11 @@
 #
 #   NORMAL SETUP: change ONE word, save, then restart the game.
 
-profile = balanced
+profile = performance
 
-#   balanced    = RECOMMENDED: clear picture and steady all-round setup
-#   performance = fastest preset
+#   performance = 640x362, shorter view distance and no outline or shadow pass
+#                 Targets 30 fps with full-rate movement and facial animation.
+#   balanced    = 720x408, longer view distance and outlines
 #   quality     = best picture; demanding scenes may run slower
 #   battery     = lower power use
 #   custom      = use Easy or Advanced Custom below
