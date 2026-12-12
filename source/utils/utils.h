@@ -138,13 +138,13 @@ bool file_mkpath(const char * path, mode_t mode);
  */
 bool file_save(const char * path, const uint8_t * buffer, size_t size);
 
+/* Verify the staged file before publishing. On filesystems that refuse
+ * replacement, keep the old name recoverable until publication completes. */
+int file_commit_staged(const char *staged, const char *path);
+int file_sync_save_fd(int fd);
+
 /**
- * Save buffer contents into a file, committing by rename.
- *
- * Unlike file_save(), an interrupted call cannot leave the destination truncated:
- * the data is staged in a `<path>.new` sidecar, its size verified on the card, and
- * only then renamed into place. Use this for anything the player would notice
- * losing -- save bundles, event logs, property sets.
+ * Save and read back the staged contents before replacing the destination.
  *
  * @param[in] path   Full path of the target file.
  * @param[in] buffer Buffer containing data to save.
