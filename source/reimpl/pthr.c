@@ -45,7 +45,11 @@ enum {
 
 #define PTHR_INLINE static inline __attribute__((always_inline))
 
-static void **initializedObjects;
+/* Each emulated object's address and the real object published in it. The
+ * pair tells a re-init of a live object (leave it) from storage the game
+ * freed without destroying and handed to a new object (initialize again). */
+typedef struct { const void *obj; void *real; } PthrEntry;
+static PthrEntry *initializedObjects;
 static SceKernelLwMutexWork pthr_mutex;
 static atomic_int pthr_state = ATOMIC_VAR_INIT(0);
 static unsigned object_count, object_capacity;
@@ -72,13 +76,13 @@ static int registry_lock(void) {
  * only visit active objects. All registry access holds pthr_mutex. */
 static int object_index(const void *object) {
     for (unsigned i = 0; i < object_count; ++i)
-        if (initializedObjects[i] == object) return (int)i;
+        if (initializedObjects[i].obj == object) return (int)i;
     return -1;
 }
 
 static void remove_object(unsigned index) {
     initializedObjects[index] = initializedObjects[--object_count];
-    initializedObjects[object_count] = NULL;
+    initializedObjects[object_count] = (PthrEntry){ NULL, NULL };
 }
 
 /* Grow rather than fail: a full fixed table used to only lose dedup, but
@@ -86,7 +90,7 @@ static void remove_object(unsigned index) {
 static int reserve_object(void) {
     if (object_count < object_capacity) return 0;
     unsigned capacity = object_capacity ? object_capacity * 2 : PTHR_MAX_OBJECTS;
-    void **grown = realloc(initializedObjects, capacity * sizeof(*grown));
+    PthrEntry *grown = realloc(initializedObjects, capacity * sizeof(*grown));
     if (!grown) return ENOMEM;
     initializedObjects = grown;
     object_capacity = capacity;
@@ -114,15 +118,29 @@ PTHR_INLINE int _attr_t_static_init(pthread_attr_t_bionic * attr) {
     return 0;
 }
 
+/* Called with the registry held. An explicit init on a registered address
+ * whose published pointer no longer matches means the game freed the old
+ * object without destroying it and reused the storage: forget the stale
+ * entry (its real object is leaked, never freed under a possible waiter) so
+ * the caller initializes afresh instead of locking through garbage. */
+static int registered_live(const void *object, void *published, int explicit_init) {
+    const int index = object_index(object);
+    if (index < 0) return 0;
+    if (!explicit_init || initializedObjects[index].real == published) return 1;
+    remove_object((unsigned)index);
+    return 0;
+}
+
 // null check for `mutex` param must be performed before this, `attr` is fine as null
-PTHR_INLINE int _mutex_t_static_init(pthread_mutex_t_bionic * mutex, const pthread_mutexattr_t * attr) {
+PTHR_INLINE int _mutex_t_static_init(pthread_mutex_t_bionic * mutex, const pthread_mutexattr_t * attr,
+                                     int explicit_init) {
     int ret = 0, kind = PTHREAD_MUTEX_NORMAL;
 
     /* Hold the lock across the ENTIRE check-init-remember so two threads can't
      * both initialize the same statically-initialized mutex (which produced two
      * real mutexes and a missed-wakeup race). */
     PTHR_LOCK
-    if (object_index(mutex) >= 0) {
+    if (registered_live(mutex, __atomic_load_n(&mutex->real_ptr, __ATOMIC_ACQUIRE), explicit_init)) {
         PTHR_UNLOCK
         return 0;
     }
@@ -162,7 +180,7 @@ PTHR_INLINE int _mutex_t_static_init(pthread_mutex_t_bionic * mutex, const pthre
          * without PTHR_LOCK) can never observe a non-null pointer to a
          * half-initialized mutex on a concurrent first-touch. */
         __atomic_store_n(&mutex->real_ptr, real, __ATOMIC_RELEASE);
-        initializedObjects[object_count++] = mutex;
+        initializedObjects[object_count++] = (PthrEntry){ mutex, real };
     } else {
         free(real);
         l_error("mutex initialization for %p has failed", mutex);
@@ -173,14 +191,15 @@ PTHR_INLINE int _mutex_t_static_init(pthread_mutex_t_bionic * mutex, const pthre
 }
 
 // null check for `cond` param must be performed before this, `attr` is fine as null
-PTHR_INLINE int _cond_t_static_init(pthread_cond_t_bionic * cond, const pthread_condattr_t * attr) {
+PTHR_INLINE int _cond_t_static_init(pthread_cond_t_bionic * cond, const pthread_condattr_t * attr,
+                                    int explicit_init) {
     int ret = 0;
 
     /* Atomic check-init-remember (see _mutex_t_static_init) to avoid two
      * threads creating two real conds for the same statically-initialized cond,
      * which caused signals/waits to target different conds → missed wakeup. */
     PTHR_LOCK
-    if (object_index(cond) >= 0) {
+    if (registered_live(cond, __atomic_load_n(&cond->real_ptr, __ATOMIC_ACQUIRE), explicit_init)) {
         PTHR_UNLOCK
         return 0;
     }
@@ -202,7 +221,7 @@ PTHR_INLINE int _cond_t_static_init(pthread_cond_t_bionic * cond, const pthread_
     if (ret == 0) {
         /* Publish only after full init, release-ordered (see _mutex_t_static_init). */
         __atomic_store_n(&cond->real_ptr, real, __ATOMIC_RELEASE);
-        initializedObjects[object_count++] = cond;
+        initializedObjects[object_count++] = (PthrEntry){ cond, real };
     } else {
         free(real);
         l_error("cond initialization for %p has failed", cond);
@@ -397,7 +416,7 @@ int pthread_kill_soloader(pthread_t thread, int sig)
 int pthread_mutex_init_soloader(pthread_mutex_t_bionic *uid, const pthread_mutexattr_t *attr)
 {
     if (!uid) return EINVAL;
-    return _mutex_t_static_init(uid, attr);
+    return _mutex_t_static_init(uid, attr, 1);
 }
 
 int pthread_mutex_destroy_soloader(pthread_mutex_t_bionic *mutex)
@@ -429,7 +448,7 @@ int pthread_mutex_lock_soloader(pthread_mutex_t_bionic *mutex)
      * 1024-entry scan for the common inited case. */
     pthread_mutex_t *rp = __atomic_load_n(&mutex->real_ptr, __ATOMIC_ACQUIRE);
     if ((uintptr_t)rp > 0x10000u) return pthread_mutex_lock(rp);
-    int rc = _mutex_t_static_init(mutex, NULL);
+    int rc = _mutex_t_static_init(mutex, NULL, 0);
     if (rc) return rc;
     return pthread_mutex_lock(mutex->real_ptr);
 }
@@ -439,7 +458,7 @@ int pthread_mutex_trylock_soloader(pthread_mutex_t_bionic *mutex)
     if (!mutex) return EINVAL;
     pthread_mutex_t *rp = __atomic_load_n(&mutex->real_ptr, __ATOMIC_ACQUIRE);
     if ((uintptr_t)rp > 0x10000u) return pthread_mutex_trylock(rp);
-    int rc = _mutex_t_static_init(mutex, NULL);
+    int rc = _mutex_t_static_init(mutex, NULL, 0);
     if (rc) return rc;
     return pthread_mutex_trylock(mutex->real_ptr);
 }
@@ -462,7 +481,7 @@ int pthread_cond_init_soloader(pthread_cond_t_bionic *cond,
 {
     if (!cond) return EINVAL;
 
-    return _cond_t_static_init(cond, attr);
+    return _cond_t_static_init(cond, attr, 1);
 }
 
 int pthread_cond_destroy_soloader(pthread_cond_t_bionic *cond)
@@ -486,7 +505,7 @@ static inline int resolve_condition(pthread_cond_t_bionic *cond, pthread_cond_t 
     if (!cond) return EINVAL;
     pthread_cond_t *real = __atomic_load_n(&cond->real_ptr, __ATOMIC_ACQUIRE);
     if ((uintptr_t)real <= 0x10000u) {
-        int rc = _cond_t_static_init(cond, NULL);
+        int rc = _cond_t_static_init(cond, NULL, 0);
         if (rc) return rc;
         real = cond->real_ptr;
     }

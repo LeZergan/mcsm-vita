@@ -142,8 +142,11 @@ int file_commit_staged(const char *staged, const char *path) {
     if (rename(path, prev) != 0) goto done;
     rc = rename(staged, path);
     if (rc == 0 && file_size(path) != (long long)src.st_size) {
-        /* Keep the previous copy if publication cannot be confirmed. */
-        if (rename(path, staged) != 0) {
+        /* Keep the previous copy if publication cannot be confirmed. If the
+         * unverified file cannot be moved back, drop it: left at the live path
+         * it would look intact to the boot pass, which then retires the good
+         * .mcsm-prev. */
+        if (rename(path, staged) != 0 && remove(path) != 0) {
             l_error("SAVEIO: size verification failed, rollback retained at %s", prev);
             errno = EIO;
             rc = -1;
@@ -447,9 +450,19 @@ static bool file_save_sceio(const char *path, const uint8_t *buffer, size_t size
             written += (size_t)chunk;
         }
 
+        /* Best effort, like file_sync_save_fd: some cards reject the per-file
+         * sync, and the data is already written. Only a failed close counts. */
         int sync_rc = sceIoSyncByFd(fd, 0);
         int close_rc = sceIoClose(fd);
-        if (sync_rc < 0 || close_rc < 0) return false;
+        if (sync_rc < 0) {
+            static int warned = 0;
+            if (!warned) {
+                warned = 1;
+                l_warn("file_save_sceio: sceIoSyncByFd(\"%s\") = 0x%08X, continuing",
+                       open_path, (unsigned)sync_rc);
+            }
+        }
+        if (close_rc < 0) return false;
         if (open_path != path) {
             l_info("file_save_sceio: wrote \"%s\" via alternate path for \"%s\".", open_path, path);
         }

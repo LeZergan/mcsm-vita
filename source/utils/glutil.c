@@ -5003,7 +5003,8 @@ void load_shader(GLuint shader, const char * string, size_t length) {
         free(buffer);
         skip_next_compile = GL_TRUE;
     } else {
-        glShaderSource(shader, 1, &string, &length);
+        const GLint source_len = (GLint)length;   /* GLint*, not size_t* */
+        glShaderSource(shader, 1, &string, &source_len);
         strcpy(next_shader_fname, gxp_path);
     }
 
