@@ -25,6 +25,7 @@
 
 #include <stdio.h>
 #include <malloc.h>
+#include <stddef.h>
 #include <stdint.h>
 #ifdef __ARM_NEON
 #include <arm_neon.h>
@@ -155,10 +156,12 @@ typedef struct program_uniform_cache {
     GLuint program;
     int valid;
     int uniform_count;
+    unsigned stamp; /* LRU age: bumped on create/refresh, oldest is evicted */
     program_uniform_entry uniforms[PROGRAM_UNIFORM_CAP];
 } program_uniform_cache;
 
 static program_uniform_cache g_program_uniform_cache[PROGRAM_CACHE_CAP];
+static unsigned g_program_cache_clock = 0;
 static GLuint g_uniform_current_program = 0;
 
 #ifndef MCSM_FAST_FINAL_RUNTIME
@@ -714,10 +717,21 @@ static program_uniform_cache *program_cache_get(GLuint program, int create) {
         return NULL;
     }
     if (!free_slot) {
-        free_slot = &g_program_uniform_cache[program % PROGRAM_CACHE_CAP];
+        /* Evict the least recently (re)built table. The old `program % CAP` victim
+         * let two programs that share a residue evict each other forever while the
+         * other 31 slots kept long-dead programs. Telltale links a few hundred
+         * programs per scene, so this runs often. Eviction costs no correctness
+         * (the split resolver rebuilds a missing table on demand), only time. */
+        free_slot = &g_program_uniform_cache[0];
+        for (int i = 1; i < PROGRAM_CACHE_CAP; ++i) {
+            if (g_program_uniform_cache[i].stamp < free_slot->stamp) {
+                free_slot = &g_program_uniform_cache[i];
+            }
+        }
     }
-    memset(free_slot, 0, sizeof(*free_slot));
+    memset(free_slot, 0, offsetof(program_uniform_cache, uniforms));
     free_slot->program = program;
+    free_slot->stamp = ++g_program_cache_clock;
     return free_slot;
 }
 
@@ -838,6 +852,7 @@ static void program_cache_refresh(GLuint program) {
 
     cache->valid = 0;
     cache->uniform_count = 0;
+    cache->stamp = ++g_program_cache_clock;
 
     glGetProgramiv(program, GL_LINK_STATUS, &link_status);
     if (link_status != GL_TRUE) {
@@ -915,17 +930,29 @@ typedef struct UniformSplitMemo {
     GLint el[64];
 } UniformSplitMemo;
 
-static UniformSplitMemo g_uniform_split_memo[256];
+/* 512 live (program, location, count) triples. A Telltale scene draws with a
+ * hundred-plus programs, several register arrays each; at 256 a busy frame could
+ * cycle the LRU and push every upload through the resolver (O(memo) victim scan,
+ * snprintf and name lookups per call) instead of the chained hit below. ~140 KB. */
+#define SPLIT_MEMO_CAP 512u
+#define SPLIT_INDEX_CAP 2048u /* power of two, 4 buckets per memo slot */
+
+static UniformSplitMemo g_uniform_split_memo[SPLIT_MEMO_CAP];
 static unsigned g_uniform_split_clock = 0;
-static unsigned g_uniform_split_index[1024];
+static unsigned g_uniform_split_index[SPLIT_INDEX_CAP];
 /* One-based chains keep collisions local to their bucket. Unlink before
  * reusing a slot so a relink can never resolve stale uniform locations. */
-static unsigned g_split_next[256];
+static unsigned g_split_next[SPLIT_MEMO_CAP];
+#ifdef DEBUG_SOLOADER
+/* Resolver entries since the last PACING line; a steadily non-zero value in a
+ * scene that is not loading anything new means the memo is thrashing. */
+static unsigned g_uniform_split_resolves = 0;
+#endif
 
 static inline unsigned split_hash(GLuint program, GLint location, GLsizei count) {
     return (((unsigned)program * 2654435761u) ^
             ((unsigned)location * 40503u) ^
-            ((unsigned)count * 2246822519u)) & 1023u;
+            ((unsigned)count * 2246822519u)) & (SPLIT_INDEX_CAP - 1u);
 }
 
 static void split_unlink(unsigned slot) {
@@ -937,7 +964,7 @@ static void split_unlink(unsigned slot) {
 }
 
 static void uniform_split_memo_forget(GLuint program) {
-    for (unsigned i = 0; i < 256; ++i)
+    for (unsigned i = 0; i < SPLIT_MEMO_CAP; ++i)
         if (g_uniform_split_memo[i].state && g_uniform_split_memo[i].prog == program)
             split_unlink(i);
 }
@@ -948,6 +975,24 @@ static void uniform_split_memo_forget(GLuint program) {
 __attribute__((noinline))
 static int gl_uniform4fv_split_resolve(GLuint program, GLint location, GLsizei count,
                                        const GLfloat *value, unsigned hkey) {
+#ifdef DEBUG_SOLOADER
+    g_uniform_split_resolves++;
+#endif
+    /* The 32-entry name table only holds the most recently linked programs, and a
+     * scene load links far more than that before the first of them is drawn. If
+     * this program's table was evicted (or a bare glGetUniformLocation re-created
+     * it without the full active-uniform list), base_name came back NULL, the triple
+     * was memoised as NO-SPLIT for good, and a register array declared as separate
+     * U<bank>_<n> uniforms was then uploaded whole to its first element's location,
+     * so elements 1..n-1 never received their values. Rebuild the table from GL
+     * first. refresh() only forgets this program's memo entries, and this triple
+     * has none yet (that is why we are here). */
+    {
+        const program_uniform_cache *pc = program_cache_get(program, 0);
+        if (!pc || !pc->valid) {
+            program_cache_refresh(program);
+        }
+    }
     const char *base_name = program_cache_name_for_location(program, location);
     int bank = 0, base_index = 0;
     GLint element_locations[64];
@@ -961,7 +1006,7 @@ static int gl_uniform4fv_split_resolve(GLuint program, GLint location, GLsizei c
     }
 
     unsigned slot = 0;
-    for (unsigned i = 0; i < 256; ++i) {
+    for (unsigned i = 0; i < SPLIT_MEMO_CAP; ++i) {
         if (!g_uniform_split_memo[i].state) { slot = i; break; }
         if (g_uniform_split_memo[i].used < g_uniform_split_memo[slot].used) slot = i;
     }
@@ -1738,14 +1783,15 @@ void gl_swap() {
                     extern unsigned mcsm_sched_yield_calls_take(void);
                     l_info("PACING n=%u avg=%ufps p50=%uvb(%ufps) p95=%uvb(%ufps) max=%ums | "
                            "vblanks 1:%u 2:%u 3:%u 4:%u 5:%u 6:%u 7:%u 7+:%u | "
-                           "engine glFlush=%u glFinish=%u sched_yield=%u",
+                           "engine glFlush=%u glFinish=%u sched_yield=%u usplit_miss=%u",
                            s_n, s_sum_ms ? (1000U * s_n / s_sum_ms) : 0U,
                            p50, p50 ? 60U / p50 : 0U,
                            p95, p95 ? 60U / p95 : 0U, s_max_ms,
                            s_bucket[1], s_bucket[2], s_bucket[3], s_bucket[4],
                            s_bucket[5], s_bucket[6], s_bucket[7], s_bucket[0],
                            (unsigned)s_window_flush_calls, (unsigned)s_window_finish_calls,
-                           mcsm_sched_yield_calls_take());
+                           mcsm_sched_yield_calls_take(), g_uniform_split_resolves);
+                    g_uniform_split_resolves = 0;
                     s_window_flush_calls = s_window_finish_calls = 0;
                     for (uint32_t i = 0; i < 8U; i++) s_bucket[i] = 0;
                     s_n = 0; s_max_ms = 0; s_sum_ms = 0;

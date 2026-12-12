@@ -62,6 +62,21 @@ release says otherwise.
   poll, so a missed release cannot leave a button stuck. Slow touch drags are kept,
   and the first touch point is never replaced.
 
+### Graphics
+
+- **Shader constant arrays keep every element after a busy load.** The engine
+  uploads some shader constants as one array to its first register, and the
+  loader splits that upload over the separate `U<bank>_<n>` uniforms the shaders
+  declare. To find them it used a table of only the 32 most recently linked
+  programs. A scene load links many more than that, so a program first drawn
+  after its table was dropped had the whole array sent to its first register,
+  and the loader kept that decision for as long as the program existed. The
+  other registers then kept old values. The table is now rebuilt from GL when it
+  is missing, and the least recently used program is dropped instead of a fixed
+  slot per program number. The split cache also holds 512 entries instead of 256,
+  so a busy frame no longer pushes uploads back through the slow lookup. Which
+  materials this affected on a device is not yet known.
+
 ### Performance
 
 - **Hooked engine functions no longer rewrite their own code on every call.**
@@ -178,8 +193,11 @@ whether the change did what it should.
    GPU finish the scene it is drawing (and `glFinish` also waits for it), so a
    count near the frame count means the engine does it every frame, which is
    worth removing. The line also ends with `sched_yield=K`, the number of engine
-   yields in the window. Include a few `PACING` lines from a busy scene in a
-   report.
+   yields in the window, and `usplit_miss=U`, the number of shader array uploads
+   the loader had to look up again. Once a scene has loaded, `usplit_miss`
+   should stay near 0; if it keeps climbing in a scene that loads nothing new,
+   the split cache is too small. Include a few `PACING` lines from a busy scene
+   in a report.
 7. **Audio pitch.** Sound should play at normal speed. A `FMODOUT: requested ...
    Hz, hardware port opened at ... Hz` warning means the port opened at a
    different rate and FMOD was switched to it.
