@@ -43,7 +43,7 @@ static inline int pthr_bionic_rc(int rc) {
     }
 }
 
-#define PTHR_MAX_OBJECTS 1024
+#define PTHR_INITIAL_CAPACITY 1024u
 
 #define BIONIC_PTHREAD_COND_INITIALIZER              0
 #define BIONIC_PTHREAD_MUTEX_INITIALIZER             0
@@ -90,26 +90,62 @@ static int registry_lock(void) {
 #define PTHR_LOCK do { if (registry_lock()) return EAGAIN; } while (0);
 #define PTHR_UNLOCK sceKernelUnlockLwMutex(&pthr_mutex, 1);
 
-/* Keep the live prefix dense so insert is constant time and lookups
- * only visit active objects. All registry access holds pthr_mutex. */
+/* Registry calls serialize all first-use and destruction work. Scene changes
+ * create batches of objects. Use an open-addressed table so this mutex is
+ * held for a short probe instead of a walk over all live objects. Capacity
+ * is a power of two, kept at most 3/4 full. Null marks an empty bucket. */
+static unsigned object_hash(const void *object) {
+    uint32_t bits = (uint32_t)(uintptr_t)object;
+    bits ^= bits >> 16;
+    bits *= 0x7feb352du;
+    return bits ^ (bits >> 15);
+}
+
+static unsigned object_bucket(const PthrEntry *table, unsigned capacity, const void *object) {
+    const unsigned mask = capacity - 1;
+    unsigned i = object_hash(object) & mask;
+    while (table[i].obj && table[i].obj != object) i = (i + 1) & mask;
+    return i;
+}
+
 static int object_index(const void *object) {
-    for (unsigned i = 0; i < object_count; ++i)
-        if (initializedObjects[i].obj == object) return (int)i;
-    return -1;
+    if (!object || !object_count) return -1;
+    unsigned i = object_bucket(initializedObjects, object_capacity, object);
+    return initializedObjects[i].obj ? (int)i : -1;
 }
 
-static void remove_object(unsigned index) {
-    initializedObjects[index] = initializedObjects[--object_count];
-    initializedObjects[object_count] = (PthrEntry){ NULL, NULL };
+static void register_object(const void *object, void *real) {
+    unsigned i = object_bucket(initializedObjects, object_capacity, object);
+    initializedObjects[i] = (PthrEntry){object, real};
+    ++object_count;
 }
 
-/* Grow rather than fail: a full fixed table used to only lose dedup, but
- * refusing here would make every later lock/wait on a new object fail. */
+/* Back-shift only entries whose probe path crosses the hole. Masked
+ * distances handle a run spanning the final and first buckets. */
+static void remove_object(unsigned hole) {
+    const unsigned mask = object_capacity - 1;
+    for (unsigned i = (hole + 1) & mask; initializedObjects[i].obj; i = (i + 1) & mask) {
+        const unsigned base = object_hash(initializedObjects[i].obj) & mask;
+        if (((hole - base) & mask) < ((i - base) & mask)) {
+            initializedObjects[hole] = initializedObjects[i];
+            hole = i;
+        }
+    }
+    initializedObjects[hole] = (PthrEntry){NULL, NULL};
+    --object_count;
+}
+
 static int reserve_object(void) {
-    if (object_count < object_capacity) return 0;
-    unsigned capacity = object_capacity ? object_capacity * 2 : PTHR_MAX_OBJECTS;
-    PthrEntry *grown = realloc(initializedObjects, capacity * sizeof(*grown));
+    if (object_count < object_capacity - object_capacity / 4) return 0;
+    if (object_capacity > SIZE_MAX / sizeof(PthrEntry) / 2) return ENOMEM;
+    unsigned capacity = object_capacity ? object_capacity * 2 : PTHR_INITIAL_CAPACITY;
+    PthrEntry *grown = calloc(capacity, sizeof(*grown));
     if (!grown) return ENOMEM;
+    for (unsigned i = 0; i < object_capacity; i++) {
+        PthrEntry entry = initializedObjects[i];
+        if (entry.obj) grown[object_bucket(grown, capacity, entry.obj)] = entry;
+    }
+    free(initializedObjects);
     initializedObjects = grown;
     object_capacity = capacity;
     return 0;
@@ -198,7 +234,7 @@ PTHR_INLINE int _mutex_t_static_init(pthread_mutex_t_bionic * mutex, const pthre
          * without PTHR_LOCK) can never observe a non-null pointer to a
          * half-initialized mutex on a concurrent first-touch. */
         __atomic_store_n(&mutex->real_ptr, real, __ATOMIC_RELEASE);
-        initializedObjects[object_count++] = (PthrEntry){ mutex, real };
+        register_object(mutex, real);
     } else {
         free(real);
         l_error("mutex initialization for %p has failed", mutex);
@@ -238,7 +274,7 @@ PTHR_INLINE int _cond_t_static_init(pthread_cond_t_bionic * cond, const pthread_
     if (ret == 0) {
         /* Publish only after full init, release-ordered (see _mutex_t_static_init). */
         __atomic_store_n(&cond->real_ptr, real, __ATOMIC_RELEASE);
-        initializedObjects[object_count++] = (PthrEntry){ cond, real };
+        register_object(cond, real);
     } else {
         free(real);
         l_error("cond initialization for %p has failed", cond);
@@ -474,7 +510,11 @@ int pthread_mutex_destroy_soloader(pthread_mutex_t_bionic *mutex)
     /* A stale entry for storage that was freed without a destroy and reused: the
      * new object here was never initialised (real_ptr is 0 or a bionic static
      * initialiser), so there is nothing to destroy, and pte would dereference it. */
-    if (!registered_live(mutex, real)) { PTHR_UNLOCK return 0; }
+    if (initializedObjects[index].real != real) {
+        remove_object((unsigned)index);
+        PTHR_UNLOCK
+        return 0;
+    }
     int ret = pthread_mutex_destroy(real);
     /* Always detach: libc++/SDL free the storage even after EBUSY, and a
      * stale entry would make a new object at this address skip init.
@@ -494,7 +534,7 @@ int pthread_mutex_lock_soloader(pthread_mutex_t_bionic *mutex)
      * (see _mutex_t_static_init); a still-static bionic mutex holds a small
      * sentinel (<=0x8000). The acquire load pairs with that release so we never
      * fast-path onto a half-initialized mutex, and skips the global init lock +
-     * 1024-entry scan for the common inited case. */
+     * registry probe for the common initialized case. */
     pthread_mutex_t *rp = __atomic_load_n(&mutex->real_ptr, __ATOMIC_ACQUIRE);
     if ((uintptr_t)rp > 0x10000u) return pthr_bionic_rc(pthread_mutex_lock(rp));
     int rc = _mutex_t_static_init(mutex, NULL);
@@ -561,7 +601,11 @@ int pthread_cond_destroy_soloader(pthread_cond_t_bionic *cond)
     int index = object_index(cond);
     if (index < 0) { PTHR_UNLOCK return 0; }
     pthread_cond_t *real = cond->real_ptr;
-    if (!registered_live(cond, real)) { PTHR_UNLOCK return 0; }   /* see mutex destroy */
+    if (initializedObjects[index].real != real) {
+        remove_object((unsigned)index);
+        PTHR_UNLOCK
+        return 0;
+    }
     int ret = pthread_cond_destroy(real);
     if (ret) pte_cond_destroy_release_list_lock();
     /* Always detach (see pthread_mutex_destroy_soloader). */
