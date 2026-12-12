@@ -24,6 +24,11 @@ static atomic_int log_state; /* 0 uninitialized, 1 creating, 2 ready */
 static SceUID _log_fd = -1;
 
 static char buffer_b[2048];
+/* Only coalesce exact consecutive Android error repeats. Save errors,
+ * fatal reports and explicit synchronous logging must always get through. */
+static char last_android_error[sizeof(buffer_b)];
+static size_t last_android_length;
+static unsigned android_repeat;
 
 /* Complete logging kill-switch: if settings/nolog.txt exists, ALL logging
  * (file + debug console) is suppressed so we can definitively rule logging out as
@@ -93,13 +98,12 @@ static void log_flush_locked(void) {
     if (sent && _log_accum_len) memmove(_log_accum, _log_accum + sent, _log_accum_len);
 }
 
-static void log_write_file_locked(const char *line, int force_flush) {
+static void log_write_file_locked(const char *line, size_t n, int force_flush) {
     log_open_file_locked();
     if (_log_fd < 0 || !line) {
         return;
     }
 
-    size_t n = sceClibStrnlen(line, sizeof(buffer_b));
     if (n == 0) {
         return;
     }
@@ -137,6 +141,8 @@ void log_reset_file(void) {
         _log_fd = -1;
     }
     _log_accum_len = 0;
+    last_android_length = 0;
+    android_repeat = 0;
 
     SceUID fd = sceIoOpen(DATA_PATH "loader.log", SCE_O_WRONLY | SCE_O_CREAT | SCE_O_TRUNC, 0644);
     if (fd < 0) {
@@ -181,15 +187,39 @@ static void log_emit_locked(int t, const char *fmt, va_list args) {
             return;
     }
 
-    /* Never truncate a format string before interpreting its conversions. */
-    size_t prefix = strlen(tag) + 3;
-    sceClibSnprintf(buffer_b, sizeof(buffer_b), "[%s] ", tag);
+    /* Tag strings are fixed. Format the payload only once and pass the
+     * final byte count through to the buffered writer. */
+    const size_t prefix = strlen(tag) + 3;
+    buffer_b[0] = '[';
+    memcpy(buffer_b + 1, tag, prefix - 3);
+    buffer_b[prefix - 2] = ']';
+    buffer_b[prefix - 1] = ' ';
     buffer_b[prefix] = 0;
     sceClibVsnprintf(buffer_b + prefix, sizeof(buffer_b) - prefix - 1, fmt, args);
     buffer_b[sizeof(buffer_b) - 2] = 0;
-    size_t n = strlen(buffer_b);
+    size_t n = prefix + strlen(buffer_b + prefix);
     buffer_b[n++] = '\n';
     buffer_b[n] = 0;
+
+    if (t == LT_ERROR && !strncmp(fmt, "[ALOG]", 6) && !log_sync_locked()) {
+        if (last_android_length == n && !memcmp(buffer_b, last_android_error, n)) {
+            /* Report early occurrences and then a count for long bursts. */
+            unsigned count = ++android_repeat;
+            if (count > 4 && (count & 255u)) return;
+            if (count > 4) {
+                int len = sceClibSnprintf(buffer_b, sizeof(buffer_b),
+                    "[ERROR] [ALOG] Same Android error repeated %u times in total.\n", count);
+                if (len <= 0 || (size_t)len >= sizeof(buffer_b)) return;
+                n = (size_t)len;
+            }
+        } else {
+            memcpy(last_android_error, buffer_b, n);
+            last_android_length = n;
+            android_repeat = 1;
+        }
+    } else if (t == LT_ERROR || t == LT_FATAL) {
+        last_android_length = 0;
+    }
 
     /* Flush to disk immediately only for important events; INFO/DEBUG just
      * accumulate in RAM (flushed in bulk). Skip the per-line sceClibPrintf for
@@ -199,7 +229,7 @@ static void log_emit_locked(int t, const char *fmt, va_list args) {
     if (important) {
         sceClibPrintf("%s", buffer_b);
     }
-    log_write_file_locked(buffer_b, important || log_sync_locked());
+    log_write_file_locked(buffer_b, n, important || log_sync_locked());
 }
 
 int log_maybe_enabled(void) {
