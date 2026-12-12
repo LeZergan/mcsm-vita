@@ -205,6 +205,7 @@ va_list _AtoV(int dummy, ...);
         } \
         \
         *x = value; \
+        return; \
     } \
   } \
   fjni_logv_err("Undefined fieldID #%i", (int)(id)); \
@@ -213,12 +214,13 @@ va_list _AtoV(int dummy, ...);
 
 #define GetPrimitiveArrayRegion(fun_name, fieldType, jType, array, start, length, buffer) ({ \
     JavaDynArray * jda = (JavaDynArray *) array; \
-    if (!jda) { \
+    if (!jda || (uintptr_t)jda == 0x42424242u || (uintptr_t)jda == 0x69696969u || \
+        jda->magic != JDA_MAGIC || jda->type != (fieldType)) { \
         fjni_logv_err("[JNI] %s(env, 0x%x, %i, %i, 0x%x): Array not found.", fun_name, (int)array, start, length, buffer); \
         return; \
     } \
      \
-    if (start < 0 || length < 0 || start > jda->len || (start + length) > jda->len) { \
+    if (start < 0 || length < 0 || start > jda->len || length > jda->len - start) { \
         fjni_logv_err("[JNI] %s(env, 0x%x, %i, %i, 0x%x): Index out of bounds! (real length: %i)", fun_name, (int)array, start, length, buffer, jda->len); \
         return; \
     } \
@@ -231,17 +233,18 @@ va_list _AtoV(int dummy, ...);
     } \
      \
     jType* arr = jda->array; \
-    memcpy(buffer, &arr[start], length * getFieldTypeSize(fieldType));\
+    memcpy(buffer, &arr[start], (size_t)length * sizeof(jType));\
 })
 
 #define SetPrimitiveArrayRegion(fun_name, fieldType, jType, array, start, length, buffer) ({ \
     JavaDynArray * jda = (JavaDynArray *) array; \
-    if (!jda) { \
+    if (!jda || (uintptr_t)jda == 0x42424242u || (uintptr_t)jda == 0x69696969u || \
+        jda->magic != JDA_MAGIC || jda->type != (fieldType)) { \
         fjni_logv_err("[JNI] %s(env, 0x%x, %i, %i, 0x%x): Array not found!", fun_name, (int)array, start, length, buffer); \
         return; \
     } \
      \
-    if (start < 0 || length < 0 || start > jda->len || (start + length) > jda->len) { \
+    if (start < 0 || length < 0 || start > jda->len || length > jda->len - start) { \
         fjni_logv_err("[JNI] %s(env, 0x%x, %i, %i, 0x%x): Index out of bounds! (real length: %i)", fun_name, (int)array, start, length, buffer, jda->len); \
         return; \
     } \
@@ -254,7 +257,7 @@ va_list _AtoV(int dummy, ...);
     } \
      \
     jType* arr = jda->array; \
-    memcpy(&arr[start], buffer, length * getFieldTypeSize(fieldType));\
+    memcpy(&arr[start], buffer, (size_t)length * sizeof(jType));\
 })
 
 #endif // FALSOJNI_IMPL_BRIDGE
