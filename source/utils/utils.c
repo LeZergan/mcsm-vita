@@ -69,32 +69,43 @@ static int make_dir_if_missing(const char *path, mode_t mode, int *mkdir_errno) 
     return sce_rc;
 }
 
-/* A newlib descriptor is not a SceUID. Fall back to synchronizing the
- * mount only if newlib has no per-file implementation. Never mask EIO. */
-/* ★ BEST-EFFORT, NEVER A SAVE FAILURE. By the time this runs every write has already
- * succeeded and (for staged copies) been read back, so a failed sync means only that
- * durability could not be CONFIRMED -- the data is not known to be bad. main ignored
- * the result; making it fatal turned any driver that rejects the call (SD2Vita/USB
- * mounts behind gamesd/YAMT/StorageMgr are the common case on real consoles) into
- * "every save close fails, every mirror and backup copy fails", which is far worse
- * than an unconfirmed flush. Fall back to a whole-device sync, report the first
- * failure once, and let the save stand. */
-int file_sync_save_fd(int fd) {
-    int rc;
-    do { rc = fsync(fd); } while (rc < 0 && errno == EINTR);
-    if (rc == 0) return 0;
-    const int err = errno;
-    const int dev = sceIoSync("ux0:", 0);
-    if (dev < 0) {
-        static int s_warned = 0;
-        if (!s_warned) {
-            s_warned = 1;
-            l_warn("SAVEIO: fsync(fd=%d) failed errno=%d and sceIoSync(ux0:) returned "
-                   "0x%08X -- saves are written but their flush cannot be confirmed on "
-                   "this storage; continuing", fd, err, (unsigned)dev);
-        }
+/* A newlib fd is not a SceUID. If the driver lacks per-file sync, flush
+ * the configured mount. Never let a successful mount sync hide an earlier
+ * writeback error, or report success after both barriers failed. */
+static int sync_mount(const char *path) {
+    char mount[16];
+    const char *colon = strchr(path, ':');
+    if (!colon || colon == path || (size_t)(colon - path) >= sizeof(mount) - 1) {
+        errno = EINVAL;
+        return -1;
+    }
+    const size_t n = (size_t)(colon - path) + 1;
+    memcpy(mount, path, n);
+    mount[n] = '\0';
+    int rc = sceIoSync(mount, 0);
+    if (rc < 0) {
+        l_error("SAVEIO: sync of %s failed (0x%08X)", mount, (unsigned)rc);
+        errno = EIO;
+        return -1;
     }
     return 0;
+}
+
+int file_sync_save_fd(int fd) {
+    int rc;
+    do { errno = 0; rc = fsync(fd); } while (rc < 0 && errno == EINTR);
+    if (rc == 0) return 0;
+    const int err = errno;
+    if (!err || err == ENOSYS || err == EINVAL || err == ENOTTY
+#ifdef ENOTSUP
+        || err == ENOTSUP
+#endif
+#ifdef EOPNOTSUPP
+        || err == EOPNOTSUPP
+#endif
+       ) return sync_mount(DATA_PATH);
+    errno = err ? err : EIO;
+    return -1;
 }
 
 static pthread_mutex_t commit_mutex = PTHREAD_MUTEX_INITIALIZER;
@@ -116,22 +127,29 @@ int file_commit_staged(const char *staged, const char *path) {
     if (stat(staged, &src) < 0) goto done;
     /* Not a staged file (e.g. a save-named directory): plain rename, as before. */
     if (!S_ISREG(src.st_mode)) { rc = rename(staged, path); goto done; }
+    /* Use the boot repair floors even on a slot's very first publication. */
+    const char *ext = strrchr(path, '.');
+    off_t minimum = ext && !strcasecmp(ext, ".bundle") ? 40 : 1;
+    if (src.st_size < minimum && ext &&
+        (!strcasecmp(ext, ".bundle") || !strcasecmp(ext, ".estore") ||
+         !strcasecmp(ext, ".epage") || !strcasecmp(ext, ".prop"))) {
+        errno = EIO;
+        goto done;
+    }
     if (stat(path, &dst) < 0) {
-        if (errno == ENOENT) rc = rename(staged, path);
+        if (errno != ENOENT) goto done;
+        rc = rename(staged, path);
+        if (rc == 0 && file_size(path) != (long long)src.st_size) {
+            /* No previous copy. Preserve the only file if moving it back
+             * fails, but never claim that publication was verified. */
+            if (rename(path, staged) != 0)
+                l_error("SAVEIO: could not verify new file at %s", path);
+            errno = EIO;
+            rc = -1;
+        }
         goto done;
     }
     if (!S_ISREG(dst.st_mode)) { errno = EISDIR; goto done; }
-    /* Keep the same lower bounds as the boot recovery pass. Do not
-     * replace an intact save with a partial header or an empty event log. */
-    const char *ext = strrchr(path, '.');
-    off_t minimum = ext && !strcasecmp(ext, ".bundle") ? 40 : 1;
-    if (ext && (!strcasecmp(ext, ".bundle") || !strcasecmp(ext, ".estore") ||
-                !strcasecmp(ext, ".epage") || !strcasecmp(ext, ".prop"))) {
-        if (src.st_size < minimum && dst.st_size >= minimum) {
-            errno = EIO;
-            goto done;
-        }
-    }
     /* A rollback left by an earlier failed cleanup or restore would block
      * every later commit to this name for the rest of the session. Retire
      * it under the boot pass's rule: while the live file is intact, or when
@@ -454,19 +472,10 @@ static bool file_save_sceio(const char *path, const uint8_t *buffer, size_t size
             written += (size_t)chunk;
         }
 
-        /* Best effort, like file_sync_save_fd: some cards reject the per-file
-         * sync, and the data is already written. Only a failed close counts. */
-        int sync_rc = sceIoSyncByFd(fd, 0);
-        int close_rc = sceIoClose(fd);
-        if (sync_rc < 0) {
-            static int warned = 0;
-            if (!warned) {
-                warned = 1;
-                l_warn("file_save_sceio: sceIoSyncByFd(\"%s\") = 0x%08X, continuing",
-                       open_path, (unsigned)sync_rc);
-            }
-        }
-        if (close_rc < 0) return false;
+        const int sync_rc = sceIoSyncByFd(fd, 0);
+        const int synced = sync_rc >= 0 || sync_mount(open_path) == 0;
+        const int close_rc = sceIoClose(fd);
+        if (!synced || close_rc < 0) return false;
         if (open_path != path) {
             l_info("file_save_sceio: wrote \"%s\" via alternate path for \"%s\".", open_path, path);
         }
@@ -477,6 +486,7 @@ static bool file_save_sceio(const char *path, const uint8_t *buffer, size_t size
 }
 
 bool file_save(const char * path, const uint8_t * buffer, size_t size) {
+    if (!path || !*path || (!buffer && size)) { errno = EINVAL; return false; }
     if (!file_mkpath(path, 0755)) {
         l_error("file_save: Could not create parent directories for \"%s\".", path);
         return false;
