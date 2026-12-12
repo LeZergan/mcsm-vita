@@ -26,8 +26,8 @@ typedef struct RecentAlog {
 } RecentAlog;
 
 static RecentAlog g_recent_alog[RECENT_ALOG_MAX];
-static atomic_uint g_recent_alog_head = ATOMIC_VAR_INIT(0);
-static atomic_uint g_recent_alog_count = ATOMIC_VAR_INIT(0);
+static atomic_flag g_recent_guard = ATOMIC_FLAG_INIT;
+static unsigned g_recent_alog_head, g_recent_alog_count;
 
 static const char *prio_name(int prio) {
     switch (prio) {
@@ -41,17 +41,22 @@ static const char *prio_name(int prio) {
     }
 }
 
-static void alog_store(int prio, const char *tag, const char *text) {
-    unsigned slot = atomic_fetch_add_explicit(&g_recent_alog_head, 1, memory_order_relaxed) % RECENT_ALOG_MAX;
-    RecentAlog *e = &g_recent_alog[slot];
-    e->prio = prio;
-    sceClibSnprintf(e->tag, sizeof(e->tag), "%s", tag ? tag : "(null)");
-    sceClibSnprintf(e->text, sizeof(e->text), "%s", text ? text : "(null)");
+static void alog_copy(char *dest, size_t cap, const char *s) {
+    size_t n = sceClibStrnlen(s, cap - 1);
+    memcpy(dest, s, n);
+    dest[n] = 0;
+}
 
-    unsigned count = atomic_load_explicit(&g_recent_alog_count, memory_order_relaxed);
-    if (count < RECENT_ALOG_MAX) {
-        atomic_store_explicit(&g_recent_alog_count, count + 1, memory_order_relaxed);
-    }
+static void alog_store(int prio, const char *tag, const char *text) {
+    /* The watchdog reads this short history from a different thread. Drop
+     * the optional history entry on contention, never stall the game. */
+    if (atomic_flag_test_and_set_explicit(&g_recent_guard, memory_order_acquire)) return;
+    RecentAlog *e = &g_recent_alog[g_recent_alog_head++ % RECENT_ALOG_MAX];
+    e->prio = prio;
+    alog_copy(e->tag, sizeof(e->tag), tag);
+    alog_copy(e->text, sizeof(e->text), text);
+    if (g_recent_alog_count < RECENT_ALOG_MAX) ++g_recent_alog_count;
+    atomic_flag_clear_explicit(&g_recent_guard, memory_order_release);
 }
 
 static int should_suppress_alog_print(int prio, const char *tag, const char *text) {
@@ -62,6 +67,8 @@ static int should_suppress_alog_print(int prio, const char *tag, const char *tex
 }
 
 static void print_common(int prio, const char *tag, const char *text) {
+    if (!tag) tag = "(null)";
+    if (!text) text = "(null)";
     if (!should_suppress_alog_print(prio, tag, text)) {
         switch (prio) {
             case ANDROID_LOG_INFO:
@@ -71,8 +78,10 @@ static void print_common(int prio, const char *tag, const char *text) {
                 l_warn("[ALOG][%s] %s", tag, text);
                 break;
             case ANDROID_LOG_ERROR:
-            case ANDROID_LOG_FATAL:
                 l_error("[ALOG][%s] %s", tag, text);
+                break;
+            case ANDROID_LOG_FATAL:
+                l_fatal("[ALOG][%s] %s", tag, text);
                 break;
             case ANDROID_LOG_UNKNOWN:
             case ANDROID_LOG_DEFAULT:
@@ -92,7 +101,11 @@ static int alog_is_important(int prio) {
 }
 
 static void print_common(int prio, const char *tag, const char *text) {
-    if (alog_is_important(prio)) {
+    if (!tag) tag = "(null)";
+    if (!text) text = "(null)";
+    if (prio == ANDROID_LOG_FATAL) {
+        l_fatal("[ALOG][%s] %s", tag, text);
+    } else if (prio == ANDROID_LOG_ERROR) {
         l_error("[ALOG][%s] %s", tag, text);
     }
 }
@@ -109,8 +122,9 @@ int __android_log_write(int prio, const char* tag, const char* text) {
 }
 
 int __android_log_print(int prio, const char* tag, const char* fmt, ...) {
+    if (!fmt) return -1;
 #ifndef DEBUG_SOLOADER
-    if (!alog_is_important(prio)) {
+    if (!alog_is_important(prio) || !log_maybe_enabled()) {
         return 0;
     }
 #endif
@@ -127,8 +141,9 @@ int __android_log_print(int prio, const char* tag, const char* fmt, ...) {
 }
 
 int __android_log_vprint(int prio, const char* tag, const char* fmt, va_list ap) {
+    if (!fmt) return -1;
 #ifndef DEBUG_SOLOADER
-    if (!alog_is_important(prio)) {
+    if (!alog_is_important(prio) || !log_maybe_enabled()) {
         return 0;
     }
 #endif
@@ -151,12 +166,12 @@ void android_log_dump_recent(char *out, size_t out_size) {
     sceClibSnprintf(out, out_size, "none");
     return;
 #else
-    unsigned count = atomic_load_explicit(&g_recent_alog_count, memory_order_relaxed);
-    unsigned head = atomic_load_explicit(&g_recent_alog_head, memory_order_relaxed);
-    if (count == 0) {
-        sceClibSnprintf(out, out_size, "none");
+    if (atomic_flag_test_and_set_explicit(&g_recent_guard, memory_order_acquire)) {
+        sceClibSnprintf(out, out_size, "busy");
         return;
     }
+    unsigned count = g_recent_alog_count, head = g_recent_alog_head;
+    if (!count) sceClibSnprintf(out, out_size, "none");
 
     unsigned written = 0;
     for (unsigned i = 0; i < count; ++i) {
@@ -178,6 +193,7 @@ void android_log_dump_recent(char *out, size_t out_size) {
             break;
         }
     }
+    atomic_flag_clear_explicit(&g_recent_guard, memory_order_release);
 #endif
 }
 
