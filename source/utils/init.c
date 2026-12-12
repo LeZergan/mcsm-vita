@@ -304,7 +304,7 @@ static void ensure_all_chapter_descriptors(void) {
  *    the since-removed GetBaseUserDirectory override active) wrote the real
  *    save files to the doubled path DATA_PATH "User/Temp/..." instead of
  *    DATA_PATH "Temp/...". Any saves made on that build are invisible to
- *    the fixed builds. Move them to the right place at boot (copy + delete;
+ *    the fixed builds. Move them to the right place at boot (same volume;
  *    skip if the destination already exists so we never clobber a newer
  *    save with a stranded older one).
  *
@@ -321,70 +321,67 @@ static void ensure_all_chapter_descriptors(void) {
  *    Seed both prefs.prop (game prefs: character choice, current save
  *    slot, options) and user.prop (account/user prefs) under Temp/ --
  *    the location the whole save system now uses. */
-static void migrate_stranded_saves(void) {
-    static const char *k_names[] = {
-        "saveslot1.bundle",
-        "_saveslot1_autosave.bundle",
-        "_saveslot1_checkpoint1.bundle",
-        "_saveslot1_checkpoint2.bundle",
-        "_saveslot1_checkpoint3.bundle",
-        "_saveslot1_id.estore",
-        "prefs.prop",
-        "user.prop",
-    };
+static int save_name_is_backed_up(const char *name);
 
-    for (int i = 0; i < (int)(sizeof(k_names) / sizeof(k_names[0])); ++i) {
-        char src[256];
-        char dst[256];
-        sceClibSnprintf(src, sizeof(src), DATA_PATH "User/Temp/%s", k_names[i]);
-        sceClibSnprintf(dst, sizeof(dst), DATA_PATH "Temp/%s", k_names[i]);
-
-        if (!file_exists(src) || file_exists(dst)) {
+/* Only an explicit rollback file proves that a missing destination was
+ * being replaced. Orphan backups alone could belong to a deleted slot. */
+static void scan_save_repairs(const char *dir, int migrate) {
+    const char suffix[] = ".mcsm-prev";
+    DIR *d = opendir(dir);
+    if (!d) return;
+    struct Pending { struct Pending *next; char name[]; } *list = NULL;
+    struct dirent *e;
+    while ((e = readdir(d))) {
+        size_t n = strlen(e->d_name);
+        if (migrate) {
+            if (!save_name_is_backed_up(e->d_name)) continue;
+        } else if (n <= sizeof(suffix) - 1 ||
+                   strcmp(e->d_name + n - (sizeof(suffix) - 1), suffix)) continue;
+        struct Pending *item = malloc(sizeof(*item) + n + 1);
+        if (!item) { l_warn("SAVEGUARD: incomplete scan of %s", dir); break; }
+        memcpy(item->name, e->d_name, n + 1);
+        item->next = list;
+        list = item;
+    }
+    closedir(d);
+    /* Modifying the directory during readdir can skip subsequent entries. */
+    while (list) {
+        struct Pending *item = list;
+        list = item->next;
+        char name[512];
+        int len_name = snprintf(name, sizeof(name), "%s", item->name);
+        free(item);
+        if ((size_t)len_name >= sizeof(name)) continue;
+        if (migrate) {
+            char src[512], dst[512];
+            if ((size_t)snprintf(src, sizeof(src), "%s%s", dir, name) >= sizeof(src) ||
+                (size_t)snprintf(dst, sizeof(dst), DATA_PATH "Temp/%s", name) >= sizeof(dst)) continue;
+            struct stat st;
+            if (stat(src, &st) || !S_ISREG(st.st_mode) || st.st_size <= 0) continue;
+            if (stat(dst, &st) == 0 || errno != ENOENT) continue;
+            if (rename(src, dst)) l_warn("SAVEMIGRATE: kept %s after failed move", src);
             continue;
         }
-
-        FILE *in = fopen(src, "rb");
-        if (!in) {
-            continue;
-        }
-        FILE *out = fopen(dst, "wb");
-        if (!out) {
-            fclose(in);
-            l_warn("SAVEMIGRATE: could not open %s for write errno=%d", dst, errno);
-            continue;
-        }
-
-        char buf[16384];
-        size_t total = 0;
-        int failed = 0;
-        for (;;) {
-            size_t n = fread(buf, 1, sizeof(buf), in);
-            if (n > 0) {
-                if (fwrite(buf, 1, n, out) != n) {
-                    failed = 1;
-                    break;
+        char prev[512], live[512];
+        if ((size_t)snprintf(prev, sizeof(prev), "%s%s", dir, name) >= sizeof(prev)) continue;
+        size_t len = strlen(prev) - (sizeof(suffix) - 1);
+        memcpy(live, prev, len);
+        live[len] = 0;
+        struct stat st;
+        if (!stat(live, &st)) {
+            if (S_ISREG(st.st_mode) && st.st_size > 0) {
+                if (remove(prev)) l_warn("SAVEGUARD: cannot retire %s", prev);
+            } else if (S_ISREG(st.st_mode) && file_size(prev) > 0) {
+                /* Preserve both if the live entry cannot safely be moved. */
+                char empty[544];
+                snprintf(empty, sizeof(empty), "%s.mcsm-empty", live);
+                if (!file_exists(empty) && !rename(live, empty)) {
+                    if (rename(prev, live)) rename(empty, live);
+                    else remove(empty);
                 }
-                total += n;
             }
-            if (n < sizeof(buf)) {
-                if (ferror(in)) {
-                    failed = 1;
-                }
-                break;
-            }
-        }
-        if (fflush(out) != 0) {
-            failed = 1;
-        }
-        fclose(out);
-        fclose(in);
-
-        if (failed) {
-            l_warn("SAVEMIGRATE: copy failed %s -> %s", src, dst);
-            remove(dst);
-        } else {
-            remove(src);
-            l_info("SAVEMIGRATE: %s -> %s (%u bytes)", src, dst, (unsigned)total);
+        } else if (errno == ENOENT && rename(prev, live) != 0) {
+            l_warn("SAVEGUARD: could not recover %s, kept %s", live, prev);
         }
     }
 }
@@ -461,11 +458,8 @@ static void seed_empty_prefs_files(void) {
  * reverts for good, while the save bundles -- which never go through this mirror --
  * keep working.
  *
- * The repair is to stop guessing which side the engine wrote. Stamp both files
- * before the native save and compare after: the one that actually changed is the
- * authoritative copy, whichever it turns out to be. That is correct no matter which
- * way `prefs_create` or a future engine change routes the write, and when NEITHER
- * side changed it says so instead of mirroring something at random. */
+ * The default newlib path now mirrors at close. Only the optional bridge
+ * uses the timestamp snapshots, as its stream descriptors are opaque. */
 typedef struct {
     int       present;
     long long size;
@@ -479,8 +473,10 @@ static const char *const k_prefs_names[] = {
 };
 #define PREFS_NAME_COUNT ((int)(sizeof(k_prefs_names) / sizeof(k_prefs_names[0])))
 
-static PrefsStamp g_prefs_before[PREFS_NAME_COUNT][2]; /* [name][0 = root, 1 = Temp] */
-static int        g_prefs_before_valid = 0;
+#ifdef USE_SCELIBC_IO
+static PrefsStamp g_prefs_before[PREFS_NAME_COUNT][2];
+static int g_prefs_before_valid = 0;
+#endif
 
 static void prefs_paths(int i, char *root, size_t root_sz, char *temp, size_t temp_sz) {
     sceClibSnprintf(root, root_sz, DATA_PATH "%s", k_prefs_names[i]);
@@ -498,10 +494,11 @@ static PrefsStamp prefs_stamp(const char *path) {
     return s;
 }
 
+#ifdef USE_SCELIBC_IO
 static int prefs_stamp_changed(const PrefsStamp *a, const PrefsStamp *b) {
     return a->present != b->present || a->size != b->size || a->mtime != b->mtime;
 }
-
+#endif
 /* Byte comparison, so an identical mirror is skipped entirely. Rewriting a file with
  * its own contents is not harmless here: it moves the mtime, and the mtime is the
  * tie-breaker the boot-time reconciliation depends on. */
@@ -525,23 +522,17 @@ static int files_identical(const char *a, const char *b) {
         return 0;
     }
 
-    int same = 1;
-    char ba[4096];
-    char bb[4096];
-    for (;;) {
-        const size_t na = fread(ba, 1, sizeof(ba), fa);
-        const size_t nb = fread(bb, 1, sizeof(bb), fb);
-        if (na != nb || memcmp(ba, bb, na) != 0) {
-            same = 0;
-            break;
-        }
-        if (na == 0) {
-            break;
-        }
+    long long left = sa;
+    char ba[2048], bb[2048];
+    while (left > 0) {
+        size_t n = left > (long long)sizeof(ba) ? sizeof(ba) : (size_t)left;
+        if (fread(ba, 1, n, fa) != n || fread(bb, 1, n, fb) != n ||
+            memcmp(ba, bb, n)) break;
+        left -= n;
     }
-    fclose(fb);
-    fclose(fa);
-    return same;
+    int same = !left && !ferror(fa) && !ferror(fb);
+    if (fclose(fb)) same = 0;
+    return fclose(fa) == 0 && same;
 }
 
 static void prefs_mirror(const char *src, const char *dst, const char *why) {
@@ -557,6 +548,7 @@ static void prefs_mirror(const char *src, const char *dst, const char *why) {
 }
 
 /* Called immediately before the native SavePrefs runs. */
+#ifdef USE_SCELIBC_IO
 void mcsm_prefs_snapshot_before_save(void) {
     for (int i = 0; i < PREFS_NAME_COUNT; ++i) {
         char root[256];
@@ -645,6 +637,11 @@ void mcsm_sync_prefs_after_save(void) {
                "a prefs path just above this line before concluding anything.");
     }
 }
+#else
+/* SavePrefs returning is not evidence of a committed write. */
+void mcsm_prefs_snapshot_before_save(void) {}
+void mcsm_sync_prefs_after_save(void) {}
+#endif
 
 /* Boot-time reconciliation: no save just happened, so the only usable signal is
  * which copy is newer. Never overwrites a newer file with an older one. */
@@ -665,7 +662,8 @@ void mcsm_sync_prefs_files(void) {
         else if (have_root && have_temp) {
             if (r.mtime > t.mtime)      src = root;
             else if (t.mtime > r.mtime) src = temp;
-            else if (r.size != t.size)  src = (r.size > t.size) ? root : temp;
+            else if (!files_identical(root, temp))
+                l_warn("PREFSYNC: different contents with matching timestamps for %s, preserving both files", root);
         }
 
         if (src) {
@@ -715,11 +713,6 @@ static void mirror_crowd_choice_data(void) {
         return;
     }
 
-    /* An existing zero-byte file at the destination has to go, or file_copy would be
-     * writing into the very placeholder that caused the problem. */
-    if (file_exists(dst)) {
-        remove(dst);
-    }
     if (file_copy(src, dst)) {
         l_info("CHOICEDATA: mirrored crowd choice.prop %s -> %s (%lld bytes)",
                src, dst, src == kRoot ? root_sz : temp_sz);
@@ -743,8 +736,8 @@ static void mirror_crowd_choice_data(void) {
  *
  * So the loader keeps one generation back. At boot, for each save file:
  *
- *   - a file that is MISSING or ZERO-LENGTH while its backup has content is
- *     restored from the backup, loudly;
+ *   - a truncated live file with an intact backup can be restored;
+ *     an absent slot stays absent without evidence of an interrupted rename;
  *   - a file with content whose backup differs is copied forward, so the backup is
  *     always the previous good state;
  *   - a leftover `.new` sidecar from an interrupted file_save_atomic() is either
@@ -796,35 +789,15 @@ static void save_backup_one(const char *dir, const char *backup_dir, const char 
 
     long long live_sz = file_size(live);
 
-    /* An interrupted atomic write leaves the finished data in the sidecar. If the
-     * real file did not survive, that sidecar IS the save.
-     *
-     * ☠ PROMOTE BY RENAME, NEVER BY file_copy(). file_copy delegates to
-     * file_save_atomic(live, ...), which stages to live + ".new" -- byte-identical to
-     * `sidecar` -- and opens with remove(tmp). So the copy deletes its own source, and
-     * if the staging write then fails (card full, I/O error) the sidecar is gone, the
-     * live file is still truncated, and the in-memory buffer is discarded: a save that
-     * was fully recoverable a moment earlier is now unrecoverable. rename() moves the
-     * finished bytes without ever having two names for one file's contents. */
-    const long long side_sz = file_size(sidecar);
-    if (side_sz >= floor_sz && live_sz < floor_sz) {
-        remove(live);   /* Vita's rename refuses an existing destination */
-        if (rename(sidecar, live) == 0) {
-            live_sz = file_size(live);
-            l_info("SAVEGUARD: promoted interrupted write %s -> %s (%lld bytes) — "
-                   "the previous session was cut off mid-save", sidecar, live, side_sz);
-        } else {
-            l_warn("SAVEGUARD: could not promote %s -> %s (errno=%d) — leaving the "
-                   "sidecar in place so the next boot can try again",
-                   sidecar, live, errno);
-            return;   /* keep the sidecar: it is the only intact copy */
-        }
-    } else if (side_sz >= 0) {
-        /* The live file survived, so the sidecar is a leftover with nothing to add. */
-        remove(sidecar);
-    }
-
+    /* Legacy builds wrote .new before replacing a file. Prefer a complete
+     * backup when available. Never unlink the live name to make room. */
     const long long bak_sz = file_size(bak);
+    if (live_sz < 0) return;
+    if (live_sz < floor_sz && bak_sz < floor_sz && file_size(sidecar) >= floor_sz) {
+        if (file_commit_staged(sidecar, live))
+            l_warn("SAVEGUARD: could not recover legacy sidecar %s", sidecar);
+        return;
+    }
 
     if (live_sz < floor_sz && bak_sz >= floor_sz) {
         if (file_copy(bak, live)) {
@@ -838,18 +811,8 @@ static void save_backup_one(const char *dir, const char *backup_dir, const char 
         return;
     }
 
-    /* Only a file that passes the floor is allowed to become the backup. Otherwise a
-     * truncated save would overwrite the last good copy of itself and there would be
-     * nothing left to restore from.
-     *
-     * The size/mtime pre-filter is not an optimisation detail: files_identical() reads
-     * BOTH files end to end, and this runs over the whole save set on every boot,
-     * before the engine starts. A player mid-playthrough has several bundles, the
-     * .estore index and a growing pile of .epage files, so the naive version read
-     * megabytes off the memory card every launch just to decide whether to copy.
-     * Different size means different content with no reads at all; same size AND same
-     * mtime means unchanged; only the ambiguous same-size, same-tick case is worth a
-     * byte comparison. */
+    /* Timestamps on the card are coarse. Same-size choice pages and
+     * preferences can be rewritten within a single tick. Compare bytes. */
     if (live_sz < floor_sz) {
         return;
     }
@@ -857,11 +820,6 @@ static void save_backup_one(const char *dir, const char *backup_dir, const char 
     struct stat bak_st;
     const int have_live_st = stat(live, &live_st) == 0;
     const int have_bak_st  = stat(bak,  &bak_st)  == 0;
-    if (have_live_st && have_bak_st &&
-        live_st.st_size == bak_st.st_size &&
-        live_st.st_mtime == bak_st.st_mtime) {
-        return;   /* same size, same timestamp — no read needed */
-    }
     if (have_live_st && have_bak_st &&
         live_st.st_size == bak_st.st_size &&
         files_identical(live, bak)) {
@@ -874,7 +832,6 @@ static void save_backup_one(const char *dir, const char *backup_dir, const char 
 }
 
 #define SAVE_NAME_MAX 128
-#define SAVE_SCAN_MAX 256
 
 void mcsm_save_backup_pass(void) {
     static const char *const kDir    = DATA_PATH "Temp/";
@@ -897,7 +854,8 @@ void mcsm_save_backup_pass(void) {
      * still open is undefined -- on FAT it can skip or repeat entries. A skipped entry
      * silently gets no backup that boot, and the "checked N" line below would report a
      * count that omits it, so the gap would be invisible. */
-    char (*names)[SAVE_NAME_MAX] = malloc(sizeof(*names) * SAVE_SCAN_MAX);
+    size_t capacity = 64;
+    char (*names)[SAVE_NAME_MAX] = malloc(sizeof(*names) * capacity);
     if (!names) {
         l_warn("SAVEGUARD: out of memory for the save-directory scan — skipping the "
                "integrity pass this boot");
@@ -920,9 +878,12 @@ void mcsm_save_backup_pass(void) {
         if (is_dir(probe)) {
             continue;
         }
-        if (considered >= SAVE_SCAN_MAX) {
-            truncated = 1;
-            break;
+        if ((size_t)considered == capacity) {
+            if (capacity > SIZE_MAX / sizeof(*names) / 2) { truncated = 1; break; }
+            void *more = realloc(names, capacity * 2 * sizeof(*names));
+            if (!more) { truncated = 1; break; }
+            names = more;
+            capacity *= 2;
         }
         sceClibSnprintf(names[considered], SAVE_NAME_MAX, "%s", e->d_name);
         considered++;
@@ -930,10 +891,7 @@ void mcsm_save_backup_pass(void) {
     closedir(d);
 
     if (truncated) {
-        /* No silent caps: say which files were left unprotected rather than reporting
-         * a clean pass over a subset. */
-        l_warn("SAVEGUARD: more than %d save files in %s — only the first %d are "
-               "backed up this boot", SAVE_SCAN_MAX, kDir, SAVE_SCAN_MAX);
+        l_warn("SAVEGUARD: ran out of memory after %d entries in %s", considered, kDir);
     }
 
     for (int i = 0; i < considered; ++i) {
@@ -1234,7 +1192,10 @@ void soloader_init_all() {
     ensure_episode2_available_descriptor();
     ensure_minecraft102_descriptor();
     ensure_all_chapter_descriptors();   /* CH3-CH8: auto-detect any chapter whose archives are present */
-    migrate_stranded_saves();
+    scan_save_repairs(DATA_PATH, 0);
+    scan_save_repairs(DATA_PATH "Temp/", 0);
+    scan_save_repairs(DATA_PATH "Temp/backup/", 0);
+    scan_save_repairs(DATA_PATH "User/Temp/", 1);
     /* ☠ ORDER MATTERS, AND NOT THE WAY IT FIRST LOOKS.
      *
      * The prefs reconciliation runs BEFORE the backup pass. Putting the backup pass
