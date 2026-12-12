@@ -839,14 +839,23 @@ static void save_backup_one(const char *dir, const char *backup_dir, const char 
     struct stat bak_st;
     const int have_live_st = stat(live, &live_st) == 0;
     const int have_bak_st  = stat(bak,  &bak_st)  == 0;
-    if (have_live_st && have_bak_st &&
-        live_st.st_size == bak_st.st_size &&
-        files_identical(live, bak)) {
-        return;
-    }
-    if (!file_copy(live, bak)) {
+    if (!(have_live_st && have_bak_st &&
+          live_st.st_size == bak_st.st_size &&
+          files_identical(live, bak)) &&
+        !file_copy(live, bak)) {
         l_warn("SAVEGUARD: could not refresh the backup of %s — the next "
                "interrupted save has nothing to fall back to", name);
+        return;
+    }
+
+    /* Live file and backup are both good now, so a legacy .new sidecar can only
+     * ever be used to restore data older than either of them. Left in place it
+     * would be promoted the day both copies break, bringing back a save (and
+     * its choices) from whichever old build wrote it. No current build writes
+     * .new, so this runs once per leftover. */
+    if (file_size(sidecar) >= 0) {
+        if (remove(sidecar) == 0) l_info("SAVEGUARD: removed stale legacy sidecar %s", sidecar);
+        else l_warn("SAVEGUARD: could not remove stale legacy sidecar %s", sidecar);
     }
 }
 

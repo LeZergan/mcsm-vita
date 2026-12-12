@@ -32,6 +32,12 @@ release says otherwise.
 - **Stale rollback files no longer block saving.** A leftover `.mcsm-prev` file
   is only cleared when the live file next to it is complete. Leftover `.mcsm-copy`
   scratch files from an interrupted copy are removed at boot.
+- **Old `.new` save files are cleared.** 1.11 and earlier wrote a `.new` copy
+  next to a save while replacing it, and an interrupted save left it behind. Such
+  a copy was kept forever and would have
+  been restored the day both the save and its backup broke, bringing back choices
+  from whenever it was written. It is now removed once the save and its backup
+  are both known to be good.
 - From the review branch: saves are staged and read back in fixed-size chunks;
   an undersized replacement never overwrites an intact bundle or choice log;
   interrupted replacements are recovered before the boot seeding step; every save
