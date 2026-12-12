@@ -468,7 +468,8 @@ int poll_soloader(struct pollfd *fds, nfds_t nfds, int timeout) {
 
 int select_soloader(int nfds, fd_set *readfds, fd_set *writefds,
                     fd_set *exceptfds, struct timeval *timeout) {
-    if (nfds < 0 || nfds > FD_SETSIZE) { errno = EINVAL; return -1; }
+    /* The engine passes bionic fd_sets: 1024 bits, not newlib's FD_SETSIZE. */
+    if (nfds < 0 || nfds > 1024) { errno = EINVAL; return -1; }
     int ready = 0;
     for (int fd = 0; fd < nfds; fd++) {
         int isset = (readfds && FD_ISSET(fd, readfds)) || (writefds && FD_ISSET(fd, writefds));
@@ -487,7 +488,7 @@ int select_soloader(int nfds, fd_set *readfds, fd_set *writefds,
     }
     if (!timeout) l_info("select(nfds=%d, timeout=NULL)", nfds);
     else if (timeout->tv_sec > 30) l_info("select(nfds=%d, timeout=%lds)", nfds, (long)timeout->tv_sec);
-    return select(nfds, readfds, writefds, exceptfds, timeout);
+    return select(nfds > FD_SETSIZE ? FD_SETSIZE : nfds, readfds, writefds, exceptfds, timeout);
 }
 
 int sem_close_soloader(sem_t *sem) { (void)sem; return 0; }
@@ -510,9 +511,18 @@ typedef struct bionic_statfs_compat {
 int statfs_soloader(const char *path, void *buf) {
     if (!buf || !path) { errno = EFAULT; return -1; }
     uint64_t total = 0, available = 0;
-    if (sceAppMgrGetDevInfo("ux0:", &total, &available) < 0) {
-        errno = EIO;
-        return -1;
+    const int dev_rc = sceAppMgrGetDevInfo("ux0:", &total, &available);
+    if (dev_rc < 0 || total == 0) {
+        /* Never fail here: a free-space check that sees an error can refuse
+         * to save. Report the fixed 4 GB / 2 GB that 1.11 always returned. */
+        static int warned = 0;
+        if (!warned) {
+            warned = 1;
+            l_warn("statfs(%s): sceAppMgrGetDevInfo failed (0x%08X) -- reporting a "
+                   "fixed 2 GB free", path, (unsigned)dev_rc);
+        }
+        total = 4096ULL * 1048576ULL;
+        available = 4096ULL * 524288ULL;
     }
     bionic_statfs_compat st;
     memset(&st, 0, sizeof(st));

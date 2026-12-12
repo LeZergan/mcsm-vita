@@ -5022,6 +5022,17 @@ static int hook_lua_event_log_create(void *L) {
         LuaReplaceFn3    repl  = (LuaReplaceFn3)so_symbol(&so_mod_gameengine, "lua_replace");
         if (pushs && repl && g_lua_gettop_fast && g_lua_gettop_fast(L) >= 3) {
             char value[96];
+            /* Log first: lua_replace drops the only reference to the old strings,
+             * so a GC step in the next pushstring could free what name/res point at. */
+            l_warn("EVENTLOG: ★ EventLogCreate was given a name the preference lookup "
+                   "did not survive (name='%s' resource='%s') — rebuilding %s%s%s for slot "
+                   "%s. Choices made this session would otherwise have gone into a log "
+                   "the save does not reference.",
+                   name ? name : "(nil)", res ? res : "(nil)",
+                   missing_name ? "the name" : "",
+                   missing_name && missing_path ? " and " : "",
+                   missing_path ? "the resource" : "", stem);
+            name = res = NULL;
             if (missing_name) {
                 sceClibSnprintf(value, sizeof(value), "%s_id", stem);
                 pushs(L, value);
@@ -5032,14 +5043,6 @@ static int hook_lua_event_log_create(void *L) {
                 pushs(L, value);
                 repl(L, 3);
             }
-            l_warn("EVENTLOG: ★ EventLogCreate was given a name the preference lookup "
-                   "did not survive (name='%s' resource='%s') — rebuilt %s%s%s for slot "
-                   "%s. Choices made this session would otherwise have gone into a log "
-                   "the save does not reference.",
-                   name ? name : "(nil)", res ? res : "(nil)",
-                   missing_name ? "the name" : "",
-                   missing_name && missing_path ? " and " : "",
-                   missing_path ? "the resource" : "", stem);
         } else {
             l_warn("EVENTLOG: EventLogCreate name is degenerate (name='%s') and "
                    "the Lua API is unavailable — choices this session will not be "
@@ -5173,12 +5176,16 @@ static int prefs_create_resource_once(void *L) {
     typedef const char *(*LuaPushStringFn)(void *, const char *);
     typedef void *(*LuaNewThreadFn)(void *);
     typedef int  (*LuaCFn)(void *);
+    typedef void (*LuaPushCClosureFn)(void *, LuaCFn, int);
+    typedef int  (*LuaPCallKFn_)(void *, int, int, int, int, void *);
 
     LuaGetTopFn     gettop = (LuaGetTopFn)so_symbol(&so_mod_gameengine, "lua_gettop");
     LuaSetTopFn     settop = (LuaSetTopFn)so_symbol(&so_mod_gameengine, "lua_settop");
     LuaPushStringFn pushs  = (LuaPushStringFn)so_symbol(&so_mod_gameengine, "lua_pushstring");
     LuaNewThreadFn  newthr = (LuaNewThreadFn)so_symbol(&so_mod_gameengine, "lua_newthread");
     LuaCFn          create = (LuaCFn)so_symbol(&so_mod_gameengine, "_Z9luaCreateP9lua_State");
+    LuaPushCClosureFn pushcc = (LuaPushCClosureFn)so_symbol(&so_mod_gameengine, "lua_pushcclosure");
+    LuaPCallKFn_    pcallk = (LuaPCallKFn_)so_symbol(&so_mod_gameengine, "lua_pcallk");
     if (!gettop || !settop || !pushs || !create) {
         done = 1;
         l_warn("PREFSCREATE: lua_gettop/settop/pushstring/luaCreate not all resolved "
@@ -5195,10 +5202,25 @@ static int prefs_create_resource_once(void *L) {
     void *S = T ? T : L;
     done = 1;
     settop(S, 0);
-    pushs(S, "logical:<Temp>/prefs.prop");
-    (void)create(S);
+    int rc = 0;
+    if (T && pushcc && pcallk) {
+        /* A fresh coroutine has no error handler of its own: a Lua error raised
+         * by a direct call on it is re-thrown to the main thread, or aborts the
+         * game if that has none either. Call luaCreate protected instead. */
+        pushcc(T, create, 0);
+        pushs(T, "logical:<Temp>/prefs.prop");
+        rc = pcallk(T, 1, 0, 0, 0, NULL);
+    } else {
+        pushs(S, "logical:<Temp>/prefs.prop");
+        (void)create(S);
+    }
     settop(S, 0);
     settop(L, before);
+    if (rc) {
+        l_warn("PREFSCREATE: luaCreate('logical:<Temp>/prefs.prop') raised Lua error %d "
+               "-- settings may not persist this launch", rc);
+        return 1;
+    }
     l_info("PREFSCREATE: created 'logical:<Temp>/prefs.prop' on %s (caller stack of %d "
            "preserved)", T ? "a scratch coroutine" : "an empty frame", before);
     return 1;
