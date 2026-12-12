@@ -168,11 +168,32 @@ extern "C"
                 temp = pTree[~temp + ((bit_buf >> code_len++) & 1)];                                                                \
             } while (temp < 0);                                                                                                     \
         }                                                                                                                           \
+        if (!code_len)                                                                                                              \
+        {                                                                                                                           \
+            TINFL_CR_RETURN_FOREVER(100 + (state_index), TINFL_STATUS_FAILED);                                                      \
+        }                                                                                                                           \
         sym = temp;                                                                                                                 \
         bit_buf >>= code_len;                                                                                                       \
         num_bits -= code_len;                                                                                                       \
     }                                                                                                                               \
     MZ_MACRO_END
+
+    /* Canonical Huffman codes arrive least-significant bit first. On ARMv7-A
+     * reverse the whole word once instead of looping for each bit of each
+     * symbol. The caller has already skipped zero-length entries. */
+    static inline mz_uint tinfl_reverse_code(mz_uint code, mz_uint length)
+    {
+#if defined(__GNUC__) && defined(__arm__) && defined(__ARM_ARCH_7A__) && (!defined(__thumb__) || defined(__thumb2__))
+        mz_uint reversed;
+        __asm__("rbit %0, %1" : "=r"(reversed) : "r"(code));
+        return reversed >> (32u - length);
+#else
+        mz_uint reversed = 0;
+        for (; length; --length, code >>= 1)
+            reversed = (reversed << 1) | (code & 1u);
+        return reversed;
+#endif
+    }
 
     static void tinfl_clear_tree(tinfl_decompressor *r)
     {
@@ -316,6 +337,10 @@ extern "C"
                         TINFL_GET_BITS(11, r->m_table_sizes[counter], "\05\05\04"[counter]);
                         r->m_table_sizes[counter] += s_min_table_sizes[counter];
                     }
+                    if (r->m_table_sizes[0] > 286)
+                    {
+                        TINFL_CR_RETURN_FOREVER(55, TINFL_STATUS_FAILED);
+                    }
                     MZ_CLEAR_ARR(r->m_code_size_2);
                     for (counter = 0; counter < r->m_table_sizes[2]; counter++)
                     {
@@ -353,12 +378,10 @@ extern "C"
                     }
                     for (tree_next = -1, sym_index = 0; sym_index < r->m_table_sizes[r->m_type]; ++sym_index)
                     {
-                        mz_uint rev_code = 0, l, cur_code, code_size = pCode_size[sym_index];
+                        mz_uint rev_code, code_size = pCode_size[sym_index];
                         if (!code_size)
                             continue;
-                        cur_code = next_code[code_size]++;
-                        for (l = code_size; l > 0; l--, cur_code >>= 1)
-                            rev_code = (rev_code << 1) | (cur_code & 1);
+                        rev_code = tinfl_reverse_code(next_code[code_size]++, code_size);
                         if (code_size <= TINFL_FAST_LOOKUP_BITS)
                         {
                             mz_int16 k = (mz_int16)((code_size << 9) | sym_index);
@@ -409,10 +432,14 @@ extern "C"
                             num_extra = "\02\03\07"[dist - 16];
                             TINFL_GET_BITS(18, s, num_extra);
                             s += "\03\03\013"[dist - 16];
+                            if (s > r->m_table_sizes[0] + r->m_table_sizes[1] - counter)
+                            {
+                                TINFL_CR_RETURN_FOREVER(56, TINFL_STATUS_FAILED);
+                            }
                             TINFL_MEMSET(r->m_len_codes + counter, (dist == 16) ? r->m_len_codes[counter - 1] : 0, s);
                             counter += s;
                         }
-                        if ((r->m_table_sizes[0] + r->m_table_sizes[1]) != counter)
+                        if ((r->m_table_sizes[0] + r->m_table_sizes[1]) != counter || !r->m_len_codes[256])
                         {
                             TINFL_CR_RETURN_FOREVER(21, TINFL_STATUS_FAILED);
                         }
@@ -537,7 +564,7 @@ extern "C"
                     /* Reserved length/distance codes have zero base. A wrapping
                      * buffer is not valid history until it has actually filled.
                      * Never read unwritten bytes from a previous stream. */
-                    if (!counter || !dist ||
+                    if (!counter || !dist || (size_t)(dist - 1u) > out_buf_size_mask ||
                         (dist > dist_from_out_buf_start &&
                          ((decomp_flags & TINFL_FLAG_USING_NON_WRAPPING_OUTPUT_BUF) || !r->m_window_filled)))
                     {
