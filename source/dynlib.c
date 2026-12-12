@@ -37,6 +37,8 @@
 #include <sys/time.h>
 
 #include <so_util/so_util.h>
+#include <so_util/import_index.h>
+#include <pthread.h>
 #include <utime.h>
 
 #include "utils/glutil.h"
@@ -1246,6 +1248,17 @@ so_default_dynlib default_dynlib[] = {
         { "uncompress", (uintptr_t)&uncompress },
 };
 
+/* EGL and dlsym share this immutable table. Keep PVR and peer-module
+ * precedence unchanged and avoid a full string scan for every request. */
+static so_import_index builtin_slots;
+static const so_import_index *builtin_index;
+static pthread_once_t builtin_once = PTHREAD_ONCE_INIT;
+static const size_t builtin_count = sizeof(default_dynlib) / sizeof(default_dynlib[0]);
+
+static void index_builtins(void) {
+    builtin_index = so_import_build(&builtin_slots, default_dynlib, builtin_count);
+}
+
 static void *lookup_symbol_soloader_internal(const char *symbol, int log_missing) {
     if (!symbol) {
         return NULL;
@@ -1283,11 +1296,9 @@ static void *lookup_symbol_soloader_internal(const char *symbol, int log_missing
     }
 #endif
 
-    for (int i = 0; i < sizeof(default_dynlib) / sizeof(default_dynlib[0]); i++) {
-        if (strcmp(symbol, default_dynlib[i].symbol) == 0) {
-            return (void *)default_dynlib[i].func;
-        }
-    }
+    pthread_once(&builtin_once, index_builtins);
+    const so_default_dynlib *entry = so_import_find(builtin_index, default_dynlib, builtin_count, symbol);
+    if (entry) return (void *)entry->func;
 
     // Some titles use dlsym to query symbols from already loaded peer modules.
     so_module *mods[] = {
