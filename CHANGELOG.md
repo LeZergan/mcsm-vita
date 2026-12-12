@@ -68,6 +68,16 @@ release says otherwise.
   reload the frame from memory afterwards. GL only needs a flush to start queued
   work, which the frame's present already does. Off by default (`keep`) until a
   device log shows how often the game flushes; the logging build now counts them.
+- **A thread yield no longer sleeps for a millisecond.** The Vita pthread library
+  implements `sched_yield` as a 1 ms sleep. On Android a yield costs microseconds,
+  so every engine, FMOD or SDL wait loop built on it lost a full millisecond per
+  pass, on the game thread too. A yield now gives the core away for 0.1 ms.
+- **Engine background threads can run below the game thread.** The game asks for
+  lower priority on its worker threads with `setpriority`, which did nothing
+  here, so every worker competed with the game thread as an equal. Requests to
+  lower a thread are now applied, within a small range below normal. Requests to
+  raise a thread are still ignored, as is any request for the game thread itself
+  or a thread the loader gave its own priority (audio output, GPU workers).
 - **Fallback audio gain uses the NEON path** that the FMOD output already used.
 - From the review branch: shader and uniform lookups are indexed; symbol and import
   lookups use one bounded index; asset opens and directory reads allocate less;
@@ -124,10 +134,16 @@ whether the change did what it should.
    glFinish=M` for the same window of frames. Each of those calls makes the Vita
    GPU finish the scene it is drawing (and `glFinish` also waits for it), so a
    count near the frame count means the engine does it every frame, which is
-   worth removing. Include a few `PACING` lines from a busy scene in a report.
+   worth removing. The line also ends with `sched_yield=K`, the number of engine
+   yields in the window. Include a few `PACING` lines from a busy scene in a
+   report.
 7. **Audio pitch.** Sound should play at normal speed. A `FMODOUT: requested ...
    Hz, hardware port opened at ... Hz` warning means the port opened at a
    different rate and FMOD was switched to it.
+8. **Thread priorities.** The first 32 `THREADPRIO: setpriority(...)` lines name
+   each thread the game lowered and its new priority. If loading or streaming got
+   slower than in 1.11, a background thread was lowered too far; say which
+   thread names appear.
 
 ## 1.11 — 2026-08-12
 

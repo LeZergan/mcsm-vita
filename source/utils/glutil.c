@@ -1735,15 +1735,17 @@ void gl_swap() {
                         if (!p50 && acc * 2U >= s_n)   p50 = i;
                         if (!p95 && acc * 20U >= s_n * 19U) { p95 = i; break; }
                     }
+                    extern unsigned mcsm_sched_yield_calls_take(void);
                     l_info("PACING n=%u avg=%ufps p50=%uvb(%ufps) p95=%uvb(%ufps) max=%ums | "
                            "vblanks 1:%u 2:%u 3:%u 4:%u 5:%u 6:%u 7:%u 7+:%u | "
-                           "engine glFlush=%u glFinish=%u",
+                           "engine glFlush=%u glFinish=%u sched_yield=%u",
                            s_n, s_sum_ms ? (1000U * s_n / s_sum_ms) : 0U,
                            p50, p50 ? 60U / p50 : 0U,
                            p95, p95 ? 60U / p95 : 0U, s_max_ms,
                            s_bucket[1], s_bucket[2], s_bucket[3], s_bucket[4],
                            s_bucket[5], s_bucket[6], s_bucket[7], s_bucket[0],
-                           (unsigned)s_window_flush_calls, (unsigned)s_window_finish_calls);
+                           (unsigned)s_window_flush_calls, (unsigned)s_window_finish_calls,
+                           mcsm_sched_yield_calls_take());
                     s_window_flush_calls = s_window_finish_calls = 0;
                     for (uint32_t i = 0; i < 8U; i++) s_bucket[i] = 0;
                     s_n = 0; s_max_ms = 0; s_sum_ms = 0;

@@ -71,6 +71,13 @@ long sysconf_soloader(int name);
 int __isinf_soloader(double x);
 
 int setpriority_soloader(int which, int who, int prio);
+int sched_yield_soloader(void);
+/* The game thread's UID, set by run_game. setpriority never lowers it. */
+extern volatile int g_mcsm_game_tid;
+#ifdef DEBUG_SOLOADER
+/* Engine sched_yield calls, read by the PACING log line. */
+unsigned mcsm_sched_yield_calls_take(void);
+#endif
 unsigned long getauxval_soloader(unsigned long type);
 
 uid_t getuid_soloader(void);

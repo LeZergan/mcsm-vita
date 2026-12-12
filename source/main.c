@@ -808,6 +808,8 @@ static void *run_game(void *arg) {
     (void)arg;
     launch_state_set_stage(LS_RUN_THREAD_START);
     telemetry_log("BOOT", "run_game thread started");
+    /* Engine setpriority() calls must never push the game thread below its workers. */
+    { extern volatile int g_mcsm_game_tid; g_mcsm_game_tid = sceKernelGetThreadId(); }
 
     // FMOD keeps a JavaVM pointer in JNI_OnLoad; without this it can crash in audio bring-up.
     { extern void mcsm_fmod_native_probe(void); mcsm_fmod_native_probe(); }

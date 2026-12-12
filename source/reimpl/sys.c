@@ -167,8 +167,18 @@ long syscall_soloader(long c, ...) {
             if ((op & 0xF) == 1) ret = val; else ret = 0;
             break;
         }
+        case 224: ret = sceKernelGetThreadId(); break; // gettid, same id as gettid()
         case 241: case 242: ret = 0; break;
-        default: l_warn("syscall(%li): not implemented", c); ret = 0; break;
+        default: {
+            // Warn once per number: a hot unknown syscall must not turn into log I/O.
+            static unsigned long s_warned[8];
+            if ((unsigned long)c < 256 &&
+                !(__atomic_fetch_or(&s_warned[c >> 5], 1ul << (c & 31), __ATOMIC_RELAXED) & (1ul << (c & 31))))
+                l_warn("syscall(%li): not implemented", c);
+            else if ((unsigned long)c >= 256)
+                l_warn("syscall(%li): not implemented", c);
+            ret = 0; break;
+        }
     }
     va_end(args);
     return ret;
@@ -253,8 +263,68 @@ long sysconf_soloader(int name) {
 
 int __isinf_soloader(double x) { return isinf(x) ? 1 : 0; }
 
+/* ★ ENGINE THREAD PRIORITIES.
+ *
+ * Every engine thread is a pthread-embedded thread, created at its default POSIX
+ * priority 160 = Vita priority 159 -- the game thread included. Android's way of
+ * keeping streaming/decode/loader threads out of the game thread's way is a nice
+ * value via setpriority(), and this used to be a no-op, so on the Vita those
+ * workers compete with the game thread as equals. Equal-priority threads do not
+ * time-slice here the way Linux's CFS shares a core, so a worker that lands on
+ * the game thread's core can hold it until it blocks: a frame hitch.
+ *
+ * Deliberately one-sided. Only requests to go BELOW normal (nice > 0) are applied,
+ * mapped to Vita 160..169. Raising a thread above the game thread is not done:
+ * with strict priorities a busy "urgent" thread would starve the game thread,
+ * which CFS weighting never does. The engine can only name its own threads (who
+ * is 0 or a gettid() value), and only threads still in the normal pthread band
+ * (159..169) are touched, so a thread the loader gave an explicit priority, like
+ * the FMOD output thread (112), is never altered. The game thread is excluded by
+ * UID.
+ * A nice <= 0 request on a thread this code lowered restores it to 159. */
+volatile int g_mcsm_game_tid = -1;
+#define MCSM_PTHREAD_PRIO   159
+#define MCSM_LOWERED_MAX    169
 int setpriority_soloader(int which, int who, int prio) {
-    (void)which; (void)who; (void)prio;
+    if (which != 0 /* PRIO_PROCESS */) return 0;
+    const SceUID tid = who ? (SceUID)who : sceKernelGetThreadId();
+    if (tid == g_mcsm_game_tid) return 0;
+    SceKernelThreadInfo info;
+    memset(&info, 0, sizeof(info));
+    info.size = sizeof(info);
+    if (sceKernelGetThreadInfo(tid, &info) < 0) return 0;
+    const int cur = info.currentPriority;
+    if (cur < MCSM_PTHREAD_PRIO || cur > MCSM_LOWERED_MAX) return 0;
+    int target = MCSM_PTHREAD_PRIO;
+    if (prio > 0) target += ((prio > 19 ? 19 : prio) + 1) / 2;       /* 160..169 */
+    int rc = 0;
+    if (target != cur) rc = sceKernelChangeThreadPriority(tid, target);
+    static int s_logged = 0;
+    if (__atomic_fetch_add(&s_logged, 1, __ATOMIC_RELAXED) < 32) {
+        l_info("THREADPRIO: setpriority(tid=0x%08X '%s', nice=%d) %d -> %d rc=0x%08X",
+               (unsigned)tid, info.name, prio, cur, target, (unsigned)rc);
+    }
+    return 0;
+}
+
+/* ★ sched_yield WAS A 1 ms SLEEP. pthread-embedded's Vita port implements it as
+ * pte_osThreadSleep(1) == sceKernelDelayThread(1000). On Android a yield costs
+ * microseconds, so every spin-wait the engine, FMOD or SDL builds on it (spin
+ * until a flag flips, yield, retry) lost a full millisecond per iteration here
+ * -- on the game thread that is frame time. A short delay still takes the
+ * thread off the core, so equal- and lower-priority threads on it get to run,
+ * which is all a yield promises. */
+#ifdef DEBUG_SOLOADER
+static volatile unsigned s_sched_yield_calls;
+unsigned mcsm_sched_yield_calls_take(void) {
+    return __atomic_exchange_n(&s_sched_yield_calls, 0u, __ATOMIC_RELAXED);
+}
+#endif
+int sched_yield_soloader(void) {
+#ifdef DEBUG_SOLOADER
+    __atomic_fetch_add(&s_sched_yield_calls, 1u, __ATOMIC_RELAXED);
+#endif
+    sceKernelDelayThread(100);
     return 0;
 }
 

@@ -1013,7 +1013,7 @@ so_default_dynlib default_dynlib[] = {
 
         { "sched_get_priority_max", (uintptr_t)&sched_get_priority_max },
         { "sched_get_priority_min", (uintptr_t)&sched_get_priority_min },
-        { "sched_yield", (uintptr_t)&sched_yield },
+        { "sched_yield", (uintptr_t)&sched_yield_soloader },
 
 
         // wchar, wctype
