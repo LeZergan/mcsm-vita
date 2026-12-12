@@ -54,7 +54,13 @@ typedef struct TrackedRef {
     struct TrackedRef *next;
 } TrackedRef;
 
-static TrackedRef *g_tracked_refs = NULL;
+/* Local-only objects can stay live for the session. Bound the cost of
+ * reference lookup to a hash chain, preserving existing ownership rules. */
+static TrackedRef *g_tracked_refs[1024];
+static TrackedRef **tracked_bucket(jobject obj) {
+    uint32_t h = (uint32_t)(uintptr_t)obj * 2654435761u;
+    return &g_tracked_refs[h >> 22];
+}
 static atomic_flag g_tracked_refs_lock = ATOMIC_FLAG_INIT;
 
 static void tracked_refs_lock(void) {
@@ -72,7 +78,7 @@ static int is_reserved_fake_ref(jobject obj) {
 }
 
 static TrackedRef *tracked_find_locked(jobject obj) {
-    TrackedRef *entry = g_tracked_refs;
+    TrackedRef *entry = *tracked_bucket(obj);
     while (entry) {
         if (entry->obj == obj) {
             return entry;
@@ -118,17 +124,6 @@ static void tracked_register_local_owned(jobject obj, TrackedObjKind kind) {
         return;
     }
 
-    tracked_refs_lock();
-    existing = tracked_find_locked(obj);
-    if (existing) {
-        if (existing->kind == TRACKED_OBJ_UNKNOWN) {
-            existing->kind = kind;
-        }
-        tracked_refs_unlock();
-        return;
-    }
-    tracked_refs_unlock();
-
     TrackedRef *entry = (TrackedRef *)malloc(sizeof(TrackedRef));
     if (!entry) {
         fjni_logv_err("[JNI] failed to track local ref 0x%x", (int)obj);
@@ -153,8 +148,9 @@ static void tracked_register_local_owned(jobject obj, TrackedObjKind kind) {
         return;
     }
 
-    entry->next = g_tracked_refs;
-    g_tracked_refs = entry;
+    TrackedRef **head = tracked_bucket(obj);
+    entry->next = *head;
+    *head = entry;
     tracked_refs_unlock();
 }
 
@@ -182,7 +178,7 @@ static int tracked_release_ref_if_known(jobject obj, int prefer_global) {
 
     tracked_refs_lock();
 
-    TrackedRef **pp = &g_tracked_refs;
+    TrackedRef **pp = tracked_bucket(obj);
     while (*pp) {
         TrackedRef *entry = *pp;
         if (entry->obj != obj) {
@@ -278,6 +274,7 @@ jclass FindClass(JNIEnv* env, const char* name) {
     //   2) Providing a valid pointer to a valid object so that it behaves
     //      normally in memory and can be freed.
 
+    if (!name) return NULL;
     jclass clazz = (jclass) strdup(name);
     fjni_logv_dbg("[JNI] FindClass(%s): 0x%x", name, (int)clazz);
     tracked_register_local_owned(clazz, TRACKED_OBJ_CLASS);
@@ -1338,16 +1335,7 @@ void SetStaticDoubleField(JNIEnv* env, jclass clazz, jfieldID fieldID, jdouble v
 }
 
 jstring NewString(JNIEnv* env, const jchar* chars, jsize char_count) {
-    // abort()s here replicate Dalvik behavior.
-    if (char_count < 0) {
-        fjni_logv_err("[JNI] NewString(env, %p, %i): Fatal: char_count < 0! Aborting.", chars, char_count);
-        abort();
-    }
-
-    if (chars == NULL && char_count > 0) {
-        fjni_logv_err("[JNI] NewString(env, %p, %i): Fatal: chars == null && char_count > 0", chars, char_count);
-        abort();
-    }
+    if (char_count < 0 || (!chars && char_count)) return NULL;
 
     JavaString * res = malloc(sizeof(JavaString));
     if (res == NULL) {
@@ -1363,7 +1351,7 @@ jstring NewString(JNIEnv* env, const jchar* chars, jsize char_count) {
         return NULL;
     }
 
-    memcpy(res->utf16->array, chars, char_count * sizeof(jchar));
+    if (char_count) memcpy(res->utf16->array, chars, (size_t)char_count * sizeof(jchar));
 
     // Performing extraneous conversion on debug builds to show the string in the console output
 #if FALSOJNI_DEBUGLEVEL <= FALSOJNI_DEBUG_ALL
@@ -1379,6 +1367,7 @@ jstring NewString(JNIEnv* env, const jchar* chars, jsize char_count) {
 }
 
 jsize GetStringLength(JNIEnv* env, jstring string) {
+    if (is_reserved_fake_ref(string)) return 0;
     JavaString * str = string;
 
     // Performing extraneous conversion on debug builds to show the string in the console output
@@ -1394,7 +1383,7 @@ jsize GetStringLength(JNIEnv* env, jstring string) {
 }
 
 const jchar * GetStringChars(JNIEnv* env, jstring string, jboolean *isCopy) {
-    if (!string) {
+    if (is_reserved_fake_ref(string)) {
         fjni_logv_err("[JNI] GetStringChars(env, %p, *isCopy): string is null", string);
         return NULL;
     }
@@ -1405,14 +1394,14 @@ const jchar * GetStringChars(JNIEnv* env, jstring string, jboolean *isCopy) {
         *isCopy = JNI_TRUE;
     }
 
-    jchar * ret = malloc(str->utf16->len * sizeof(jchar));
+    jchar *ret = malloc(((size_t)str->utf16->len + 1) * sizeof(jchar));
     if (ret == NULL) {
         fjni_logv_err("[JNI] GetStringChars(env, %p, *isCopy): malloc failed", string);
         return NULL;
     }
 
     memcpy(ret, str->utf16->array, str->utf16->len * sizeof(jchar));
-
+    ret[str->utf16->len] = 0;
     // Performing extraneous conversion on debug builds to show the string in the console output
 #if FALSOJNI_DEBUGLEVEL <= FALSOJNI_DEBUG_ALL
     if (jstr_utf16_to_utf8(str) == JNI_FALSE) {
@@ -1445,9 +1434,12 @@ void ReleaseStringChars(JNIEnv* env, jstring string, const jchar *chars) {
 }
 
 jstring NewStringUTF(JNIEnv* env, const char* bytes) {
+    if (!bytes) return NULL;
     fjni_logv_dbg("[JNI] NewStringUTF(env, \"%s\")", bytes);
 
-    int len = strlen(bytes) + 1; // with null terminator
+    size_t byte_len = strlen(bytes);
+    if (byte_len >= INT32_MAX) return NULL;
+    jsize len = (jsize)byte_len + 1;
 
     JavaString * res = malloc(sizeof(JavaString));
     if (res == NULL) {
@@ -1486,52 +1478,20 @@ jstring NewStringUTF(JNIEnv* env, const char* bytes) {
 }
 
 jsize GetStringUTFLength(JNIEnv* env, jstring string) {
-    if (!string) {
-        fjni_logv_err("[JNI] GetStringUTFLength(env, %p): string is null", string);
-    }
-
-    JavaString * str = string;
-
-    // Performing extraneous conversion on debug builds to show the string in the console output
-#if FALSOJNI_DEBUGLEVEL <= FALSOJNI_DEBUG_ALL
-    if (jstr_utf16_to_utf8(str) == JNI_FALSE) {
-        fjni_logv_err("[JNI] GetStringUTFLength(env, %p): debug utf16 conversion failed", string);
-    } else {
-        fjni_logv_dbg("[JNI] GetStringUTFLength(env, \"%s\")", str->utf8->array);
-    }
-#endif
-
-    return str->utf16->len;
+    JavaString *str = string;
+    if (is_reserved_fake_ref(string) || !jstr_utf16_to_utf8(str)) return 0;
+    return str->utf8->len - 1; /* exclude the terminating byte */
 }
 
 const char* GetStringUTFChars(JNIEnv* env, jstring string, jboolean* isCopy) {
-    if (!string) {
-        fjni_logv_err("[JNI] GetStringUTFChars(env, %p, *isCopy): string is null", string);
-        return NULL;
-    }
-
-    JavaString * str = string;
-
-    if (isCopy != NULL) {
-        *isCopy = JNI_TRUE;
-    }
-
-    char * ret = malloc(str->utf16->len + 1);
-    if (ret == NULL) {
-        fjni_logv_err("[JNI] GetStringUTFChars(env, %p, *isCopy): malloc failed", string);
-        return NULL;
-    }
-
-    if (jstr_utf16_to_utf8(str) == JNI_FALSE) {
-        fjni_logv_err("[JNI] GetStringUTFChars(env, %p, *isCopy): utf16 conversion failed", string);
-        free(ret);
-        return NULL;
-    }
-
-    memcpy(ret, str->utf8->array, str->utf8->len);
-
-    fjni_logv_dbg("[JNI] GetStringUTFChars(env, \"%s\", *isCopy)", (char *)str->utf8->array);
-
+    JavaString *str = string;
+    if (isCopy) *isCopy = JNI_FALSE;
+    if (is_reserved_fake_ref(string) || !jstr_utf16_to_utf8(str)) return NULL;
+    size_t bytes = (size_t)str->utf8->len;
+    char *ret = malloc(bytes);
+    if (!ret) return NULL;
+    memcpy(ret, str->utf8->array, bytes);
+    if (isCopy) *isCopy = JNI_TRUE;
     return ret;
 }
 
@@ -1546,6 +1506,7 @@ jsize GetArrayLength(JNIEnv* env, jarray array) {
     fjni_logv_dbg("[JNI] GetArrayLength(env, 0x%x)", (int)array);
 
     // TODO: this can theoretically be called for ObjectField values. Need to keep track of their sizes too?
+    if (is_reserved_fake_ref(array)) return 0;
     jsize ret = jda_sizeof(array);
     if (ret > -1) return ret;
 
@@ -1571,7 +1532,7 @@ jobjectArray NewObjectArray(JNIEnv* env, jsize length, jclass elementClass, jobj
 
 jobject GetObjectArrayElement(JNIEnv* env, jobjectArray array, jsize index) {
     JavaDynArray * jda = (JavaDynArray *) array;
-    if (!jda) {
+    if (is_reserved_fake_ref(array) || jda->magic != JDA_MAGIC || jda->type != FIELD_TYPE_OBJECT) {
         fjni_logv_err("[JNI] GetObjectArrayElement(env, 0x%x, idx:%i): Could not find the array", array, index);
         return NULL;
     }
@@ -1588,7 +1549,7 @@ jobject GetObjectArrayElement(JNIEnv* env, jobjectArray array, jsize index) {
 
 void SetObjectArrayElement(JNIEnv* env, jobjectArray array, jsize index, jobject value) {
     JavaDynArray * jda = (JavaDynArray *) array;
-    if (!jda) {
+    if (is_reserved_fake_ref(array) || jda->magic != JDA_MAGIC || jda->type != FIELD_TYPE_OBJECT) {
         fjni_logv_err("[JNI] SetObjectArrayElement(env, 0x%x, idx:%i, val:0x%x): Could not find the array", array, index, value);
         return;
     }
@@ -1702,98 +1663,98 @@ jdoubleArray NewDoubleArray(JNIEnv* env, jsize length) {
 
 jboolean* GetBooleanArrayElements(JNIEnv* env, jbooleanArray array, jboolean* isCopy) {
     JavaDynArray * jda = (JavaDynArray *) array;
-    if (!jda) {
+    if (is_reserved_fake_ref(array) || jda->magic != JDA_MAGIC || jda->type != FIELD_TYPE_BOOLEAN) {
         fjni_logv_err("[JNI] GetBooleanArrayElements(env, 0x%x, 0x%x): Could not find the array", array, isCopy);
         return NULL;
     }
 
     fjni_logv_dbg("[JNI] GetBooleanArrayElements(env, 0x%x, 0x%x)", (int)array, (int)isCopy);
     if (isCopy != NULL) *isCopy = JNI_FALSE;
-    return jda->array;
+    return jda->len ? jda->array : NULL;
 }
 
 jbyte* GetByteArrayElements(JNIEnv* env, jbyteArray array, jboolean* isCopy) {
     JavaDynArray * jda = (JavaDynArray *) array;
-    if (!jda) {
+    if (is_reserved_fake_ref(array) || jda->magic != JDA_MAGIC || jda->type != FIELD_TYPE_BYTE) {
         fjni_logv_err("[JNI] GetByteArrayElements(env, 0x%x, 0x%x): Could not find the array", array, isCopy);
         return NULL;
     }
 
     fjni_logv_dbg("[JNI] GetByteArrayElements(env, 0x%x, 0x%x)", (int)array, (int)isCopy);
     if (isCopy != NULL) *isCopy = JNI_FALSE;
-    return jda->array;
+    return jda->len ? jda->array : NULL;
 }
 
 jchar* GetCharArrayElements(JNIEnv* env, jcharArray array, jboolean* isCopy) {
     JavaDynArray * jda = (JavaDynArray *) array;
-    if (!jda) {
+    if (is_reserved_fake_ref(array) || jda->magic != JDA_MAGIC || jda->type != FIELD_TYPE_CHAR) {
         fjni_logv_err("[JNI] GetCharArrayElements(env, 0x%x, 0x%x): Could not find the array", array, isCopy);
         return NULL;
     }
 
     fjni_logv_dbg("[JNI] GetCharArrayElements(env, 0x%x, 0x%x)", (int)array, (int)isCopy);
     if (isCopy != NULL) *isCopy = JNI_FALSE;
-    return jda->array;
+    return jda->len ? jda->array : NULL;
 }
 
 jshort* GetShortArrayElements(JNIEnv* env, jshortArray array, jboolean* isCopy) {
     JavaDynArray * jda = (JavaDynArray *) array;
-    if (!jda) {
+    if (is_reserved_fake_ref(array) || jda->magic != JDA_MAGIC || jda->type != FIELD_TYPE_SHORT) {
         fjni_logv_err("[JNI] GetShortArrayElements(env, 0x%x, 0x%x): Could not find the array", array, isCopy);
         return NULL;
     }
 
     fjni_logv_dbg("[JNI] GetShortArrayElements(env, 0x%x, 0x%x)", (int)array, (int)isCopy);
     if (isCopy != NULL) *isCopy = JNI_FALSE;
-    return jda->array;
+    return jda->len ? jda->array : NULL;
 }
 
 jint* GetIntArrayElements(JNIEnv* env, jintArray array, jboolean* isCopy) {
     JavaDynArray * jda = (JavaDynArray *) array;
-    if (!jda) {
+    if (is_reserved_fake_ref(array) || jda->magic != JDA_MAGIC || jda->type != FIELD_TYPE_INT) {
         fjni_logv_err("[JNI] GetIntArrayElements(env, 0x%x, 0x%x): Could not find the array", array, isCopy);
         return NULL;
     }
 
     fjni_logv_dbg("[JNI] GetIntArrayElements(env, 0x%x, 0x%x)", (int)array, (int)isCopy);
     if (isCopy != NULL) *isCopy = JNI_FALSE;
-    return jda->array;
+    return jda->len ? jda->array : NULL;
 }
 
 jlong* GetLongArrayElements(JNIEnv* env, jlongArray array, jboolean* isCopy) {
     JavaDynArray * jda = (JavaDynArray *) array;
-    if (!jda) {
+    if (is_reserved_fake_ref(array) || jda->magic != JDA_MAGIC || jda->type != FIELD_TYPE_LONG) {
         fjni_logv_err("[JNI] GetLongArrayElements(env, 0x%x, 0x%x): Could not find the array", array, isCopy);
         return NULL;
     }
 
     fjni_logv_dbg("[JNI] GetLongArrayElements(env, 0x%x, 0x%x)", (int)array, (int)isCopy);
     if (isCopy != NULL) *isCopy = JNI_FALSE;
-    return jda->array;
+    return jda->len ? jda->array : NULL;
 }
 
 jfloat* GetFloatArrayElements(JNIEnv* env, jfloatArray array, jboolean* isCopy) {
     JavaDynArray * jda = (JavaDynArray *) array;
-    if (!jda) {
+    if (is_reserved_fake_ref(array) || jda->magic != JDA_MAGIC || jda->type != FIELD_TYPE_FLOAT) {
         fjni_logv_err("[JNI] GetFloatArrayElements(env, 0x%x, 0x%x): Could not find the array", array, isCopy);
         return NULL;
     }
 
     fjni_logv_dbg("[JNI] GetFloatArrayElements(env, 0x%x, 0x%x)", (int)array, (int)isCopy);
     if (isCopy != NULL) *isCopy = JNI_FALSE;
-    return jda->array;
+    return jda->len ? jda->array : NULL;
 }
 
 jdouble* GetDoubleArrayElements(JNIEnv* env, jdoubleArray array, jboolean* isCopy) {
     JavaDynArray * jda = (JavaDynArray *) array;
-    if (!jda) {
+    if (is_reserved_fake_ref(array) || jda->magic != JDA_MAGIC || jda->type != FIELD_TYPE_DOUBLE) {
         fjni_logv_err("[JNI] GetDoubleArrayElements(env, 0x%x, 0x%x): Could not find the array", array, isCopy);
         return NULL;
     }
 
     fjni_logv_dbg("[JNI] GetDoubleArrayElements(env, 0x%x, 0x%x)", (int)array, (int)isCopy);
     if (isCopy != NULL) *isCopy = JNI_FALSE;
-    return jda->array;
+    return jda->len ? jda->array : NULL;
 }
 
 // In Get<type>ArrayElements we never make copies, so Release<type>ArrayElements can be ignored
@@ -1906,14 +1867,14 @@ jint GetJavaVM(JNIEnv* env, JavaVM** vm) {
 void GetStringRegion(JNIEnv* env, jstring str, jsize start, jsize len, jchar* buf) {
     fjni_logv_dbg("[JNI] GetStringRegion(env, %p, start:%i, len:%i, %p)", str, start, len, buf);
 
-    if (str == NULL || buf == NULL) {
+    if (is_reserved_fake_ref(str) || !buf) {
         fjni_logv_err("[JNI] GetStringRegion(env, %p, start:%i, len:%i, %p): string or buf is null", str, start, len, buf);
         return;
     }
 
     JavaString * string = str;
 
-    if ((start + len) > string->utf16->len) {
+    if (start < 0 || len < 0 || start > string->utf16->len || len > string->utf16->len - start) {
         fjni_logv_err("[JNI] GetStringRegion(env, %p, start:%i, len:%i, %p): StringIndexOutOfBoundsException", str, start, len, buf);
         return;
     }
@@ -1924,32 +1885,30 @@ void GetStringRegion(JNIEnv* env, jstring str, jsize start, jsize len, jchar* bu
 void GetStringUTFRegion(JNIEnv* env, jstring str, jsize start, jsize len, char* buf) {
     fjni_logv_dbg("[JNI] GetStringUTFRegion(env, %p, start:%i, len:%i, %p)", str, start, len, buf);
 
-    if (str == NULL || buf == NULL) {
+    if (is_reserved_fake_ref(str) || !buf) {
         fjni_logv_err("[JNI] GetStringUTFRegion(env, %p, start:%i, len:%i, %p): string or buf is null", str, start, len, buf);
         return;
     }
 
     JavaString * string = str;
 
-    if ((start + len) > string->utf16->len) {
+    if (start < 0 || len < 0 || start > string->utf16->len || len > string->utf16->len - start) {
         fjni_logv_err("[JNI] GetStringUTFRegion(env, %p, start:%i, len:%i, %p): StringIndexOutOfBoundsException", str, start, len, buf);
         return;
     }
 
-    if (jstr_utf16_to_utf8(string) == JNI_FALSE) {
-        fjni_logv_err("[JNI] GetStringUTFRegion(env, %p, start:%i, len:%i, %p): utf16 conversion failed", str, start, len, buf);
-        return;
-    }
-
-    memcpy(buf, (char *)string->utf8->array + start, len);
-    buf[len] = '\0';
+    /* JNI indexes UTF-16 code units. The caller need not reserve a byte
+     * for a trailing NUL in a region buffer. */
+    if (len && (size_t)len <= SIZE_MAX / 3u)
+        utf16_to_utf8((const utf16_t *)string->utf16->array + start,
+                      (size_t)len, (utf8_t *)buf, (size_t)len * 3u);
 }
 
 void* GetPrimitiveArrayCritical(JNIEnv* env, jarray array, jboolean* isCopy) {
     if (isCopy) *isCopy = JNI_FALSE;
 
     JavaDynArray * jda = (JavaDynArray *) array;
-    if (!jda) {
+    if (is_reserved_fake_ref(array) || jda->magic != JDA_MAGIC || jda->type == FIELD_TYPE_OBJECT) {
         fjni_logv_err("[JNI] GetPrimitiveArrayCritical(env, 0x%x, 0x%x): Array not found.", (int)array, (int)isCopy);
         return NULL;
     }
@@ -1966,7 +1925,7 @@ void ReleasePrimitiveArrayCritical(JNIEnv* env, jarray array, void* carray, jint
 const jchar* GetStringCritical(JNIEnv* env, jstring string, jboolean* isCopy) {
     fjni_logv_dbg("[JNI] GetStringCritical(env, %p, *isCopy)", string);
 
-    if (!string) {
+    if (is_reserved_fake_ref(string)) {
         fjni_logv_err("[JNI] GetStringCritical(env, %p, *isCopy): string is null", string);
         return NULL;
     }
@@ -2022,14 +1981,16 @@ jobjectRefType GetObjectRefType(JNIEnv* env, jobject obj) {
 }
 
 void jni_init() {
-    _jvm = (struct JNIInvokeInterface *) malloc(sizeof(struct JNIInvokeInterface));
+    static struct JNIInvokeInterface vm_table;
+    _jvm = &vm_table;
     _jvm->DestroyJavaVM = DestroyJavaVM;
     _jvm->AttachCurrentThread = AttachCurrentThread;
     _jvm->DetachCurrentThread = DetachCurrentThread;
     _jvm->GetEnv = GetEnv;
     _jvm->AttachCurrentThreadAsDaemon = AttachCurrentThreadAsDaemon;
 
-    _jni = (struct JNINativeInterface *) malloc(sizeof(struct JNINativeInterface));
+    static struct JNINativeInterface jni_table;
+    _jni = &jni_table;
     _jni->GetVersion = GetVersion;
     _jni->DefineClass = DefineClass;
     _jni->FindClass = FindClass;
