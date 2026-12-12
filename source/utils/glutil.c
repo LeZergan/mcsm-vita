@@ -146,23 +146,31 @@ typedef struct shader_diag_entry {
 #define SHADER_DIAG_CAP 2048
 static shader_diag_entry g_shader_diag[SHADER_DIAG_CAP];
 
-#define PROGRAM_CACHE_CAP 32
+/* Only U<bank>_<index> registers participate in the split upload below.
+ * Keep their numeric keys and GL locations, not 64-byte copies of every
+ * uniform name. Separate the small program directory from the large tables
+ * so a program search does not touch one distant cache line per entry. */
+#define PROGRAM_CACHE_CAP 192
 #define PROGRAM_UNIFORM_CAP 192
 #define PROGRAM_UNIFORM_NAME_CAP 64
+#define REGISTER_INDEX_BITS 13u
+#define REGISTER_INDEX_MASK ((1u << REGISTER_INDEX_BITS) - 1u)
 
-typedef struct program_uniform_entry {
-    GLint location;
-    char name[PROGRAM_UNIFORM_NAME_CAP];
-} program_uniform_entry;
+typedef struct program_uniform_table {
+    struct { unsigned key; GLint location; } entries[PROGRAM_UNIFORM_CAP];
+    uint8_t by_key[256]; /* one-based entry numbers, at most 75% full */
+} program_uniform_table;
 
 typedef struct program_uniform_cache {
     GLuint program;
     int valid;
     int uniform_count;
-    unsigned stamp; /* LRU age: bumped on create, rebuild and split-resolver use */
-    int link_failed; /* last rebuild found the program unlinked: do not retry it */
-    program_uniform_entry uniforms[PROGRAM_UNIFORM_CAP];
+    unsigned stamp;
+    int link_failed;
+    program_uniform_table *table;
 } program_uniform_cache;
+
+static program_uniform_table g_program_tables[PROGRAM_CACHE_CAP];
 
 static program_uniform_cache g_program_uniform_cache[PROGRAM_CACHE_CAP];
 static unsigned g_program_cache_clock = 0;
@@ -703,15 +711,17 @@ static void normalize_uniform_name(const GLchar *src, char *dst, size_t dst_size
 }
 
 static program_uniform_cache *program_cache_get(GLuint program, int create) {
+    static program_uniform_cache *last;
     program_uniform_cache *free_slot = NULL;
 
     if (program == 0) {
         return NULL;
     }
-
+    if (last && last->program == program) return last;
     for (int i = 0; i < PROGRAM_CACHE_CAP; ++i) {
         if (g_program_uniform_cache[i].program == program) {
-            return &g_program_uniform_cache[i];
+            last = &g_program_uniform_cache[i];
+            return last;
         }
         if (create && !free_slot && g_program_uniform_cache[i].program == 0) {
             free_slot = &g_program_uniform_cache[i];
@@ -722,11 +732,7 @@ static program_uniform_cache *program_cache_get(GLuint program, int create) {
         return NULL;
     }
     if (!free_slot) {
-        /* Evict the least recently (re)built table. The old `program % CAP` victim
-         * let two programs that share a residue evict each other forever while the
-         * other 31 slots kept long-dead programs. Telltale links a few hundred
-         * programs per scene, so this runs often. Eviction costs no correctness
-         * (the split resolver rebuilds a missing table on demand), only time. */
+        /* An evicted table can be repopulated without discarding resolved splits. */
         free_slot = &g_program_uniform_cache[0];
         for (int i = 1; i < PROGRAM_CACHE_CAP; ++i) {
             if (g_program_uniform_cache[i].stamp < free_slot->stamp) {
@@ -734,94 +740,77 @@ static program_uniform_cache *program_cache_get(GLuint program, int create) {
             }
         }
     }
-    memset(free_slot, 0, offsetof(program_uniform_cache, uniforms));
+    memset(free_slot, 0, sizeof(*free_slot));
+    free_slot->table = &g_program_tables[free_slot - g_program_uniform_cache];
+    memset(free_slot->table->by_key, 0, sizeof(free_slot->table->by_key));
     free_slot->program = program;
     free_slot->stamp = ++g_program_cache_clock;
-    return free_slot;
+    last = free_slot;
+    return last;
 }
 
-static void program_cache_add_uniform(GLuint program, const char *name, GLint location) {
-    if (!name || name[0] == '\0' || location < 0) {
-        return;
+/* Zero is the miss sentinel. The extra 63 indices above 4096 allow a
+ * whole split to be addressed by adding i without crossing into another bank. */
+static unsigned register_key(const char *name) {
+    if (!name || *name++ != 'U' || *name < '0' || *name > '9') return 0;
+    unsigned bank = 0, index = 0;
+    if (*name == '0' && name[1] != '_') return 0;
+    while (*name >= '0' && *name <= '9') {
+        bank = bank * 10u + (unsigned)(*name++ - '0');
+        if (bank > 999u) return 0;
     }
-
-    program_uniform_cache *cache = program_cache_get(program, 1);
-    if (!cache) {
-        return;
+    if (*name++ != '_' || *name < '0' || *name > '9') return 0;
+    if (*name == '0' && name[1]) return 0;
+    while (*name >= '0' && *name <= '9') {
+        index = index * 10u + (unsigned)(*name++ - '0');
+        if (index > 4096u + 63u) return 0;
     }
-
-    for (int i = 0; i < cache->uniform_count; ++i) {
-        if (cache->uniforms[i].location == location ||
-            strcmp(cache->uniforms[i].name, name) == 0) {
-            cache->uniforms[i].location = location;
-            return;
-        }
-    }
-
-    if (cache->uniform_count >= PROGRAM_UNIFORM_CAP) {
-        return;
-    }
-
-    program_uniform_entry *entry = &cache->uniforms[cache->uniform_count++];
-    entry->location = location;
-    snprintf(entry->name, sizeof(entry->name), "%s", name);
+    if (*name) return 0;
+    return 1u + (bank << REGISTER_INDEX_BITS) + index;
 }
 
-static const char *program_cache_name_for_location(GLuint program, GLint location) {
-    program_uniform_cache *cache = program_cache_get(program, 0);
-    if (!cache || !cache->valid || location < 0) {
-        return NULL;
-    }
-    for (int i = 0; i < cache->uniform_count; ++i) {
-        if (cache->uniforms[i].location == location) {
-            return cache->uniforms[i].name;
-        }
-    }
-    return NULL;
+static unsigned register_slot(const program_uniform_table *table, unsigned key) {
+    unsigned slot = (key * 2654435761u) >> 24;
+    while (table->by_key[slot] &&
+           table->entries[table->by_key[slot] - 1u].key != key)
+        slot = (slot + 1u) & 255u;
+    return slot;
 }
 
-static GLint program_cache_location_for_name(GLuint program, const char *name) {
-    program_uniform_cache *cache = program_cache_get(program, 0);
-    if (!name || name[0] == '\0') {
-        return -1;
+static void program_cache_add_register(program_uniform_cache *cache, unsigned key, GLint location) {
+    if (!cache || !key || location < 0) return;
+    program_uniform_table *table = cache->table;
+    unsigned slot = register_slot(table, key);
+    unsigned id = table->by_key[slot];
+    if (!id) {
+        if (cache->uniform_count >= PROGRAM_UNIFORM_CAP) return;
+        id = (unsigned)++cache->uniform_count;
+        table->by_key[slot] = (uint8_t)id;
+        table->entries[id - 1u].key = key;
     }
-    if (cache && cache->valid) {
-        for (int i = 0; i < cache->uniform_count; ++i) {
-            if (strcmp(cache->uniforms[i].name, name) == 0) {
-                return cache->uniforms[i].location;
-            }
-        }
-    }
+    table->entries[id - 1u].location = location;
+}
 
-    GLint location = glGetUniformLocation(program, name);
-    if (location >= 0) {
-        program_cache_add_uniform(program, name, location);
-    }
+static unsigned program_register_for_location(const program_uniform_cache *cache, GLint location) {
+    if (!cache || !cache->valid || location < 0) return 0;
+    for (int i = 0; i < cache->uniform_count; ++i)
+        if (cache->table->entries[i].location == location)
+            return cache->table->entries[i].key;
+    return 0;
+}
+
+static GLint program_register_location(program_uniform_cache *cache, unsigned key) {
+    const program_uniform_table *table = cache->table;
+    const unsigned id = table->by_key[register_slot(table, key)];
+    if (id) return table->entries[id - 1u].location;
+    /* A truncated active list can omit registers. Query GL only for those
+     * holes, retaining the original all-or-nothing split decision. */
+    char name[PROGRAM_UNIFORM_NAME_CAP];
+    snprintf(name, sizeof(name), "U%u_%u", (key - 1u) >> REGISTER_INDEX_BITS,
+             (key - 1u) & REGISTER_INDEX_MASK);
+    GLint location = glGetUniformLocation(cache->program, name);
+    program_cache_add_register(cache, key, location);
     return location;
-}
-
-static int parse_telltale_register_name(const char *name, int *bank_out, int *index_out) {
-    if (!name || name[0] != 'U') {
-        return 0;
-    }
-
-    char *end = NULL;
-    long bank = strtol(name + 1, &end, 10);
-    if (!end || *end != '_') {
-        return 0;
-    }
-    long index = strtol(end + 1, &end, 10);
-    if (!end || *end != '\0' || bank < 0 || bank > 999 || index < 0 || index > 4096) {
-        return 0;
-    }
-
-    if (bank_out) {
-        *bank_out = (int)bank;
-    }
-    if (index_out) {
-        *index_out = (int)index;
-    }
-    return 1;
 }
 
 /* Drop every memoised uniform-array split for `program`.
@@ -861,6 +850,7 @@ static void program_cache_populate(GLuint program) {
     cache->valid = 0;
     cache->link_failed = 0;
     cache->uniform_count = 0;
+    memset(cache->table->by_key, 0, sizeof(cache->table->by_key));
     cache->stamp = ++g_program_cache_clock;
 
     glGetProgramiv(program, GL_LINK_STATUS, &link_status);
@@ -888,21 +878,18 @@ static void program_cache_populate(GLuint program) {
                            &size,
                            &type,
                            name_buf);
+        if (name_buf[0] != 'U') continue;
+        name_buf[sizeof(name_buf) - 1] = '\0';
         normalize_uniform_name(name_buf, norm_name, sizeof(norm_name));
-        if (norm_name[0] == '\0') {
-            continue;
-        }
-        GLint location = glGetUniformLocation(program, norm_name);
-        if (location >= 0) {
-            program_cache_add_uniform(program, norm_name, location);
-        }
+        unsigned key = register_key(norm_name);
+        if (key) program_cache_add_register(cache, key, glGetUniformLocation(program, norm_name));
     }
 
     cache->valid = 1;
 #ifdef DEBUG_SOLOADER
     static unsigned s_logged = 0;
     if (s_logged++ < 64U || program == 19U) {
-        l_info("program %u: cached %d active uniforms (reported=%d maxName=%d)",
+        l_info("program %u: cached %d split registers (active=%d maxName=%d)",
                program,
                cache->uniform_count,
                active_uniforms,
@@ -930,10 +917,11 @@ GLint glGetUniformLocation_soloader(GLuint program, const GLchar *name) {
     }
 
     GLint location = glGetUniformLocation(program, name);
-    if (location >= 0) {
+    if (location >= 0 && name[0] == 'U') {
         char norm_name[PROGRAM_UNIFORM_NAME_CAP];
         normalize_uniform_name(name, norm_name, sizeof(norm_name));
-        program_cache_add_uniform(program, norm_name, location);
+        unsigned key = register_key(norm_name);
+        if (key) program_cache_add_register(program_cache_get(program, 1), key, location);
     }
     return location;
 }
@@ -943,23 +931,22 @@ typedef struct UniformSplitMemo {
     GLint loc;
     GLsizei cnt;
     signed char state; /* 0 empty, 1 split, 2 no-split */
-    unsigned used;
-    GLint el[64];
+    uint8_t referenced;
 } UniformSplitMemo;
 
-/* 512 live (program, location, count) triples. A Telltale scene draws with a
- * hundred-plus programs, several register arrays each; at 256 a busy frame could
- * cycle the LRU and push every upload through the resolver (O(memo) victim scan,
- * snprintf and name lookups per call) instead of the chained hit below. ~140 KB. */
-#define SPLIT_MEMO_CAP 512u
-#define SPLIT_INDEX_CAP 2048u /* power of two, 4 buckets per memo slot */
+/* Keep metadata together for relink and eviction scans. Location arrays
+ * are needed only on a confirmed split, never for a no-split cache hit. */
+#define SPLIT_MEMO_CAP 768u
+static GLint g_split_locations[SPLIT_MEMO_CAP][64];
+#define SPLIT_INDEX_CAP 2048u
 
 static UniformSplitMemo g_uniform_split_memo[SPLIT_MEMO_CAP];
-static unsigned g_uniform_split_clock = 0;
-static unsigned g_uniform_split_index[SPLIT_INDEX_CAP];
+static unsigned g_split_hand;
+static uint16_t g_split_free;
+static uint16_t g_uniform_split_index[SPLIT_INDEX_CAP];
 /* One-based chains keep collisions local to their bucket. Unlink before
  * reusing a slot so a relink can never resolve stale uniform locations. */
-static unsigned g_split_next[SPLIT_MEMO_CAP];
+static uint16_t g_split_next[SPLIT_MEMO_CAP];
 #ifdef DEBUG_SOLOADER
 /* Resolver entries since the last PACING line; a steadily non-zero value in a
  * scene that is not loading anything new means the memo is thrashing. */
@@ -967,23 +954,50 @@ static unsigned g_uniform_split_resolves = 0;
 #endif
 
 static inline unsigned split_hash(GLuint program, GLint location, GLsizei count) {
-    return (((unsigned)program * 2654435761u) ^
-            ((unsigned)location * 40503u) ^
-            ((unsigned)count * 2246822519u)) & (SPLIT_INDEX_CAP - 1u);
+    /* Mix high address bits too. Pointer-like locations share low bits. */
+    unsigned h = ((unsigned)program * 2654435761u) ^
+                 ((unsigned)location * 40503u) ^ ((unsigned)count * 2246822519u);
+    return (h ^ (h >> 16)) & (SPLIT_INDEX_CAP - 1u);
 }
 
 static void split_unlink(unsigned slot) {
     UniformSplitMemo *m = &g_uniform_split_memo[slot];
-    unsigned *link = &g_uniform_split_index[split_hash(m->prog, m->loc, m->cnt)];
+    uint16_t *link = &g_uniform_split_index[split_hash(m->prog, m->loc, m->cnt)];
     while (*link && *link != slot + 1) link = &g_split_next[*link - 1];
     if (*link) *link = g_split_next[slot];
     m->state = 0;
 }
 
 static void uniform_split_memo_forget(GLuint program) {
-    for (unsigned i = 0; i < SPLIT_MEMO_CAP; ++i)
-        if (g_uniform_split_memo[i].state && g_uniform_split_memo[i].prog == program)
+    for (unsigned i = 0; i < SPLIT_MEMO_CAP; ++i) {
+        if (g_uniform_split_memo[i].state && g_uniform_split_memo[i].prog == program) {
             split_unlink(i);
+            g_split_next[i] = g_split_free;
+            g_split_free = (uint16_t)(i + 1u);
+        }
+    }
+}
+
+/* Recycle invalidated entries first. A clock hand gives recently hit entries
+ * a second chance without scanning every memo on each cold upload or
+ * updating a global timestamp for every draw. At most one clearing pass. */
+static unsigned split_take_slot(void) {
+    if (g_split_free) {
+        unsigned slot = g_split_free - 1u;
+        g_split_free = g_split_next[slot];
+        return slot;
+    }
+    for (;;) {
+        unsigned slot = g_split_hand;
+        if (++g_split_hand == SPLIT_MEMO_CAP) g_split_hand = 0;
+        UniformSplitMemo *memo = &g_uniform_split_memo[slot];
+        if (!memo->state) return slot;
+        if (!memo->referenced) {
+            split_unlink(slot);
+            return slot;
+        }
+        memo->referenced = 0;
+    }
 }
 
 /* Keep the large name/location scratch arrays off the ~860-call/frame cached-hit
@@ -995,53 +1009,32 @@ static int gl_uniform4fv_split_resolve(GLuint program, GLint location, GLsizei c
 #ifdef DEBUG_SOLOADER
     g_uniform_split_resolves++;
 #endif
-    /* The 32-entry name table only holds the most recently linked programs, and a
-     * scene load links far more than that before the first of them is drawn. If
-     * this program's table was evicted (or a bare glGetUniformLocation re-created
-     * it without the full active-uniform list), base_name came back NULL, the triple
-     * was memoised as NO-SPLIT for good, and a register array declared as separate
-     * U<bank>_<n> uniforms was then uploaded whole to its first element's location,
-     * so elements 1..n-1 never received their values. Rebuild the table from GL
-     * first -- populate only: the program was not relinked, so its other memoised
-     * triples are still right and must survive. A program whose link failed is
-     * not rebuilt again on every new triple. */
-    {
-        program_uniform_cache *pc = program_cache_get(program, 0);
-        if (!pc || (!pc->valid && !pc->link_failed)) {
-            program_cache_populate(program);
-        } else {
-            pc->stamp = ++g_program_cache_clock;   /* in use: evict others first */
-        }
+    program_uniform_cache *pc = program_cache_get(program, 0);
+    if (!pc || (!pc->valid && !pc->link_failed)) {
+        program_cache_populate(program);
+        pc = program_cache_get(program, 0);
+    } else {
+        pc->stamp = ++g_program_cache_clock;
     }
-    const char *base_name = program_cache_name_for_location(program, location);
-    int bank = 0, base_index = 0;
+    const unsigned base = program_register_for_location(pc, location);
     GLint element_locations[64];
-    int splittable = parse_telltale_register_name(base_name, &bank, &base_index);
+    int splittable = base && ((base - 1u) & REGISTER_INDEX_MASK) <= 4096u;
     for (GLsizei i = 0; splittable && i < count; ++i) {
-        char element_name[PROGRAM_UNIFORM_NAME_CAP];
-        snprintf(element_name, sizeof(element_name), "U%d_%d", bank, base_index + (int)i);
-        GLint el = program_cache_location_for_name(program, element_name);
+        GLint el = program_register_location(pc, base + (unsigned)i);
         if (el < 0) { splittable = 0; break; }
         element_locations[i] = el;
     }
 
-    unsigned slot = 0;
-    for (unsigned i = 0; i < SPLIT_MEMO_CAP; ++i) {
-        if (!g_uniform_split_memo[i].state) { slot = i; break; }
-        if (g_uniform_split_memo[i].used < g_uniform_split_memo[slot].used) slot = i;
-    }
-    if (g_uniform_split_memo[slot].state) split_unlink(slot);
+    const unsigned slot = split_take_slot();
     g_split_next[slot] = g_uniform_split_index[hkey];
     g_uniform_split_memo[slot].prog = program;
     g_uniform_split_memo[slot].loc = location;
     g_uniform_split_memo[slot].cnt = count;
-    g_uniform_split_memo[slot].used = ++g_uniform_split_clock;
-    g_uniform_split_index[hkey] = (unsigned)(slot + 1);
+    g_uniform_split_memo[slot].referenced = 1;
+    g_uniform_split_index[hkey] = (uint16_t)(slot + 1u);
     if (splittable) {
         g_uniform_split_memo[slot].state = 1;
-        for (GLsizei i = 0; i < count; ++i) {
-            g_uniform_split_memo[slot].el[i] = element_locations[i];
-        }
+        memcpy(g_split_locations[slot], element_locations, (size_t)count * sizeof(GLint));
         for (GLsizei i = 0; i < count; ++i)
             glUniform4fv(element_locations[i], 1, value + ((size_t)i * 4U));
         return 1;
@@ -1072,12 +1065,12 @@ static int gl_uniform4fv_split_telltale(GLint location, GLsizei count, const GLf
         const unsigned hit = link - 1;
         const UniformSplitMemo *m = &g_uniform_split_memo[hit];
         if (m->prog != program || m->loc != location || m->cnt != count) continue;
-        g_uniform_split_memo[hit].used = ++g_uniform_split_clock;
+        g_uniform_split_memo[hit].referenced = 1;
         if (g_uniform_split_memo[hit].state == 2) {
             return 0;
         }
         for (GLsizei i = 0; i < count; ++i) {
-            glUniform4fv(g_uniform_split_memo[hit].el[i], 1,
+            glUniform4fv(g_split_locations[hit][i], 1,
                          value + ((size_t)i * 4U));
         }
         return 1;
