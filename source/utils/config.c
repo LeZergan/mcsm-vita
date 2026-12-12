@@ -5,6 +5,8 @@
 #include "utils/utils.h"     /* mcsm_open_setting */
 #include "utils/logger.h"    /* l_info */
 
+#include <errno.h>
+#include <limits.h>
 #include <stdio.h>
 #include <string.h>
 #include <pthread.h>
@@ -306,6 +308,30 @@ static int split_kv(const char *line, char *k, int ksz, char *v, int vsz) {
     return 1;
 }
 
+/* Keep the preset on malformed overrides. atoi("auto") used to select
+ * zero, which can remove the far clip, change compiler settings or hide
+ * the world when only one end of a priority range was supplied. */
+static int config_number(const char *text, int low, int high, int *out) {
+    if (!text || !*text) return 0;
+    char *end;
+    errno = 0;
+    const long value = strtol(text, &end, 10);
+    if (errno == ERANGE || end == text || *end || value < low || value > high) return 0;
+    *out = (int)value;
+    return 1;
+}
+
+static int read_config_line(FILE *file, char *line, int capacity) {
+    while (fgets(line, capacity, file)) {
+        if (strchr(line, '\n') || feof(file)) return 1;
+        /* Never treat the continuation of an overlong comment as a key. */
+        int ch = fgetc(file);
+        if (ch == '\n' || ch == EOF) return 1;
+        do { ch = fgetc(file); } while (ch != '\n' && ch != EOF);
+    }
+    return 0;
+}
+
 static void load_cfg(void) {
     char prof[16] = "balanced";
     char res[16] = "", fps[16] = "", vsync[16] = "", outl[16] = "", shad[16] = "";
@@ -332,8 +358,8 @@ static void load_cfg(void) {
      * without a profile retain the balanced base they were authored for. */
     if (!f) cfg_set(prof, sizeof(prof), "performance");
     if (f) {
-        char line[160], k[24], v[64];
-        while (fgets(line, sizeof(line), f)) {
+        char line[256], k[24], v[64];
+        while (read_config_line(f, line, sizeof(line))) {
             if (!split_kv(line, k, sizeof(k), v, sizeof(v))) continue;
             if      (!strcmp(k, "profile"))       cfg_set(prof, sizeof(prof), v);
             else if (!strcmp(k, "custom_mode"))    cfg_set(cmode, sizeof(cmode), v);
@@ -508,38 +534,36 @@ static void load_cfg(void) {
      * value. This is the whole knob model; keep it simple. */
     apply_profile(&g_cfg, p == PROF_CUSTOM ? PROF_BALANCED : p);
     {
-        int w, h;
-        if (res[0] && sscanf(res, "%4dx%4d", &w, &h) == 2 &&
-            w > 0 && w <= 960 && h > 0 && h <= 544) {
-            g_cfg.render_w = w;
-            g_cfg.render_h = h;
+        char *separator = strpbrk(res, "xX");
+        if (separator) {
+            *separator = '\0';
+            int w, h;
+            if (config_number(res, 1, 960, &w) && config_number(separator + 1, 1, 544, &h)) {
+                g_cfg.render_w = w;
+                g_cfg.render_h = h;
+            }
         }
-        if (fps[0]) {
-            char *end;
-            const long cap = strtol(fps, &end, 10);
-            /* A malformed override must not silently disable pacing. */
-            if (end != fps && !*end && cap >= 0 && cap <= 120) g_cfg.fps_cap = (int)cap;
-        }
+        config_number(fps, 0, 120, &g_cfg.fps_cap);
         if (vsync[0]) g_cfg.vsync          = parse_bool(vsync, g_cfg.vsync);
         if (outl[0])  g_cfg.outlines       = parse_bool(outl, g_cfg.outlines);
         if (shad[0])  g_cfg.shadows        = parse_bool(shad, g_cfg.shadows);
         if (animef[0]) g_cfg.anim_engine_flags = parse_bool(animef, g_cfg.anim_engine_flags);
         if (nfilt[0]) g_cfg.nearest_filter = parse_bool(nfilt, g_cfg.nearest_filter);
         if (fbz[0])   g_cfg.fbfetch_zero   = parse_bool(fbz, g_cfg.fbfetch_zero);
-        if (dist[0])  g_cfg.draw_distance  = atoi(dist);
+        config_number(dist, 0, INT_MAX, &g_cfg.draw_distance);
         if (skin[0])  g_cfg.skinning_full  = parse_bool(skin, g_cfg.skinning_full);
-        if (clk[0]) {
-            g_cfg.clock_adaptive = (!strcmp(clk, "adaptive") || !strcmp(clk, "battery")) ? 1 : 0;
-            const int mhz = atoi(clk);            /* "444"/"500"/... ; 0 for "adaptive" */
-            if (mhz >= 111 && mhz <= 600) g_cfg.clock_mhz = mhz;
+        if (!strcmp(clk, "adaptive") || !strcmp(clk, "battery")) {
+            g_cfg.clock_adaptive = 1;
+        } else if (config_number(clk, 111, 600, &g_cfg.clock_mhz)) {
+            g_cfg.clock_adaptive = 0;
         }
-        if (arate[0]) { int r = atoi(arate); if (r >= 1 && r <= 3) g_cfg.anim_rate = r; }
-        if (det[0])   { int d = atoi(det);   if (d >= 100 && d <= 1000) g_cfg.detail = d; }
-        if (rq[0])    { int q = atoi(rq);    if (q >= 0   && q <= 15)   g_cfg.render_quality = q; }
-        if (gt[0])    { int t = atoi(gt);    if (t >= 0   && t <= 3)    g_cfg.gpu_tier = t; }
+        config_number(arate, 1, 3, &g_cfg.anim_rate);
+        config_number(det, 100, 1000, &g_cfg.detail);
+        config_number(rq, 0, 15, &g_cfg.render_quality);
+        config_number(gt, 0, 3, &g_cfg.gpu_tier);
         if (gpu_name[0]) cfg_set(g_cfg.gpu_name, sizeof(g_cfg.gpu_name),
                                  gpu_name_from_alias(gpu_name));
-        if (sopt[0])  { int o = atoi(sopt); if (o >= 0   && o <= 4)    g_cfg.shader_opt = o; }
+        config_number(sopt, 0, 4, &g_cfg.shader_opt);
         if (mapb[0])  g_cfg.map_buffers = parse_bool(mapb, g_cfg.map_buffers);
         if (bflip[0]) g_cfg.blit_flip   = parse_bool(bflip, g_cfg.blit_flip);
         if (pvita[0]) g_cfg.platform_vita = parse_bool(pvita, g_cfg.platform_vita);
@@ -547,9 +571,9 @@ static void load_cfg(void) {
          * per-file readers did, so an out-of-range value keeps the default
          * instead of reaching the GL/kernel call that used to reject it. */
         if (mips[0])     g_cfg.mipmaps       = parse_bool(mips, g_cfg.mipmaps);
-        if (mipmin[0])   { int m = atoi(mipmin);   if (m >= 1 && m <= 4096) g_cfg.mipmap_min = m; }
-        if (dsmin[0])    { int d = atoi(dsmin);    if (d >= 1 && d <= 4096) g_cfg.downsample_min = d; }
-        if (vramres[0])  { int r = atoi(vramres);  if (r >= 32 && r <= 208) g_cfg.vram_reserve = r; }
+        config_number(mipmin, 1, 4096, &g_cfg.mipmap_min);
+        config_number(dsmin, 1, 4096, &g_cfg.downsample_min);
+        config_number(vramres, 32, 208, &g_cfg.vram_reserve);
         if (gxmt[0])     g_cfg.gxm_tune      = parse_bool(gxmt, g_cfg.gxm_tune);
         if (glflush[0])  g_cfg.gl_flush      = !strcmp(glflush, "skip") ? 0
                                              : parse_bool(glflush, g_cfg.gl_flush);
@@ -557,14 +581,14 @@ static void load_cfg(void) {
         if (keepres[0])  g_cfg.keep_resident = parse_bool(keepres, g_cfg.keep_resident);
         if (core3[0])    g_cfg.gc_core3      = parse_bool(core3, g_cfg.gc_core3);
         if (anonskel[0]) g_cfg.anim_nonskel  = parse_bool(anonskel, g_cfg.anim_nonskel);
-        if (arate_hz[0]) { int a = atoi(arate_hz); if (a >= 8000 && a <= 48000) g_cfg.audio_rate = a; }
+        config_number(arate_hz, 8000, 48000, &g_cfg.audio_rate);
         if (adtrep[0])   g_cfg.anim_dt_repair = parse_bool(adtrep, g_cfg.anim_dt_repair);
         const int auto_snap = p == PROF_PERFORMANCE && g_cfg.anim_rate == 1 &&
             g_cfg.anim_dt_repair && g_cfg.vsync &&
             (g_cfg.fps_cap == 30 || g_cfg.fps_cap == 60 ||
              g_cfg.fps_cap == 20 || g_cfg.fps_cap == 15);
         if (!adtsnap[0] || !strcmp(adtsnap, "auto")) g_cfg.anim_dt_snap = auto_snap;
-        else g_cfg.anim_dt_snap = parse_bool(adtsnap, 0);
+        else g_cfg.anim_dt_snap = parse_bool(adtsnap, auto_snap);
         if (vbring[0])   g_cfg.vb_ring        = parse_bool(vbring, g_cfg.vb_ring);
         if (prefpp[0])   g_cfg.prefs_path_patch = parse_bool(prefpp, g_cfg.prefs_path_patch);
         if (reslocr[0])  g_cfg.resloc_repair    = parse_bool(reslocr, g_cfg.resloc_repair);
@@ -575,9 +599,13 @@ static void load_cfg(void) {
         if (dumpsh[0])   g_cfg.dump_shaders  = parse_bool(dumpsh, g_cfg.dump_shaders);
         if (adiag[0])    g_cfg.anim_diag     = parse_bool(adiag, g_cfg.anim_diag);
         if (trtest[0]) { int n=atoi(trtest); if (n>0 && n<128) g_cfg.trophy_test=n; }
-        if (fmodch[0]) { int n=atoi(fmodch); if (n>0 && n<=256) g_cfg.fmod_channels=n; }
-        if (spmin[0])  g_cfg.scene_prio_min = atoi(spmin);
-        if (spmax[0])  g_cfg.scene_prio_max = atoi(spmax);
+        config_number(fmodch, 1, 256, &g_cfg.fmod_channels);
+        int scene_min, scene_max;
+        if (config_number(spmin, INT_MIN, INT_MAX, &scene_min) &&
+            config_number(spmax, INT_MIN, INT_MAX, &scene_max) && scene_min < scene_max) {
+            g_cfg.scene_prio_min = scene_min;
+            g_cfg.scene_prio_max = scene_max;
+        }
         /* "nearest"/"sharp" -> NEAREST; anything else ("linear"/"smooth") -> LINEAR. */
         if (upsc[0])  g_cfg.upscale_nearest = (upsc[0]=='n'||upsc[0]=='N'||upsc[0]=='s'||upsc[0]=='S') ? 1 : 0;
     }
@@ -694,8 +722,8 @@ static void load_game(void) {
                                                    * NUL-terminated (strncpy won't add one). */
     FILE *f = mcsm_open_setting("game.txt", "r");
     if (f) {
-        char line[160], k[24], v[64];
-        while (fgets(line, sizeof(line), f)) {
+        char line[256], k[24], v[64];
+        while (read_config_line(f, line, sizeof(line))) {
             if (!split_kv(line, k, sizeof(k), v, sizeof(v))) continue;
             if      (!strcmp(k, "language")) cfg_set(lang, sizeof(lang), v);
             else if (!strcmp(k, "chapters")) cfg_set(chap, sizeof(chap), v);
@@ -704,8 +732,7 @@ static void load_game(void) {
             else if (!strcmp(k, "legacy_touch"))  g_game.legacy_touch = parse_bool(v, 0);
             else if (!strcmp(k, "fmod_probe"))    g_game.fmod_probe   = parse_bool(v, 0);
             else if (!strcmp(k, "audio_gain")) {
-                const int g = atoi(v);            /* same 50..200 clamp as before */
-                if (g >= 50 && g <= 200) g_game.audio_gain = g;
+                config_number(v, 50, 200, &g_game.audio_gain);
             }
             else if (!strcmp(k, "trophy_commid"))
                 cfg_set(g_game.trophy_commid, sizeof(g_game.trophy_commid), v);
