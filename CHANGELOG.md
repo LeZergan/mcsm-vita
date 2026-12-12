@@ -70,7 +70,11 @@ release says otherwise.
   repeated after the call. Another thread entering the function during that window
   could run half-patched code. Hooks on a normal function prologue now call through
   a small relocated copy of the original instructions. This covers the per-frame
-  loop and render hooks and the Lua save hooks. Any other hook keeps the old path.
+  loop and render hooks and the Lua save hooks. A function that starts with a
+  register save also qualifies when nothing inside it jumps back to its second
+  instruction, which the loader checks when it installs the hook. That brings in
+  most remaining hooks, including the Lua property hooks scripts call many times a
+  frame. Any other hook keeps the old path.
 - **Texture downsampling under memory pressure tracks the right texture unit**,
   and only checks free VRAM when the texture is big enough to need it. Halving now
   writes into the buffer the upload already owns instead of allocating a new one.

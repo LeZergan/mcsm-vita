@@ -393,10 +393,40 @@ static int mcsm_prologue_is_frame_setup(uint32_t i0, uint32_t i1) {
            (i1 & 0x0FFFFFFFu) == 0x01A0700Du;      /* mov r7, sp                   */
 }
 
-static void mcsm_auto_tramp(const so_hook *h, const char *label) {
+/* push {list} / str rX,[sp,#-4]!, unconditional: a function entry. */
+static int mcsm_insn_is_entry_push(uint32_t i0) {
+    if ((i0 >> 28) != 0xEu) return 0;
+    return (i0 & 0x0FFF0000u) == 0x092D0000u || (i0 & 0x0FFF0FFFu) == 0x052D0004u;
+}
+
+/* The frame-setup rule above exists for one hazard only: something branching to
+ * entry+4, which a permanent patch turns into a jump into the hook's literal. With
+ * the function's extent known, that can be checked directly instead of inferred
+ * from the second instruction: scan the body for a direct B/BL/BLX whose target is
+ * entry+4. Literal-pool words that happen to decode as such a branch only make this
+ * refuse, which is the safe direction. The first two words are the patch itself
+ * and are skipped. Common prologues like `push {r4,lr}; mov r4,r0` qualify this way. */
+static int mcsm_body_never_branches_to_entry4(uintptr_t fn, size_t size) {
+    if (size < 12u || size > 0x40000u || (size & 3u)) return 0;
+    const uint32_t *code = (const uint32_t *)fn;
+    const uintptr_t target = fn + 4u;
+    for (size_t k = 2; k < size / 4u; ++k) {
+        const uint32_t ins = code[k];
+        if ((ins & 0x0E000000u) != 0x0A000000u) continue;   /* B, BL, BLX(imm) */
+        const int32_t off = ((int32_t)(ins << 8)) >> 6;      /* imm24 * 4, sign-extended */
+        if (fn + k * 4u + 8u + (uintptr_t)off == target) return 0;
+    }
+    return 1;
+}
+
+static void mcsm_auto_tramp(const so_hook *h, const char *label, size_t symbol_size) {
     if (!h->addr || h->thumb_addr) return;
     if (mcsm_tramp_for(h->addr)) return;
-    if (!mcsm_prologue_is_frame_setup(h->orig_instr[0], h->orig_instr[1]) ||
+    const int entry_ok =
+        mcsm_prologue_is_frame_setup(h->orig_instr[0], h->orig_instr[1]) ||
+        (mcsm_insn_is_entry_push(h->orig_instr[0]) &&
+         mcsm_body_never_branches_to_entry4(h->addr, symbol_size));
+    if (!entry_ok ||
         !mcsm_insn_is_relocatable(h->orig_instr[0]) ||
         !mcsm_insn_is_relocatable(h->orig_instr[1])) {
 #ifdef DEBUG_SOLOADER
@@ -440,7 +470,7 @@ static int hook_symbol_checked(so_module *mod,
     }
 
     *out = hook_addr(fn, dst);
-    mcsm_auto_tramp(out, label);
+    mcsm_auto_tramp(out, label, symbol_size);
     l_info("Patch: hooked %s at %p%s.", label, (void *)fn,
            mcsm_tramp_for(fn) ? " (trampoline)" : "");
     return 1;
