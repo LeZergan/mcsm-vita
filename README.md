@@ -128,6 +128,19 @@ The build compiles shader programs while you play, which is what causes first-ti
 
 Upload only the zipped progcache folder. Do not include assets, saves, APKs, OBBs, or logs.
 
+## Controls
+
+| Vita | Game |
+| --- | --- |
+| Buttons, D-pad, sticks | A controller: Cross confirms, Circle goes back |
+| Front touchscreen | Touch, as in the phone version |
+| L / R | Shoulder buttons. By default each press counts as both the bumper (L1/R1) and the trigger (L2/R2) |
+| Rear touchpad, left or right half | Left or right stick click (L3 / R3) |
+| Hold SELECT, press L | L and R count as L1/R1 only |
+| Hold SELECT, press R | L and R count as L2/R2 only |
+
+Pressing the same SELECT combo again returns L and R to the `shoulders` setting in `game.txt`. Use the combos when a prompt asks for L or R and pressing it does something else, as in Episode 4's crafting scene.
+
 ## Settings
 
 There are exactly two settings files, both in `ux0:data/mcsm/settings/`:
