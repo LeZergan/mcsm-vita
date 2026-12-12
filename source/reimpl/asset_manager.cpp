@@ -346,10 +346,6 @@ const char* AAssetDir_getNextFileName(AAssetDir* assetDir) {
     return name;
 }
 
-extern "C" void AAssetDir_rewind(AAssetDir *assetDir) {
-    if (assetDir) reinterpret_cast<aAssetDirState *>(assetDir)->cursor = 0;
-}
-
 void AAssetDir_close(AAssetDir* assetDir) {
     if (assetDir) {
         aAssetDirState *dir = (aAssetDirState *)assetDir;
