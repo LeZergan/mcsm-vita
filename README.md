@@ -11,11 +11,11 @@
 
 Unofficial PS Vita loader for the Android PowerVR build of *Minecraft: Story Mode*.
 
-[Download](../../releases/tag/v1.11) — [Report a problem](../../issues/new?template=bug-report.yml) — [Discord](https://discord.gg/spjFgQUGmE)
+[Download](../../releases) — [Report a problem](../../issues/new?template=bug-report.yml) — [Discord](https://discord.gg/spjFgQUGmE)
 
 | | |
 | :-- | :-- |
-| Loader | MCSM 1.11 prerelease |
+| Loader | MCSM 1.11 prerelease (source: 1.12, unreleased) |
 | Data builder | v1.9 |
 | Supported Android set | PowerVR v1.37 (`40137`) |
 | Data path | `ux0:data/mcsm` |
@@ -29,7 +29,9 @@ No Android game files are included. You must supply your own APK, main OBB, patc
 
 - **The shipped VPK is `MCSM-1.11-logging.vpk`, a logging build.** It runs slower than a normal build, so performance measured on it is not representative. It writes `ux0:data/mcsm/loader.log`, which is what allows a fault to be traced instead of guessed at. See [Sending a log](#sending-a-log).
 - **The progcache is incomplete.** The build compiles shader programs as you play, so a scene you have not reached before will stutter the first time.
-- **This is a fix pass, not a confirmed-working pass.** [CHANGES_2026-08-11.md](CHANGES_2026-08-11.md) describes what was found and changed for the save/preference path, the event log, audio, controller input, frame pacing, and animation timing — all traced from code, disassembly, or a device log, none of it confirmed by a full playthrough yet. If a problem in that list persists, a log from the logging build is what moves it forward.
+- **This is a fix pass, not a confirmed-working pass.** [CHANGELOG.md](CHANGELOG.md) describes what was found and changed for the save/preference path, the event log, audio, controller input, frame pacing, and animation timing — all traced from code, disassembly, or a device log, none of it confirmed by a full playthrough yet. If a problem in that list persists, a log from the logging build is what moves it forward.
+
+The source in this repository is already 1.12: everything in the 1.12 section of the changelog. It has not been built or tested on a Vita yet.
 
 ## Requirements
 
@@ -133,14 +135,15 @@ There are exactly two settings files, both in `ux0:data/mcsm/settings/`:
 | File | Contents |
 | :-- | :-- |
 | `graphics.txt` | `profile` (quality, balanced, performance, battery, custom) and every performance and visual lever |
-| `game.txt` | Language, episode list, logging, audio gain, trophy options |
+| `game.txt` | Language, episode list, shoulder buttons, logging, audio gain, trophy options |
 
 Anything not listed in a file keeps its default, so both files can be as short as one line. Older builds scattered these settings across roughly twenty single-purpose files such as `nolog.txt` and `mipmaps.txt`. Those are gone, and are ignored if present.
 
-Two settings are worth knowing about:
+Three settings are worth knowing about:
 
 - `outlines = off` in `graphics.txt` skips the per-mesh toon-outline pass. It is the largest single draw-count saving available, so it is the first thing to try if crowded scenes run badly.
 - `logging = off` in `game.txt` disables the log, as described above.
+- `shoulders = both` in `game.txt` (1.12 and later) controls what L and R count as. The game was made for pads with both bumpers (L1/R1) and triggers (L2/R2), so by default one press is both. If a prompt asks for R and pressing it does something else, such as opening the recipe list while crafting in Episode 4, set `shoulders = bumpers` or `shoulders = triggers` for that scene, then set it back to `both`.
 
 ## Trophies
 
@@ -189,7 +192,7 @@ $env:VITASDK = "C:\path\to\vitasdk-softfp"
 .\build_vpk.ps1
 ```
 
-The output is `build_local/MCSM-1.11.vpk`. Build the Windows data preparer with `.\data-builder\build.ps1`; further detail is in [data-builder/README.md](data-builder/README.md).
+The output is `build_local/MCSM-1.12.vpk`. Build the Windows data preparer with `.\data-builder\build.ps1`; further detail is in [data-builder/README.md](data-builder/README.md).
 
 VPKs, extracted game data, and proprietary Android files are excluded from source control.
 
