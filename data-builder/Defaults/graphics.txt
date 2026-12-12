@@ -96,17 +96,16 @@ advanced_fbfetch_zero    = off       # on fixes solid-white glass/lights
 
 gl_flush = keep
 
-# anim_dt_snap = on  rounds each frame's animation time to the display's refresh
-#                   steps, so frames shown for the same time also move by the
-#                   same amount. Try it if motion looks uneven at a steady frame
-#                   rate. Needs vsync on and a cap of 60, 30, 20 or 15.
+# auto smooths small timing variations in the performance preset when
+# animation is full rate, vsync is on and the cap is 60, 30, 20 or 15.
+# It does not skip poses. Use off for native timing on ordinary frames.
+# Use on to try the same smoothing with another preset. Untested on Vita.
 
-anim_dt_snap = off
+anim_dt_snap = auto
 
-# vb_ring = on      gives each animated character spare graphics memory, so new
-#                   poses are never written over memory the GPU may still be
-#                   drawing from. Set it to off if characters look broken; that
-#                   writes over the old memory as 1.11 did.
+# vb_ring = on gives animated meshes spare storage to reduce the risk of
+# rewriting a pose that the GPU is still drawing. The loader falls back to
+# in-place updates if the pool fills up. Use off to disable the pool.
 
 vb_ring = on
 
@@ -114,6 +113,7 @@ vb_ring = on
 #   RESET
 # ============================================================================
 #
-#   Set profile = balanced. Both Custom blocks are then ignored.
+#   Set profile = performance to restore the shipped preset.
+#   Use profile = balanced for the previous picture settings.
 #
 # ============================================================================
