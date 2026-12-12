@@ -27,9 +27,14 @@ release says otherwise.
   leaves the caller's stack as it was. Not yet confirmed on a device.
 - **Long save paths are not truncated.** A redirected save path that would not fit
   is left alone and logged, so the save does not go to a wrong path.
-- **A slow or failed card sync no longer fails the save.** `fsync` failures
-  (common on SD2Vita adapters) fall back to a card-wide sync, and the error is
-  logged once. A save that was written and verified is kept.
+- **Save writes report storage errors.** The loader retries interrupted
+  `fsync` calls and falls back to a card sync when file sync is unsupported.
+  A hard I/O error or a failed fallback now returns an error. Adapters without
+  either sync method may therefore report a failed save. First-time saves also
+  get the minimum length and post-rename size checks used for replacements.
+- **Preference mirrors skip identical writes.** For files up to 8 KiB, the
+  loader compares bytes before rewriting a mirror. When copying, it checks
+  the closed staging file against the source before publishing the copy.
 - **A failed mirror copy no longer fails the save.** The extra copy of
   `prefs.prop` and friends is best effort. Before, a failed copy made the game's own
   close or rename report a failure on a save that had worked.
@@ -112,18 +117,15 @@ release says otherwise.
 
 ### Graphics
 
-- **Shader constant arrays keep every element after a busy load.** The engine
-  uploads some shader constants as one array to its first register, and the
-  loader splits that upload over the separate `U<bank>_<n>` uniforms the shaders
-  declare. To find them it used a table of only the 32 most recently linked
-  programs. A scene load links many more than that, so a program first drawn
-  after its table was dropped had the whole array sent to its first register,
-  and the loader kept that decision for as long as the program existed. The
-  other registers then kept old values. The table is now rebuilt from GL when it
-  is missing, and the least recently used program is dropped instead of a fixed
-  slot per program number. The split cache also holds 512 entries instead of 256,
-  so a busy frame no longer pushes uploads back through the slow lookup. Which
-  materials this affected on a device is not yet known.
+- **Crowded scenes reuse shader register lookups.** The loader indexes
+  `U<bank>_<n>` registers by number and caches up to 192 program layouts
+  and 768 array mappings. It recovers missing layouts from GL. A full mapping
+  cache gives recently used entries a second chance instead of scanning for
+  the oldest entry on each insertion. Animation still sends every pose.
+- **Texture updates check the allocated size.** The loader tracks dimensions
+  after successful 2D uploads, including textures reduced at load time. It
+  checks base-level subimages and screen copies against those dimensions
+  before passing them to the graphics library.
 - **Meshes no longer lose their index buffer after an update.** After the loader
   uploaded new vertex or index data it bound buffer 0. On the Vita's graphics
   library the bound index buffer belongs to the vertex array object in use, so
@@ -172,6 +174,9 @@ release says otherwise.
   640×362, limits draw distance to 2500 and disables outlines and shadows.
   Both skinning and animation run at full rate. Select `balanced` to restore
   720×408 and outlines. Existing settings files are not rewritten.
+- **Scene filtering needs both limits.** A lone `scene_prio_min` or
+  `scene_prio_max` could hide objects. Both values must parse correctly
+  and the minimum must be lower than the maximum.
 - **Rendering and scene changes.** The release loader binds twelve pass-through
   graphics calls directly to vitaGL. Successful EGL calls leave pending errors
   intact. New mutexes and condition variables use a hash table to avoid a scan
@@ -214,6 +219,11 @@ release says otherwise.
   copy 8 bytes at a time and read input a word at a time, were switched off on
   ARM, so the Vita ran the byte-by-byte loops. They are now on, using only access
   patterns the Vita's CPU handles in hardware. Not yet measured on a device.
+- **Archive streaming reuses one idle decompression buffer** for the default
+  allocator. Concurrent streams still have independent buffers. The loader
+  uses NEON for Adler-32 checksums and the ARM bit-reversal instruction when
+  building Huffman tables. It rejects invalid references to unwritten data
+  and malformed codes that could decode without consuming input.
 - **Opening a game archive costs less.** Every archive the engine opened was
   first opened as a buffered stream (a 32 KB buffer and three seeks) that was
   thrown away straight after, because the engine reads archives through a file
@@ -247,11 +257,10 @@ release says otherwise.
   second on the same cores as the game. Android has no way to cancel a thread,
   so the loader turns cancellation off on every game thread and those waits
   now block until they are woken.
-- **Streaming BGRA texture updates reuse one buffer.** Every `glTexSubImage2D`
-  in BGRA order (video frames, dynamic UI) allocated and freed a buffer the size
-  of the update, up to 2 MB for a full frame, to swap red and blue. Updates up to
-  1024x640 now share one buffer that grows as needed and is kept.
-- **Fallback audio gain uses the NEON path** that the FMOD output already used.
+- **BGRA conversion and resizing share a pass.** When a 2048×2048 texture
+  is already selected for reduction to 1024×1024, the conversion needs a
+  4 MiB output buffer instead of a 16 MiB full-size copy. Small RGBA and
+  BGRA subimage reductions reuse up to 2.5 MiB of scratch space.
 - **Shader caches from 1.10 and 1.11 still load.** The cache key comes from the
   patched shader source and the shader optimisation level, and neither has
   changed, so progcache captures made with 1.10 stay valid.
@@ -261,6 +270,11 @@ release says otherwise.
 
 ### Audio
 
+- **FMOD retries the same audio block after an output error.** Retries
+  wait between 2 and 16 ms. Stopping playback discards the pending block
+  so it cannot play after a restart.
+- **Both audio paths use fixed-point NEON gain.** Unity gain uses a copy
+  and a double-volume boost uses saturating addition.
 - **FMOD mixes at the real port rate.** If the audio port opened at a different
   sample rate than the one requested, FMOD was still told the requested rate, so
   sound played at the wrong pitch and speed. FMOD is now told the rate the port
