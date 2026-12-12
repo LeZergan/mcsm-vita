@@ -235,11 +235,11 @@ typedef struct {
                                * the engine's frame deltas on hitch frames (restore
                                * the safe delta the 0.1s clamp cut, up to 0.25s)
                                * and load frames (stop the actual delta jumping
-                               * seconds ahead); normal frames are never written.
+                               * seconds ahead). Ordinary smoothing is separate.
                                * 0 = Metrics::NewFrame is not hooked and no loader
                                * code writes mFrameTime / mActualFrameTime /
                                * mTotalTime. See anim_repair_frame_deltas().       */
-    int  anim_dt_snap;        /* DEFAULT 0, untested. 1 = round an ordinary frame's
+    int  anim_dt_snap;        /* Auto in performance mode. Round an ordinary frame's
                                * delta to a whole number of display refreshes when
                                * it is within a quarter of one, carrying the
                                * difference into the next frame so no time is lost.
