@@ -16,6 +16,7 @@
 
 #include "FalsoJNI_ImplBridge.h"
 
+#include <stdlib.h>
 #include <string.h>
 #include <malloc.h>
 #include <pthread.h>
@@ -156,7 +157,9 @@ void setDoubleFieldValueById(jfieldID id, jdouble value) {
 }
 
 jmethodID getMethodIdByName(const char* name) {
-    for (int i = 0; i < nameToMethodId_size() / sizeof(NameToMethodID); i++) {
+    if (!name) return NULL;
+    const size_t count = nameToMethodId_size() / sizeof(NameToMethodID);
+    for (size_t i = 0; i < count; ++i) {
         if (strcmp(name, nameToMethodId[i].name) == 0) {
             return (jmethodID) nameToMethodId[i].id;
         }
@@ -165,7 +168,8 @@ jmethodID getMethodIdByName(const char* name) {
 }
 
 jobject methodObjectCall(jmethodID id, va_list args) {
-    for (int i = 0; i < methodsObject_size() / sizeof(MethodsObject); i++) {
+    const size_t count = methodsObject_size() / sizeof(MethodsObject);
+    for (size_t i = 0; i < count; ++i) {
         if (methodsObject[i].id == (int)id) {
             return methodsObject[i].Method(id, args);
         }
@@ -176,7 +180,8 @@ jobject methodObjectCall(jmethodID id, va_list args) {
 }
 
 void methodVoidCall(jmethodID id, va_list args) {
-    for (int i = 0; i < methodsVoid_size() / sizeof(MethodsVoid); i++) {
+    const size_t count = methodsVoid_size() / sizeof(MethodsVoid);
+    for (size_t i = 0; i < count; ++i) {
         if (methodsVoid[i].id == (int)id) {
             return methodsVoid[i].Method(id, args);
         }
@@ -186,7 +191,8 @@ void methodVoidCall(jmethodID id, va_list args) {
 }
 
 jboolean methodBooleanCall(jmethodID id, va_list args) {
-    for (int i = 0; i < methodsBoolean_size() / sizeof(MethodsBoolean); i++) {
+    const size_t count = methodsBoolean_size() / sizeof(MethodsBoolean);
+    for (size_t i = 0; i < count; ++i) {
         if (methodsBoolean[i].id == (int)id) {
             return methodsBoolean[i].Method(id, args);
         }
@@ -197,7 +203,8 @@ jboolean methodBooleanCall(jmethodID id, va_list args) {
 }
 
 jbyte methodByteCall(jmethodID id, va_list args) {
-    for (int i = 0; i < methodsByte_size() / sizeof(MethodsByte); i++) {
+    const size_t count = methodsByte_size() / sizeof(MethodsByte);
+    for (size_t i = 0; i < count; ++i) {
         if (methodsByte[i].id == (int)id) {
             return methodsByte[i].Method(id, args);
         }
@@ -208,7 +215,8 @@ jbyte methodByteCall(jmethodID id, va_list args) {
 }
 
 jshort methodShortCall(jmethodID id, va_list args) {
-    for (int i = 0; i < methodsShort_size() / sizeof(MethodsShort); i++) {
+    const size_t count = methodsShort_size() / sizeof(MethodsShort);
+    for (size_t i = 0; i < count; ++i) {
         if (methodsShort[i].id == (int)id) {
             return methodsShort[i].Method(id, args);
         }
@@ -219,7 +227,8 @@ jshort methodShortCall(jmethodID id, va_list args) {
 }
 
 jdouble methodDoubleCall(jmethodID id, va_list args) {
-    for (int i = 0; i < methodsDouble_size() / sizeof(MethodsDouble); i++) {
+    const size_t count = methodsDouble_size() / sizeof(MethodsDouble);
+    for (size_t i = 0; i < count; ++i) {
         if (methodsDouble[i].id == (int)id) {
             return methodsDouble[i].Method(id, args);
         }
@@ -230,7 +239,8 @@ jdouble methodDoubleCall(jmethodID id, va_list args) {
 }
 
 jchar methodCharCall(jmethodID id, va_list args) {
-    for (int i = 0; i < methodsChar_size() / sizeof(MethodsChar); i++) {
+    const size_t count = methodsChar_size() / sizeof(MethodsChar);
+    for (size_t i = 0; i < count; ++i) {
         if (methodsChar[i].id == (int)id) {
             return methodsChar[i].Method(id, args);
         }
@@ -241,7 +251,8 @@ jchar methodCharCall(jmethodID id, va_list args) {
 }
 
 jlong methodLongCall(jmethodID id, va_list args) {
-    for (int i = 0; i < methodsLong_size() / sizeof(MethodsLong); i++) {
+    const size_t count = methodsLong_size() / sizeof(MethodsLong);
+    for (size_t i = 0; i < count; ++i) {
         if (methodsLong[i].id == (int)id) {
             return methodsLong[i].Method(id, args);
         }
@@ -252,7 +263,8 @@ jlong methodLongCall(jmethodID id, va_list args) {
 }
 
 jint methodIntCall(jmethodID id, va_list args) {
-    for (int i = 0; i < methodsInt_size() / sizeof(MethodsInt); i++) {
+    const size_t count = methodsInt_size() / sizeof(MethodsInt);
+    for (size_t i = 0; i < count; ++i) {
         if (methodsInt[i].id == (int)id) {
             return methodsInt[i].Method(id, args);
         }
@@ -263,7 +275,8 @@ jint methodIntCall(jmethodID id, va_list args) {
 }
 
 jfloat methodFloatCall(jmethodID id, va_list args) {
-    for (int i = 0; i < methodsFloat_size() / sizeof(MethodsFloat); i++) {
+    const size_t count = methodsFloat_size() / sizeof(MethodsFloat);
+    for (size_t i = 0; i < count; ++i) {
         if (methodsFloat[i].id == (int)id) {
             return methodsFloat[i].Method(id, args);
         }
@@ -278,7 +291,11 @@ JavaDynArray * jda_alloc(jsize len, FIELD_TYPE type) {
         return NULL;
     }
 
-    void * array = malloc(len * getFieldTypeSize(type));
+    const size_t stride = (size_t)getFieldTypeSize(type);
+    if (!stride || (size_t)len > SIZE_MAX / stride) return NULL;
+    /* Java primitive arrays start zeroed. Keep empty arrays valid even on
+     * allocators that return NULL for a zero-size request. */
+    void *array = calloc(len ? (size_t)len : 1u, stride);
     if (!array) {
         return NULL;
     }
@@ -308,11 +325,16 @@ jboolean jda_realloc(JavaDynArray * jda, jsize len) {
     if (!jda || jda->magic != JDA_MAGIC || len < 0)
         return JNI_FALSE;
 
-    void * res = realloc(jda->array, len * getFieldTypeSize(jda->type));
+    const size_t stride = (size_t)getFieldTypeSize(jda->type);
+    if (!stride || (size_t)len > SIZE_MAX / stride) return JNI_FALSE;
+    if (jda->len == len) return JNI_TRUE;
+    void *res = realloc(jda->array, (len ? (size_t)len : 1u) * stride);
     if (res == NULL) {
         return JNI_FALSE;
     }
 
+    if (len > jda->len)
+        memset((uint8_t *)res + (size_t)jda->len * stride, 0, (size_t)(len - jda->len) * stride);
     jda->array = res;
     jda->len = len;
 
@@ -330,41 +352,37 @@ jboolean jda_free(JavaDynArray * jda) {
 }
 
 jboolean jstr_utf16_to_utf8(JavaString * jstr) {
-    if (!jstr) return JNI_FALSE;
-
-    if (jstr->utf8 == NULL) {
-        jstr->utf8 = jda_alloc(jstr->utf16->len+1, FIELD_TYPE_BYTE);
-        if (jstr->utf8 == NULL) {
-            return JNI_FALSE;
-        }
-    } else if (jstr->utf8->len < jstr->utf16->len+1) {
-        if (jda_realloc(jstr->utf8, jstr->utf16->len+1) == JNI_FALSE) {
-            return JNI_FALSE;
-        }
+    if (!jstr || !jstr->utf16) return JNI_FALSE;
+    /* Strings are immutable. Publish a complete conversion once, even if
+     * multiple threads request the first UTF-8 view concurrently. */
+    if (__atomic_load_n(&jstr->utf8, __ATOMIC_ACQUIRE)) return JNI_TRUE;
+    const utf16_t *src = jstr->utf16->array;
+    size_t units = (size_t)jstr->utf16->len;
+    if (units > SIZE_MAX / 3u) return JNI_FALSE;
+    size_t bytes = utf16_to_utf8(src, units, NULL, 0);
+    if (bytes >= INT32_MAX) return JNI_FALSE;
+    JavaDynArray *encoded = jda_alloc((jsize)bytes + 1, FIELD_TYPE_BYTE);
+    if (!encoded) return JNI_FALSE;
+    if (utf16_to_utf8(src, units, encoded->array, bytes) != bytes) {
+        jda_free(encoded);
+        return JNI_FALSE;
     }
-
-    utf16_to_utf8(jstr->utf16->array, jstr->utf16->len, jstr->utf8->array, jstr->utf8->len);
-
-    char * arr = jstr->utf8->array;
-    arr[jstr->utf8->len - 1] = '\0';
+    ((char *)encoded->array)[bytes] = 0;
+    JavaDynArray *expected = NULL;
+    if (!__atomic_compare_exchange_n(&jstr->utf8, &expected, encoded, 0,
+                                     __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+        jda_free(encoded);
     return JNI_TRUE;
 }
 
-jboolean jstr_utf8_to_utf16(JavaString * jstr) {
-    if (!jstr) return JNI_FALSE;
-
-    if (jstr->utf8 == NULL) {
-        return JNI_FALSE;
-    }
-
-    if (jstr->utf16->len + 1 < jstr->utf8->len) {
-        if (jda_realloc(jstr->utf16, jstr->utf8->len - 1) == JNI_FALSE) {
-            return JNI_FALSE;
-        }
-    }
-
-    utf8_to_utf16(jstr->utf8->array, jstr->utf8->len - 1, jstr->utf16->array, jstr->utf16->len);
-
+jboolean jstr_utf8_to_utf16(JavaString *jstr) {
+    if (!jstr || !jstr->utf8 || !jstr->utf16 || jstr->utf8->len < 1) return JNI_FALSE;
+    /* UTF-8 byte length is an upper bound on decoded UTF-16 units. */
+    jsize bytes = jstr->utf8->len - 1;
+    if (jstr->utf16->len < bytes && !jda_realloc(jstr->utf16, bytes)) return JNI_FALSE;
+    size_t units = utf8_to_utf16(jstr->utf8->array, (size_t)bytes,
+                                 jstr->utf16->array, (size_t)bytes);
+    jstr->utf16->len = (jsize)units;
     return JNI_TRUE;
 }
 
