@@ -1,0 +1,521 @@
+diff --git a/source/patch.c b/source/patch.c
+--- a/source/patch.c
++++ b/source/patch.c
+@@ -3410,18 +3410,28 @@
+  * in a session, so this path is single-threaded in practice. Rather than assume it,
+  * the tables record the owning thread and any call from a different one falls back
+  * to the original malloc/glBufferData path, which is always correct. */
+-#define VB_SLOTS 1024u
+-typedef struct { void *key; void *cpu; uint32_t cap; } VbCpuSlot;
+-static VbCpuSlot g_vb_cpu[VB_SLOTS];
+-typedef struct { unsigned int name; uint32_t size; } VbSizeSlot;
++#define VB_SLOTS 1024u
++typedef struct { void *key; void *cpu; uint32_t cap, stamp; int pinned; } VbCpuSlot;
++static VbCpuSlot g_vb_cpu[VB_SLOTS];
++static uint32_t g_vb_stamp;
++static atomic_flag g_vb_cpu_lock = ATOMIC_FLAG_INIT;
++static void vb_cpu_lock(void) {
++    while (atomic_flag_test_and_set_explicit(&g_vb_cpu_lock, memory_order_acquire))
++        sceKernelDelayThread(20);
++}
++static void vb_cpu_unlock(void) {
++    atomic_flag_clear_explicit(&g_vb_cpu_lock, memory_order_release);
++}
++typedef struct { unsigned int name; uint32_t size, stamp; } VbSizeSlot;
++static uint32_t g_vb_size_stamp;
+ static VbSizeSlot g_vb_size[VB_SLOTS];
+-static SceUID g_vb_owner_tid = -1;
++static _Atomic(SceUID) g_vb_owner_tid = -1;
+ #ifdef DEBUG_SOLOADER
+-static uint32_t g_vb_foreign = 0;
++static _Atomic(uint32_t) g_vb_foreign = 0;
+ #endif
+ /* Consecutive locks by a thread that is NOT the current table owner. Reset to 0 the
+  * moment the owner locks again, so this only climbs while the owner is truly idle. */
+-static uint32_t g_vb_steal_run = 0;
++static _Atomic(uint32_t) g_vb_steal_run = 0;
+ 
+ /* ★ REWRITTEN AFTER THE DEVICE PROVED THE FIRST VERSION INERT (2026-07-30).
+  *
+@@ -3436,7 +3446,7 @@
+  * (freeing its buffer) instead of walking the table and eventually failing. That
+  * makes the tables self-renewing and O(1) worst case, so a hit rate below 100%
+  * costs one realloc rather than disabling the feature. Slots raised to 1024. */
+-#define VB_PROBE 4u
++#define VB_PROBE 8u
+ 
+ /* ☠ SCAN THE WHOLE WINDOW FOR A MATCH BEFORE INSERTING. Both tables used to insert
+  * at the FIRST FREE slot the moment they saw one, without checking whether the key
+@@ -3451,28 +3461,34 @@
+  *     first upload, and take the glBufferSubData branch into storage vitaGL never
+  *     allocated at that size -- exactly the memory-unsafe case the forget guard
+  *     exists to prevent, reintroduced behind it.
+- *   - g_vb_cpu: vb_cpu_slot (lock) and vb_cpu_find (unlock) could land on different
+- *     copies, so unlock would see `slot->cpu != ptr`, conclude the staging buffer was
+- *     a plain malloc, and free a pointer the table still hands out.
+- *
+- * Find first, then insert or evict. */
+-static VbCpuSlot *vb_cpu_slot(void *key) {
+-    uint32_t h = (uint32_t)(uintptr_t)key;
+-    h ^= h >> 16; h *= 0x7feb352du; h ^= h >> 15;
+-    VbCpuSlot *freeslot = NULL, *victim = NULL;
+-    for (uint32_t i = 0; i < VB_PROBE; ++i) {
+-        VbCpuSlot *s = &g_vb_cpu[(h + i) & (VB_SLOTS - 1u)];
+-        if (s->key == key) return s;
+-        if (!s->key) { if (!freeslot) freeslot = s; }
+-        else if (!victim) victim = s;
+-    }
+-    if (freeslot) { freeslot->key = key; freeslot->cpu = NULL; freeslot->cap = 0; return freeslot; }
+-    /* Evict. Freeing here is safe: the slot is not the live lock (that one matched
+-     * above), and unlock only frees a pointer the table does not own. */
+-    if (victim->cpu) { free_soloader(victim->cpu); MCSM_VB_DIAG(g_vb_evict++); }
+-    victim->key = key; victim->cpu = NULL; victim->cap = 0;
+-    return victim;
+-}
++ *   - CPU staging must stay pinned between the first lock and final unlock.
++ *     Two different meshes may be locked at once, including across a change
++ *     of render thread. No allocation, upload or driver call under this lock.
++ *     Reuse a cold slot's allocation on replacement instead of freeing it. */
++static VbCpuSlot *vb_cpu_slot(void *key) {
++    uint32_t h = (uint32_t)(uintptr_t)key;
++    h ^= h >> 16; h *= 0x7feb352du; h ^= h >> 15;
++    VbCpuSlot *pick = NULL;
++    vb_cpu_lock();
++    const uint32_t now = ++g_vb_stamp;
++    for (uint32_t i = 0; i < VB_PROBE; ++i) {
++        VbCpuSlot *s = &g_vb_cpu[(h + i) & (VB_SLOTS - 1u)];
++        if (s->key == key) {
++            pick = s->pinned ? NULL : s;
++            break;
++        }
++        if (!s->pinned && (!pick || (pick->key &&
++            (!s->key || now - s->stamp > now - pick->stamp)))) pick = s;
++    }
++    if (pick) {
++        if (pick->key && pick->key != key) { MCSM_VB_DIAG(g_vb_evict++); }
++        pick->key = key;
++        pick->pinned = 1;
++        pick->stamp = now;
++    }
++    vb_cpu_unlock();
++    return pick; /* all busy: give this lock a private allocation */
++}
+ /* ☠ MUST be called when a GL buffer name is deleted. The size table is keyed on the
+  * GL NAME and its entries used to live for the whole process, but GL RECYCLES deleted
+  * names: the engine streams a mesh out with glDeleteBuffers and a later glGenBuffers
+@@ -3498,20 +3514,23 @@
+     }
+ }
+ 
+-/* PURE lookup: never inserts, never evicts, never frees. Unlock needs to answer
+- * "does the table own this pointer?" and must not perturb the table to do it.
+- * Scans the FULL window rather than stopping at the first free slot, so it agrees
+- * with vb_cpu_slot by construction instead of by relying on g_vb_cpu never clearing
+- * an entry -- the two disagreeing is what frees a live staging buffer. */
+-static VbCpuSlot *vb_cpu_find(void *key) {
+-    uint32_t h = (uint32_t)(uintptr_t)key;
+-    h ^= h >> 16; h *= 0x7feb352du; h ^= h >> 15;
+-    for (uint32_t i = 0; i < VB_PROBE; ++i) {
+-        VbCpuSlot *s = &g_vb_cpu[(h + i) & (VB_SLOTS - 1u)];
+-        if (s->key == key) return s;
+-    }
+-    return NULL;
+-}
++/* Pinned entries cannot move. Only their borrower accesses cpu or cap
++ * outside the guard. A fallback allocation may have the same key. */
++static void vb_cpu_release(void *key, void *ptr) {
++    uint32_t h = (uint32_t)(uintptr_t)key;
++    h ^= h >> 16; h *= 0x7feb352du; h ^= h >> 15;
++    vb_cpu_lock();
++    for (uint32_t i = 0; i < VB_PROBE; ++i) {
++        VbCpuSlot *s = &g_vb_cpu[(h + i) & (VB_SLOTS - 1u)];
++        if (s->key == key && s->pinned && s->cpu == ptr) {
++            s->pinned = 0;
++            vb_cpu_unlock();
++            return;
++        }
++    }
++    vb_cpu_unlock();
++    free_soloader(ptr);
++}
+ 
+ /* Find-then-insert, for the reason spelled out above vb_cpu_slot: entries here ARE
+  * cleared (mcsm_vb_forget_gl_buffer), so a free slot ahead of an occupied one is
+@@ -3519,16 +3538,18 @@
+  * name carrying a stale byte count. */
+ static VbSizeSlot *vb_size_slot(unsigned int name) {
+     uint32_t h = name; h ^= h >> 16; h *= 0x7feb352du; h ^= h >> 15;
+-    VbSizeSlot *freeslot = NULL, *victim = NULL;
+-    for (uint32_t i = 0; i < VB_PROBE; ++i) {
+-        VbSizeSlot *s = &g_vb_size[(h + i) & (VB_SLOTS - 1u)];
+-        if (s->name == name) return s;
+-        if (!s->name) { if (!freeslot) freeslot = s; }
+-        else if (!victim) victim = s;
+-    }
+-    if (freeslot) { freeslot->name = name; freeslot->size = 0; return freeslot; }
+-    victim->name = name; victim->size = 0;   /* forces one full respecify, then hits */
+-    return victim;
++    const uint32_t now = ++g_vb_size_stamp;
++    VbSizeSlot *pick = NULL;
++    for (uint32_t i = 0; i < VB_PROBE; ++i) {
++        VbSizeSlot *s = &g_vb_size[(h + i) & (VB_SLOTS - 1u)];
++        if (s->name == name) { s->stamp = now; return s; }
++        if (!pick || (pick->name &&
++            (!s->name || now - s->stamp > now - pick->stamp))) pick = s;
++    }
++    pick->stamp = now;
++    pick->name = name;
++    pick->size = 0;
++    return pick;
+ }
+ /* Are we the thread that owns the staging tables?
+  *
+@@ -3549,68 +3570,31 @@
+  * without a lock. Only a persistently absent owner is displaced. */
+ #define VB_STEAL_AFTER 64u   /* consecutive foreign locks before ownership moves */
+ 
+-/* ☠ CALL vb_thread_claim() EXACTLY ONCE PER LOCK. It is the side-effecting half --
+- * it counts foreign locks and can transfer ownership -- so calling it again later in
+- * the same lock/unlock cycle inflates both the counter and the steal rate. It used to
+- * be called three times per vertex buffer (lock, upload, unlock), which made
+- * VB_STEAL_AFTER mean 21 locks rather than 64, tripled the reported `foreign=` count,
+- * and, worse, let ownership move BETWEEN a lock and its unlock: the unlocking thread
+- * would then see itself as a non-owner, conclude the staging buffer was its own
+- * malloc, and free a pointer the table still holds -- a dangling table entry handed
+- * straight to the next lock of that buffer.
+- * Everywhere else asks vb_thread_is_owner(), or (at unlock) does not ask at all and
+- * uses vb_cpu_find() to answer the only question that actually matters: is this
+- * pointer ours to free? */
+-/* ☠ THIS DOES THE SYSCALL, AND IT HAS TO. A cached "am I the owner" flag was tried
+- * on 2026-07-31 to save ~525 sceKernelGetThreadId() calls a frame, and it was WRONG
+- * in two ways that only a release review caught:
+- *   - vb_thread_claim() runs inside PlatformLock's `if (!ptr)` branch, so a re-lock
+- *     (ptr already set) never refreshes the flag -- the upload then consumed a verdict
+- *     from an EARLIER lock cycle;
+- *   - the T3IndexBuffer path never calls vb_thread_claim() at all, yet its unlock goes
+- *     through upload_cpu_buffer() and read the flag anyway -- so index uploads used
+- *     whatever the last VERTEX lock happened to leave behind.
+- * The flag gates use of g_vb_size, which drives the no-allocation glBufferSubData
+- * path. A wrongly-affirmative answer from a foreign thread is precisely the race this
+- * gate exists to prevent, and that path is memory-unsafe when the bookkeeping is
+- * wrong. A kernel round-trip per upload is the price of the guarantee.
+- *
+- * The saving that DID survive is the third call site: unlock no longer asks "am I the
+- * owner" at all, because vb_cpu_find() answers the only question it actually has --
+- * is this pointer ours to free -- which is a property of the pointer, not the caller. */
++/* Only PlatformLock contributes to the transfer threshold. Uploads check
++ * their own thread ID, including index uploads that did not claim a slot.
++ * CPU release uses the outstanding loan independently of thread ownership. */
+ static int vb_thread_is_owner(void) {
+-    return g_vb_owner_tid == sceKernelGetThreadId();
++    return atomic_load_explicit(&g_vb_owner_tid, memory_order_relaxed) == sceKernelGetThreadId();
+ }
+ 
+ static int vb_thread_claim(void) {
+     SceUID me = sceKernelGetThreadId();
+-    if (g_vb_owner_tid == -1) { g_vb_owner_tid = me; return 1; }
+-    if (g_vb_owner_tid == me) { g_vb_steal_run = 0; return 1; }
++    SceUID owner = atomic_load_explicit(&g_vb_owner_tid, memory_order_relaxed);
++    if (owner == -1 && atomic_compare_exchange_strong(&g_vb_owner_tid, &owner, me)) return 1;
++    if (owner == me) {
++        atomic_store_explicit(&g_vb_steal_run, 0, memory_order_relaxed);
++        return 1;
++    }
+ 
+ #ifdef DEBUG_SOLOADER
+     g_vb_foreign++;
+ #endif
+-    if (++g_vb_steal_run >= VB_STEAL_AFTER) {
+-        /* The incumbent has not locked once in VB_STEAL_AFTER consecutive locks.
+-         * Take the tables and LEAVE THE EXISTING ENTRIES ALONE.
+-         *
+-         * ☠ An earlier version freed every cached buffer here "so the new owner
+-         * cannot hand out a stale one". That was a use-after-free waiting to happen:
+-         * these pointers are given to the engine by writing them into the
+-         * T3VertexBuffer at u32[0xd0/4], and by design the slot RETAINS the pointer
+-         * across unlock (unlock only clears the engine's copy). If the previous owner
+-         * were between its PlatformLock and PlatformUnlock at the moment of transfer,
+-         * its live staging buffer would be freed underneath it and the engine would
+-         * skin vertices into freed memory. vb_thread_ok() is deliberately lock-free,
+-         * so nothing orders those two threads.
+-         * Keeping the entries is safe AND correct: slots are keyed on the buffer's
+-         * own `self` pointer so the new owner can only reach an entry by presenting
+-         * the same object, and the existing `slot->cap < bytes` growth check already
+-         * handles an entry sized for different traffic. */
++    if (++g_vb_steal_run >= VB_STEAL_AFTER &&
++        atomic_compare_exchange_strong(&g_vb_owner_tid, &owner, me)) {
++        /* Outstanding CPU loans are pinned even if the owner changes. */
+         l_info("VBOPT: staging tables move 0x%08X -> 0x%08X after %u consecutive "
+                "foreign locks (was costing a malloc per lock)",
+-               (unsigned)g_vb_owner_tid, (unsigned)me, VB_STEAL_AFTER);
+-        g_vb_owner_tid = me;
++               (unsigned)owner, (unsigned)me, VB_STEAL_AFTER);
+         g_vb_steal_run = 0;
+         return 1;
+     }
+@@ -3662,7 +3646,7 @@
+  * memory budget used up, or no spare old enough yet. Spares are deleted only
+  * through the `grave` queue, VBR_SAFE_FRAMES presents after their last use, because
+  * vitaGL frees a never-drawn buffer's storage at once. */
+-#define VBR_SLOTS        512u
++#define VBR_SLOTS        1024u
+ #define VBR_PROBE        8u
+ #define VBR_DEPTH        6u
+ #define VBR_SAFE_FRAMES  5u
+@@ -3774,19 +3758,24 @@
+ void mcsm_vb_ring_frame(void) {
+     g_vbr_frame++;
+     if (g_vbr_on <= 0 || !vb_thread_is_owner()) return;
+-    while (g_vbr_grave_len) {
++    /* A departing crowd may retire hundreds of buffers on one present.
++     * Keep the original age and memory limits, spread driver frees across
++     * presents, and account for queued storage until actually deleted. */
++    GLuint release[32];
++    GLsizei nrelease = 0;
++    while (g_vbr_grave_len && nrelease < 32) {
+         VbrGrave *g = &g_vbr_grave[g_vbr_grave_head];
+         if (g_vbr_frame - g->stamp < VBR_SAFE_FRAMES) break;   /* FIFO: rest are newer */
+-        GLuint n = (GLuint)g->name;
+-        glDeleteBuffers(1, &n);
++        release[nrelease++] = (GLuint)g->name;
+         g_vbr_spares--;
+         g_vbr_bytes -= g->size;
+         g_vbr_grave_head = (g_vbr_grave_head + 1u) % VBR_MAX_SPARES;
+         g_vbr_grave_len--;
+     }
++    if (nrelease) glDeleteBuffers(nrelease, release);
+     /* A mesh that stopped animating (a character left the scene) gives its
+      * spares back; a few slots are checked per frame. */
+-    for (uint32_t i = 0; i < 4u; ++i) {
++    for (uint32_t i = 0; i < 8u; ++i) {
+         VbRing *r = &g_vbr[(g_vbr_age_cursor++) & (VBR_SLOTS - 1u)];
+         if (r->name && g_vbr_frame - r->last_use > VBR_IDLE_FRAMES) vbr_release(r);
+     }
+@@ -3801,13 +3790,15 @@
+     GLuint name = 0;
+     glGenBuffers(1, &name);
+     if (!name) return -1;
+-    /* GL_ARRAY_BUFFER for every spare: its binding is global, whereas the
+-     * element-array binding belongs to the bound vertex array object. */
++#ifndef USE_PVR_PSP2
++    glNamedBufferData(name, (GLsizei)size, NULL, GL_STREAM_DRAW);
++#else
+     GLint prev = 0;
+     glGetIntegerv(GL_ARRAY_BUFFER_BINDING, &prev);
+     glBindBuffer(GL_ARRAY_BUFFER, name);
+     glBufferData(GL_ARRAY_BUFFER, (GLsizeiptr)size, NULL, GL_STREAM_DRAW);
+     glBindBuffer(GL_ARRAY_BUFFER, (GLuint)prev);
++#endif
+     /* vitaGL is built without error reporting, so an out-of-memory allocation
+      * shows only as a NULL storage pointer. */
+     if (!*vbr_record(name)) {
+@@ -3854,13 +3845,11 @@
+     if (!*live) return 0;
+     VbRing *r = vbr_slot(name);
+     if (!r) { MCSM_VB_DIAG(g_vbr_nofit++); return 0; }
+-    if (r->size != size) {
+-        /* Spares of another size are useless; the respecify path normally
+-         * releases them before this point. */
+-        vbr_release(r);
+-        r->name = name;
+-        r->size = size;
+-    }
++    if (r->size != size) {
++        if (r->count) vbr_release(r);
++        r->name = name;
++        r->size = size;
++    }
+     r->last_use = g_vbr_frame;
+ 
+     int k = -1;
+@@ -3894,8 +3883,8 @@
+         return 1;
+     }
+ 
+-    if (size > UINT32_MAX) {
+-        l_error("Patch: %s upload too large (%u bytes).", label, (unsigned)size);
++    if (!buffer || size > INT32_MAX) {
++        l_error("Patch: %s invalid upload (name=%u, %u bytes).", label, buffer, (unsigned)size);
+         return 0;
+     }
+ 
+@@ -3952,13 +3941,27 @@
+          * frame wrote them, and spares would only cost memory. The in-place copy
+          * below is also the fallback when no spare is available. */
+         if (target == GL_ARRAY_BUFFER && vbr_upload(buffer, (uint32_t)size, data)) return 1;
+-        glBindBuffer(target, buffer);
+-        glBufferSubData(target, 0, (GLsizeiptr)size, data);
++#ifndef USE_PVR_PSP2
++        /* Same vitaGL copy path, without disturbing the current VAO or
++         * querying, changing and restoring either binding for every mesh. */
++        glNamedBufferSubData(buffer, 0, (GLsizeiptr)size, data);
++#else
++        GLint prev = 0;
++        glGetIntegerv(target == GL_ARRAY_BUFFER ? GL_ARRAY_BUFFER_BINDING :
++                      GL_ELEMENT_ARRAY_BUFFER_BINDING, &prev);
++        glBindBuffer(target, buffer);
++        glBufferSubData(target, 0, (GLsizeiptr)size, data);
++        glBindBuffer(target, (GLuint)prev);
++#endif
+         MCSM_VB_DIAG(g_vb_subdata++);
+         return 1;
+     }
+ 
+     MCSM_VB_DIAG(g_vb_respec++);
++    /* Only the engine allocation path can disturb the binding on vitaGL. */
++    GLint prev = 0;
++    glGetIntegerv(target == GL_ARRAY_BUFFER ? GL_ARRAY_BUFFER_BINDING :
++                  GL_ELEMENT_ARRAY_BUFFER_BINDING, &prev);
+ #ifdef DEBUG_SOLOADER
+     GLenum pre_err = patch_drain_gl_errors();
+ #else
+@@ -3966,6 +3969,7 @@
+ #endif
+     int ret = alloc(buffer, target, (unsigned int)size, data, GL_STREAM_DRAW);
+     GLenum err = glGetError();
++    glBindBuffer(target, (GLuint)prev);
+     /* ☠ RECORD THE SIZE ONLY IF THE ALLOCATION ACTUALLY HAPPENED, and that means
+      * BOTH signals. This used to check the GL error alone and ignore the engine
+      * allocator's own return value, which it merely logged. If AllocateGLBuffer failed
+@@ -4012,7 +4016,7 @@
+     uint32_t lock_count = u32[0xe0 / 4];
+     void *ptr = (void *)(uintptr_t)u32[0xd0 / 4];
+ 
+-    if (elem_count == 0) {
++    if (elem_count == 0 || lock_count == UINT32_MAX) {
+         return 0;
+     }
+ 
+@@ -4034,26 +4038,29 @@
+ 
+     if (!ptr) {
+         uint32_t stride = u32[0xc4 / 4];
+-        size_t bytes = (size_t)elem_count * (size_t)stride;
+-        if (bytes == 0) {
+-            return 0;
+-        }
+-
++        if (!stride || elem_count > INT32_MAX / stride) return 0;
++        const size_t bytes = (size_t)elem_count * stride;
+         /* REUSE the staging buffer across frames instead of malloc/free per lock.
+          * Device data: 263 of these per frame at an average of 902 bytes, so the
+          * allocator traffic -- not the copy -- was the cost. Grow-only; the slot
+          * keeps the pointer after unlock clears [self+0xd0], so the engine never
+          * sees a pointer it might free with the wrong allocator. */
+-        VbCpuSlot *slot = vb_thread_claim() ? vb_cpu_slot(self) : NULL;
++        /* Do not retain exceptionally large one-shot geometry in the cache. */
++        VbCpuSlot *slot = vb_thread_claim() && bytes <= 256u * 1024u ? vb_cpu_slot(self) : NULL;
+         if (slot) {
+             if (slot->cap < bytes) {
+                 void *grown = slot->cpu ? realloc_soloader(slot->cpu, bytes)
+                                         : malloc_soloader(bytes);
+                 if (!grown) {
++                    vb_cpu_lock();
++                    slot->pinned = 0;
++                    vb_cpu_unlock();
+                     l_error("Patch: T3VertexBuffer::PlatformLock staging grow to %u FAILED.", (unsigned)bytes);
+                     return 0;
+                 }
+-                slot->cpu = grown; slot->cap = (uint32_t)bytes;
++                vb_cpu_lock();
++                slot->cpu = grown; slot->cap = (uint32_t)bytes;
++                vb_cpu_unlock();
+                 MCSM_VB_DIAG(g_vb_mallocs++); /* counts only real allocations now */
+             } else {
+                 MCSM_VB_DIAG(g_vb_reuse++);
+@@ -4095,7 +4102,8 @@
+         return 0;
+     }
+ 
+-    uint32_t lock_count = u32[0x24 / 4] + 1;
++    if (u32[0x24 / 4] == UINT32_MAX) return 0;
++    uint32_t lock_count = u32[0x24 / 4] + 1;
+     u32[0x24 / 4] = lock_count;
+     if (lock_count > 1) {
+         return 1;
+@@ -4104,7 +4112,11 @@
+     void *ptr = (void *)(uintptr_t)u32[0x3c / 4];
+     if (!ptr) {
+         uint32_t stride = u32[0x30 / 4];
+-        size_t bytes = (size_t)count * (size_t)stride;
++        if (stride && count > INT32_MAX / stride) {
++            u32[0x24 / 4] = 0;
++            return 0;
++        }
++        size_t bytes = (size_t)count * stride;
+         if (bytes == 0) {
+             bytes = 2 * 1024;
+         }
+@@ -4117,7 +4129,6 @@
+             l_error("Patch: T3IndexBuffer::PlatformLock fallback malloc failed (%u bytes).", (unsigned)bytes);
+             return 0;
+         }
+-        l_info("Patch: T3IndexBuffer::PlatformLock allocated CPU index buffer (%u bytes).", (unsigned)bytes);
+     }
+ 
+     return 1;
+@@ -4141,27 +4152,12 @@
+     }
+ 
+     void *ptr = (void *)(uintptr_t)u32[0xd0 / 4];
+-    const size_t bytes = (size_t)u32[0xc0 / 4] * (size_t)u32[0xc4 / 4];
+-    /* upload_cpu_buffer binds for glBufferSubData; the engine allocator binds for
+-     * glBufferData. Binding here as well duplicated the same driver call on every
+-     * upload (~525/frame in the measured scene). */
+-    GLint prev_array_buffer = 0;
+-    glGetIntegerv(GL_ARRAY_BUFFER_BINDING, &prev_array_buffer);
+-    const int ok = upload_cpu_buffer(u32[0x20 / 4], GL_ARRAY_BUFFER, bytes, ptr, "T3VertexBuffer");
+-
+-    /* Only free when the allocation is NOT owned by the reuse table. Asked as a plain
+-     * table lookup rather than "am I the owner thread?": ownership can move between a
+-     * lock and its unlock, and a thread that had just lost it would otherwise free the
+-     * table's live staging buffer and leave the entry dangling. Whether the pointer is
+-     * ours to free is a property of the pointer, not of the caller. */
+-    if (ptr) {
+-        VbCpuSlot *slot = vb_cpu_find(self);
+-        if (!slot || slot->cpu != ptr) free_soloader(ptr);
+-    }
+-
+-    u32[0xd0 / 4] = 0;
+-    u32[0xe0 / 4] = 0;
+-    glBindBuffer(GL_ARRAY_BUFFER, (GLuint)prev_array_buffer);
++    const uint32_t stride = u32[0xc4 / 4], n = u32[0xc0 / 4];
++    const int ok = stride && n <= INT32_MAX / stride &&
++        upload_cpu_buffer(u32[0x20 / 4], GL_ARRAY_BUFFER, (size_t)n * stride, ptr, "T3VertexBuffer");
++    u32[0xd0 / 4] = 0;
++    u32[0xe0 / 4] = 0;
++    if (ptr) vb_cpu_release(self, ptr);
+     return ok ? 1 : 0;
+ }
+ 
+@@ -4191,24 +4187,12 @@
+     }
+ 
+     const void *ptr = (const void *)(uintptr_t)u32[0x3c / 4];
+-    const size_t bytes = (size_t)u32[0x2c / 4] * (size_t)u32[0x30 / 4];
+-    /* The element-array binding belongs to the bound vertex array object in
+-     * vitaGL (which advertises OES_vertex_array_object). Binding 0 after the
+-     * upload, as this did, cleared the index buffer of whatever VAO the engine
+-     * had bound, and its next glDrawElements read the index OFFSET as a client
+-     * address. Put back exactly what was bound before. */
+-    GLint prev_element_buffer = 0;
+-    glGetIntegerv(GL_ELEMENT_ARRAY_BUFFER_BINDING, &prev_element_buffer);
+-    const int ok = upload_cpu_buffer(u32[0x20 / 4], GL_ELEMENT_ARRAY_BUFFER, bytes, ptr, "T3IndexBuffer");
+-    /* Leave the element-array binding as we found it, exactly as the vertex unlock
+-     * does for GL_ARRAY_BUFFER. Walking away with a mesh's index buffer still bound
+-     * changes what a later glDrawElements with a client-side pointer reads, and the
+-     * failure path did not restore it at all.
+-     * ☠ The CPU pointer is deliberately NOT freed and [self+0x3c] deliberately NOT
+-     * cleared: unlike the vertex path, that field normally holds the ENGINE's own
+-     * buffer (PlatformLock only allocates when it finds NULL there), so freeing it
+-     * would hand the engine's allocation to the wrong allocator. */
+-    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, (GLuint)prev_element_buffer);
++    const uint32_t stride = u32[0x30 / 4], n = u32[0x2c / 4];
++    /* The CPU pointer normally belongs to the engine and stays on the object.
++     * upload_cpu_buffer preserves the current VAO's element binding. */
++    const int ok = (!stride || n <= INT32_MAX / stride) &&
++        upload_cpu_buffer(u32[0x20 / 4], GL_ELEMENT_ARRAY_BUFFER, (size_t)n * stride,
++                          ptr, "T3IndexBuffer");
+     return ok ? 1 : 0;
+ }
+ 
