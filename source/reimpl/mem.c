@@ -337,7 +337,7 @@ void free_soloader(void *ptr) {
 }
 
 void *mmap(void *addr, size_t length, int prot, int flags, int fd, off_t offs) {
-    l_warn("mmap(%p, %i, %i, %i, %i, %li)", addr, length, prot, flags, fd, offs);
+    if (fd >= 0 && offs < 0) { errno = EINVAL; return MAP_FAILED; }
 
     if (length == 0) {
         errno = EINVAL;
@@ -351,40 +351,48 @@ void *mmap(void *addr, size_t length, int prot, int flags, int fd, off_t offs) {
         return MAP_FAILED;
     }
 
-    void *ret = malloc_soloader(length);
+    void *ret = fd < 0 ? calloc_soloader(1, length) : malloc_soloader(length);
     if (!ret) {
         errno = ENOMEM;
         return MAP_FAILED;
     }
 
-    if (fd >= 0) {
-        const off_t old = lseek_soloader(fd, 0, SEEK_CUR);
-        if (old < 0 || lseek_soloader(fd, offs, SEEK_SET) < 0) {
-            free_soloader(ret);
-            errno = EINVAL;
-            return MAP_FAILED;
-        }
+    if (fd < 0) return ret;
 
-        const ssize_t r = read_soloader(fd, ret, length);
-        lseek_soloader(fd, old, SEEK_SET);
-        if (r < 0) {
+    /* Mapping must never change the archive cursor used by a streaming
+     * thread. Only zero-fill after actual EOF, not after a short read. */
+    const int virtual_fd = asset_vfd_is(fd);
+    size_t done = 0;
+    while (done < length) {
+        off_t pos;
+        if (__builtin_add_overflow(offs, (off_t)done, &pos)) {
             free_soloader(ret);
-            errno = EIO;
+            errno = EOVERFLOW;
             return MAP_FAILED;
         }
-        if ((size_t)r < length) {
-            memset((uint8_t *)ret + r, 0, length - (size_t)r);
+        uint8_t *dst = (uint8_t *)ret + done;
+        ssize_t n = virtual_fd ? asset_vfd_pread(fd, dst, length - done, pos)
+                               : pread(fd, dst, length - done, pos);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            int err = errno;
+            free_soloader(ret);
+            errno = err;
+            return MAP_FAILED;
         }
-    } else {
-        memset(ret, 0, length);
+        if (!n) {
+            memset(dst, 0, length - done);
+            break;
+        }
+        done += (size_t)n;
     }
 
     return ret;
 }
 
 int munmap(void *addr, size_t length) {
-    (void)length;
-    if (addr) free_soloader(addr);
+    if (!addr || addr == MAP_FAILED || !length) { errno = EINVAL; return -1; }
+    free_soloader(addr);
     return 0;
 }
 
