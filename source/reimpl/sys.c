@@ -10,8 +10,10 @@
 #include <signal.h>
 #include "reimpl/sys.h"
 
+#include <stddef.h>
 #include <sys/errno.h>
 #include <sys/stat.h>
+#include <psp2/appmgr.h>
 #include <psp2/kernel/threadmgr.h>
 #include <psp2/kernel/clib.h>
 #include <string.h>
@@ -463,6 +465,7 @@ int poll_soloader(struct pollfd *fds, nfds_t nfds, int timeout) {
 
 int select_soloader(int nfds, fd_set *readfds, fd_set *writefds,
                     fd_set *exceptfds, struct timeval *timeout) {
+    if (nfds < 0 || nfds > FD_SETSIZE) { errno = EINVAL; return -1; }
     int ready = 0;
     for (int fd = 0; fd < nfds; fd++) {
         int isset = (readfds && FD_ISSET(fd, readfds)) || (writefds && FD_ISSET(fd, writefds));
@@ -502,28 +505,25 @@ typedef struct bionic_statfs_compat {
 } bionic_statfs_compat;
 
 int statfs_soloader(const char *path, void *buf) {
-    if (!buf) return -1;
+    if (!buf || !path) { errno = EFAULT; return -1; }
+    uint64_t total = 0, available = 0;
+    if (sceAppMgrGetDevInfo("ux0:", &total, &available) < 0) {
+        errno = EIO;
+        return -1;
+    }
     bionic_statfs_compat st;
     memset(&st, 0, sizeof(st));
     st.f_type = 0x58465342u;
     st.f_bsize = 4096;
-    st.f_blocks = 1048576ULL;
-    st.f_bfree = 524288ULL;
-    st.f_bavail = 524288ULL;
+    st.f_blocks = total / st.f_bsize;
+    st.f_bfree = st.f_bavail = available / st.f_bsize;
     st.f_files = 65536ULL;
     st.f_ffree = 65535ULL;
     st.f_namelen = 255;
     st.f_frsize = 4096;
-    memset(buf, 0, 128);
-    memcpy(buf, &st, sizeof(st));
-    static unsigned s_log_count = 0;
-    if (s_log_count++ < 12U) {
-        l_info("statfs(%s) -> bsize=%u bavail=%llu free=%llu MB",
-               path ? path : "(null)",
-               (unsigned)st.f_bsize,
-               (unsigned long long)st.f_bavail,
-               (unsigned long long)((st.f_bavail * st.f_bsize) / (1024ULL * 1024ULL)));
-    }
+    /* ARM Android's packed statfs64 layout ends after f_spare. Never
+     * zero a guessed 128 bytes, or copy our compiler's trailing padding. */
+    memcpy(buf, &st, offsetof(bionic_statfs_compat, f_spare) + sizeof(st.f_spare));
     return 0;
 }
 
