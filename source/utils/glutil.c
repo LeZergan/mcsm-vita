@@ -26,6 +26,9 @@
 #include <stdio.h>
 #include <malloc.h>
 #include <stdint.h>
+#ifdef __ARM_NEON
+#include <arm_neon.h>
+#endif
 #include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
@@ -277,33 +280,25 @@ static const char *get_augmented_extension_string(const char *extensions) {
 }
 
 static shader_diag_entry *get_shader_diag_entry(GLuint shader, int create) {
-    shader_diag_entry *free_slot = NULL;
-
+    if (!shader) return NULL;
+    /* Entries are never deleted. An empty slot ends a probe chain. */
+    const size_t home = ((uint32_t)shader * 2654435761u) >> 21;
+    _Static_assert(SHADER_DIAG_CAP == 2048, "update shader hash width");
     for (size_t i = 0; i < SHADER_DIAG_CAP; ++i) {
-        if (g_shader_diag[i].shader == shader) {
-            return &g_shader_diag[i];
-        }
-        if (create && !free_slot && g_shader_diag[i].shader == 0) {
-            free_slot = &g_shader_diag[i];
-        }
-    }
-
-    if (!create) {
-        return NULL;
-    }
-
-    if (!free_slot) {
-        free_slot = &g_shader_diag[shader % SHADER_DIAG_CAP];
-        if (free_slot->owned_source) {
-            free(free_slot->owned_source);
-            free_slot->owned_source = NULL;
-            free_slot->owned_source_len = 0;
+        shader_diag_entry *entry = &g_shader_diag[(home + i) & (SHADER_DIAG_CAP - 1)];
+        if (entry->shader == shader) return entry;
+        if (!entry->shader) {
+            if (!create) return NULL;
+            entry->shader = shader;
+            return entry;
         }
     }
-
-    memset(free_slot, 0, sizeof(*free_slot));
-    free_slot->shader = shader;
-    return free_slot;
+    if (!create) return NULL;
+    shader_diag_entry *victim = &g_shader_diag[home];
+    free(victim->owned_source);
+    memset(victim, 0, sizeof(*victim));
+    victim->shader = shader;
+    return victim;
 }
 
 #ifdef DEBUG_SOLOADER
@@ -444,15 +439,14 @@ static int gl_verbose_diag_enabled(void) {
 #define gl_verbose_diag_enabled() 0
 #endif
 
-static void track_shader_source(GLuint shader, const char *source, size_t length) {
+/* Takes ownership of the cooked source, including on error. */
+static void track_shader_source(GLuint shader, char *source, size_t length) {
     shader_diag_entry *entry;
 #ifdef DEBUG_SOLOADER
     char *sha1 = NULL;
 #endif
 
-    if (!source || length == 0) {
-        return;
-    }
+    if (!source) return;
 
     /* CRITICAL (2026-07-20b, device-proven): the buffer that reaches here can still
      * carry a NUL terminator followed by NON-SOURCE bytes that vary every launch —
@@ -471,27 +465,11 @@ static void track_shader_source(GLuint shader, const char *source, size_t length
             length = (size_t)((const char *)nul - source);
         }
     }
-    if (length == 0) {
-        return;
-    }
-
     entry = get_shader_diag_entry(shader, 1);
-    if (!entry) {
-        return;
-    }
-
-    if (entry->owned_source) {
-        free(entry->owned_source);
-        entry->owned_source = NULL;
-        entry->owned_source_len = 0;
-    }
-
-    entry->owned_source = malloc(length + 1);
-    if (entry->owned_source) {
-        memcpy(entry->owned_source, source, length);
-        entry->owned_source[length] = '\0';
-        entry->owned_source_len = length;
-    }
+    if (!entry) { free(source); return; }
+    free(entry->owned_source);
+    entry->owned_source = source;
+    entry->owned_source_len = length;
 
 #ifdef DEBUG_SOLOADER
     entry->flags = analyze_shader_source_flags(source);
@@ -940,26 +918,28 @@ typedef struct UniformSplitMemo {
 static UniformSplitMemo g_uniform_split_memo[256];
 static unsigned g_uniform_split_clock = 0;
 static unsigned g_uniform_split_index[1024];
+/* One-based chains keep collisions local to their bucket. Unlink before
+ * reusing a slot so a relink can never resolve stale uniform locations. */
+static unsigned g_split_next[256];
 
-/* See the note on program_cache_refresh(). Linear over 256 slots, but this runs only
- * on a link -- a handful of times per boot -- never on the per-draw path. The direct-
- * mapped index is cleared alongside, or a stale slot number could still be reached
- * through it after the slot is reused for a different program. */
+static inline unsigned split_hash(GLuint program, GLint location, GLsizei count) {
+    return (((unsigned)program * 2654435761u) ^
+            ((unsigned)location * 40503u) ^
+            ((unsigned)count * 2246822519u)) & 1023u;
+}
+
+static void split_unlink(unsigned slot) {
+    UniformSplitMemo *m = &g_uniform_split_memo[slot];
+    unsigned *link = &g_uniform_split_index[split_hash(m->prog, m->loc, m->cnt)];
+    while (*link && *link != slot + 1) link = &g_split_next[*link - 1];
+    if (*link) *link = g_split_next[slot];
+    m->state = 0;
+}
+
 static void uniform_split_memo_forget(GLuint program) {
-    for (unsigned i = 0; i < sizeof(g_uniform_split_memo) / sizeof(g_uniform_split_memo[0]); i++) {
-        if (g_uniform_split_memo[i].state && g_uniform_split_memo[i].prog == program) {
-            g_uniform_split_memo[i].state = 0;
-            g_uniform_split_memo[i].prog = 0;
-            g_uniform_split_memo[i].loc = -1;
-            g_uniform_split_memo[i].cnt = 0;
-        }
-    }
-    for (unsigned h = 0; h < sizeof(g_uniform_split_index) / sizeof(g_uniform_split_index[0]); h++) {
-        const unsigned slot1 = g_uniform_split_index[h];
-        if (slot1 && !g_uniform_split_memo[slot1 - 1].state) {
-            g_uniform_split_index[h] = 0;
-        }
-    }
+    for (unsigned i = 0; i < 256; ++i)
+        if (g_uniform_split_memo[i].state && g_uniform_split_memo[i].prog == program)
+            split_unlink(i);
 }
 
 /* Keep the large name/location scratch arrays off the ~860-call/frame cached-hit
@@ -967,7 +947,7 @@ static void uniform_split_memo_forget(GLuint program) {
  * save merely because the first-encounter resolver lives in the same function. */
 __attribute__((noinline))
 static int gl_uniform4fv_split_resolve(GLuint program, GLint location, GLsizei count,
-                                       const GLfloat *value, unsigned hkey, int empty) {
+                                       const GLfloat *value, unsigned hkey) {
     const char *base_name = program_cache_name_for_location(program, location);
     int bank = 0, base_index = 0;
     GLint element_locations[64];
@@ -980,17 +960,13 @@ static int gl_uniform4fv_split_resolve(GLuint program, GLint location, GLsizei c
         element_locations[i] = el;
     }
 
-    int slot = empty;
-    if (slot < 0) {                                          /* full -> evict LRU */
-        unsigned oldest = UINT_MAX;
-        slot = 0;
-        for (int i = 0; i < 256; ++i) {
-            if (g_uniform_split_memo[i].used < oldest) {
-                oldest = g_uniform_split_memo[i].used;
-                slot = i;
-            }
-        }
+    unsigned slot = 0;
+    for (unsigned i = 0; i < 256; ++i) {
+        if (!g_uniform_split_memo[i].state) { slot = i; break; }
+        if (g_uniform_split_memo[i].used < g_uniform_split_memo[slot].used) slot = i;
     }
+    if (g_uniform_split_memo[slot].state) split_unlink(slot);
+    g_split_next[slot] = g_uniform_split_index[hkey];
     g_uniform_split_memo[slot].prog = program;
     g_uniform_split_memo[slot].loc = location;
     g_uniform_split_memo[slot].cnt = count;
@@ -1026,40 +1002,11 @@ static int gl_uniform4fv_split_telltale(GLint location, GLsizei count, const GLf
         return 0;
     }
 
-    /* MEMOIZE (2026-07-17): the split verdict + resolved element locations are stable
-     * per (program, base location, count). Capacity 256 covers the measured full-game
-     * key set; a 1024-slot direct index makes steady-state lookup approximately O(1),
-     * with a full-key-checked linear fallback so collisions cannot return bad state. */
-    const unsigned hkey = (((unsigned)program * 2654435761u) ^
-                           ((unsigned)location * 40503u) ^
-                           ((unsigned)count * 2246822519u)) & 1023u;
-    int hit = -1;
-    int empty = -1;
-    {
-        const int cand = (int)g_uniform_split_index[hkey] - 1;
-        if (cand >= 0 && g_uniform_split_memo[cand].state &&
-            g_uniform_split_memo[cand].prog == program &&
-            g_uniform_split_memo[cand].loc == location &&
-            g_uniform_split_memo[cand].cnt == count) {
-            hit = cand;
-        }
-    }
-    if (hit < 0) {
-        for (int i = 0; i < 256; ++i) {
-            if (g_uniform_split_memo[i].state &&
-                g_uniform_split_memo[i].prog == program &&
-                g_uniform_split_memo[i].loc == location &&
-                g_uniform_split_memo[i].cnt == count) {
-                hit = i;
-                break;
-            }
-            if (!g_uniform_split_memo[i].state && empty < 0) {
-                empty = i;
-            }
-        }
-    }
-    if (hit >= 0) {
-        g_uniform_split_index[hkey] = (unsigned)(hit + 1);
+    const unsigned hkey = split_hash(program, location, count);
+    for (unsigned link = g_uniform_split_index[hkey]; link; link = g_split_next[link - 1]) {
+        const unsigned hit = link - 1;
+        const UniformSplitMemo *m = &g_uniform_split_memo[hit];
+        if (m->prog != program || m->loc != location || m->cnt != count) continue;
         g_uniform_split_memo[hit].used = ++g_uniform_split_clock;
         if (g_uniform_split_memo[hit].state == 2) {
             return 0;
@@ -1071,7 +1018,7 @@ static int gl_uniform4fv_split_telltale(GLint location, GLsizei count, const GLf
         return 1;
     }
 
-    return gl_uniform4fv_split_resolve(program, location, count, value, hkey, empty);
+    return gl_uniform4fv_split_resolve(program, location, count, value, hkey);
 }
 
 static int resolve_tex_storage_format(GLenum internalformat, GLenum *format_out, GLenum *type_out) {
@@ -2785,6 +2732,7 @@ static uint8_t *convert_bgra_to_rgba(const uint8_t *src, GLsizei width, GLsizei 
         return NULL;
     }
 
+    if ((size_t)width > SIZE_MAX / (size_t)height) return NULL;
     const size_t pixel_count = (size_t)width * (size_t)height;
     if (pixel_count > (SIZE_MAX / 4U)) {
         return NULL;
@@ -2795,7 +2743,17 @@ static uint8_t *convert_bgra_to_rgba(const uint8_t *src, GLsizei width, GLsizei 
         return NULL;
     }
 
-    for (size_t i = 0; i < pixel_count; ++i) {
+    size_t i = 0;
+#ifdef __ARM_NEON
+    for (; i + 8 <= pixel_count; i += 8) {
+        uint8x8x4_t rgba = vld4_u8(src + i * 4);
+        uint8x8_t blue = rgba.val[0];
+        rgba.val[0] = rgba.val[2];
+        rgba.val[2] = blue;
+        vst4_u8(dst + i * 4, rgba);
+    }
+#endif
+    for (; i < pixel_count; ++i) {
         const size_t o = i * 4U;
         dst[o + 0] = src[o + 2];
         dst[o + 1] = src[o + 1];
@@ -3204,6 +3162,8 @@ void glCompressedTexSubImage2D_soloader(GLenum target, GLint level, GLint xoffse
  * those are the dominant GPU consumer (~32MB of the ~47MB texture load) and the
  * engine samples with normalized UVs, so a half-res copy renders identically. */
 static uint8_t *downsample_rgba8888_2x(const uint8_t *src, int w, int h) {
+    size_t bytes;
+    if (!src || !rgba8888_byte_count(w, h, &bytes)) return NULL;
     int dw = w >> 1, dh = h >> 1;
     if (dw < 1 || dh < 1) return NULL;
     uint8_t *dst = (uint8_t *)malloc((size_t)dw * (size_t)dh * 4u);
@@ -3212,7 +3172,21 @@ static uint8_t *downsample_rgba8888_2x(const uint8_t *src, int w, int h) {
         const uint8_t *r0 = src + (size_t)(y * 2) * w * 4;
         const uint8_t *r1 = r0 + (size_t)w * 4;
         uint8_t *d = dst + (size_t)y * dw * 4;
-        for (int x = 0; x < dw; x++) {
+        int x = 0;
+#ifdef __ARM_NEON
+        /* Two output pixels per batch, one truncation after the full sum. */
+        for (; x + 2 <= dw; x += 2, d += 8) {
+            uint8x16_t top = vld1q_u8(r0 + (size_t)x * 8);
+            uint8x16_t bottom = vld1q_u8(r1 + (size_t)x * 8);
+            uint16x8_t left = vaddl_u8(vget_low_u8(top), vget_low_u8(bottom));
+            uint16x8_t right = vaddl_u8(vget_high_u8(top), vget_high_u8(bottom));
+            uint16x8_t sums = vaddq_u16(
+                vcombine_u16(vget_low_u16(left), vget_low_u16(right)),
+                vcombine_u16(vget_high_u16(left), vget_high_u16(right)));
+            vst1_u8(d, vshrn_n_u16(sums, 2));
+        }
+#endif
+        for (; x < dw; x++) {
             const uint8_t *a = r0 + (size_t)(x * 2) * 4;
             const uint8_t *b = a + 4;
             const uint8_t *c = r1 + (size_t)(x * 2) * 4;
@@ -4310,6 +4284,7 @@ static int glsl_replace_alloc(char **src_io, size_t *len_io,
     }
 
     const size_t old_len = *len_io;
+    if (rlen > flen && (size_t)n > (SIZE_MAX - 1 - old_len) / (rlen - flen)) return 0;
     const size_t new_len = (rlen >= flen)
         ? old_len + ((size_t)n * (rlen - flen))
         : old_len - ((size_t)n * (flen - rlen));
@@ -4363,6 +4338,7 @@ static int glsl_prepend_alloc(char **src_io, size_t *len_io, const char *prefix)
     }
 
     const size_t old_len = *len_io;
+    if (prefix_len > SIZE_MAX - 1 - old_len) return 0;
     char *dst = malloc(prefix_len + old_len + 1);
     if (!dst) {
         l_warn("glShaderSource: allocation failed while prepending shader fixup");
@@ -4533,7 +4509,7 @@ static int neutralize_unsupported_glsl(char **src_io, size_t *len_io) {
 
 void glShaderSource_soloader(GLuint shader, GLsizei count,
                              const GLchar **string, const GLint *_length) {
-    if (!string) {
+    if (!shader || count <= 0 || !string) {
         l_error("<%p> Shader source string is NULL, count: %i",
                    __builtin_return_address(0), count);
         skip_next_compile = GL_TRUE;
@@ -4545,20 +4521,26 @@ void glShaderSource_soloader(GLuint shader, GLsizei count,
         return;
     }
 
+    size_t lengths[8];
     size_t total_length = 0;
-
     for (int i = 0; i < count; ++i) {
-        total_length += get_shader_source_part_length(string[i], _length, i);
+        if (!string[i]) { skip_next_compile = GL_TRUE; return; }
+        size_t part = get_shader_source_part_length(string[i], _length, i);
+        if (part > SIZE_MAX - 1 - total_length) { skip_next_compile = GL_TRUE; return; }
+        if (i < 8) lengths[i] = part;
+        total_length += part;
     }
 
-    char * str = malloc(total_length+1);
+    char *str = malloc(total_length + 1);
+    if (!str) { skip_next_compile = GL_TRUE; return; }
     size_t l = 0;
-
     for (int i = 0; i < count; ++i) {
-        const size_t part_len = get_shader_source_part_length(string[i], _length, i);
-        memcpy(str + l, string[i], part_len);
-        l += part_len;
+        size_t part = i < 8 ? lengths[i] : get_shader_source_part_length(string[i], _length, i);
+        if (part > total_length - l) { free(str); skip_next_compile = GL_TRUE; return; }
+        memcpy(str + l, string[i], part);
+        l += part;
     }
+    total_length = l;
     str[total_length] = '\0';
 
     int precision_promotions = promote_shader_precision_for_vita(&str, &total_length);
@@ -4625,10 +4607,8 @@ void glShaderSource_soloader(GLuint shader, GLsizei count,
         }
     }
 
-    track_shader_source(shader, str, total_length);
     load_shader(shader, str, total_length);
-
-    free(str);
+    track_shader_source(shader, str, total_length);
 }
 
 void glCompileShader_soloader(GLuint shader) {
@@ -4970,6 +4950,7 @@ void glLinkProgram_soloader(GLuint program) {
 #if defined(USE_GLSL_SHADERS) && defined(DUMP_COMPILED_SHADERS)
 void load_shader(GLuint shader, const char * string, size_t length) {
     char* sha_name = str_sha1sum(string, length);
+    if (!sha_name) { skip_next_compile = GL_TRUE; return; }
 
     char gxp_path[256];
     snprintf(gxp_path, sizeof(gxp_path), DATA_PATH"gxp/%s.gxp", sha_name);
@@ -4978,7 +4959,11 @@ void load_shader(GLuint shader, const char * string, size_t length) {
         uint8_t *buffer;
         size_t size;
 
-        file_load(gxp_path, &buffer, &size);
+        if (!file_load(gxp_path, &buffer, &size)) {
+            free(sha_name);
+            skip_next_compile = GL_TRUE;
+            return;
+        }
 
         glShaderBinary(1, &shader, 0, buffer, (int32_t) size);
 
@@ -4999,6 +4984,7 @@ void load_shader(GLuint shader, const char * string, size_t length) {
 #elif defined(USE_CG_SHADERS) && defined(DUMP_COMPILED_SHADERS)
 void load_shader(GLuint shader, const char * string, size_t length) {
     char* sha_name = str_sha1sum(string, length);
+    if (!sha_name) { skip_next_compile = GL_TRUE; return; }
 
     char gxp_path[256];
     char cg_path[256];
@@ -5009,7 +4995,11 @@ void load_shader(GLuint shader, const char * string, size_t length) {
         uint8_t *buffer;
         size_t size;
 
-        file_load(gxp_path, &buffer, &size);
+        if (!file_load(gxp_path, &buffer, &size)) {
+            free(sha_name);
+            skip_next_compile = GL_TRUE;
+            return;
+        }
 
         glShaderBinary(1, &shader, 0, buffer, (int32_t) size);
 
@@ -5019,9 +5009,15 @@ void load_shader(GLuint shader, const char * string, size_t length) {
         char *buffer;
         size_t size;
 
-        file_load(cg_path, (uint8_t **) &buffer, &size);
+        if (!file_load(cg_path, (uint8_t **) &buffer, &size)) {
+            free(sha_name);
+            skip_next_compile = GL_TRUE;
+            return;
+        }
 
-        glShaderSource(shader, 1, &string, &size);
+        const GLchar *cg = (const GLchar *)buffer;
+        GLint cg_len = (GLint)size;
+        glShaderSource(shader, 1, &cg, &cg_len);
         strcpy(next_shader_fname, gxp_path);
 
         free(buffer);
@@ -5053,6 +5049,7 @@ void load_shader(GLuint shader, const char * string, size_t length) {
 #elif defined(USE_CG_SHADERS) || defined(USE_GXP_SHADERS)
 void load_shader(GLuint shader, const char * string, size_t length) {
     char* sha_name = str_sha1sum(string, length);
+    if (!sha_name) { skip_next_compile = GL_TRUE; return; }
 
     char path[256];
 #ifdef USE_CG_SHADERS
@@ -5066,16 +5063,26 @@ void load_shader(GLuint shader, const char * string, size_t length) {
         char *buffer;
         size_t size;
 
-        file_load(path, (uint8_t **) &buffer, &size);
+        if (!file_load(path, (uint8_t **) &buffer, &size)) {
+            free(sha_name);
+            skip_next_compile = GL_TRUE;
+            return;
+        }
 
-        glShaderSource(shader, 1, &string, &size);
+        const GLchar *cg = (const GLchar *)buffer;
+        GLint cg_len = (GLint)size;
+        glShaderSource(shader, 1, &cg, &cg_len);
 
         free(buffer);
 #else
         uint8_t *buffer;
         size_t size;
 
-        file_load(path, &buffer, &size);
+        if (!file_load(path, &buffer, &size)) {
+            free(sha_name);
+            skip_next_compile = GL_TRUE;
+            return;
+        }
 
         glShaderBinary(1, &shader, 0, buffer, (int32_t) size);
 
