@@ -21,12 +21,28 @@
 
 #define MMAP_MAX_BYTES (24 * 1024 * 1024)
 #define MEMALIGN_MAX_BYTES (24 * 1024 * 1024)
+
+/* Allocation tracking (MEMTRACE). Off in every shipped build; define
+ * MCSM_MEMTRACE=1 only when chasing a leak or an OOM. */
+#ifndef MCSM_MEMTRACE
+#define MCSM_MEMTRACE 0
+#endif
+
 /* 1M entries (8MB BSS). The engine keeps ~80k+ allocations LIVE; a 32k table was
  * 2.5x over-full, so every alloc scanned all 32768 slots under a spinlock across
  * all threads (O(n) per alloc -> the 20-minute load). 1M keeps the load factor
  * low (~0.08) so probes are O(1). ALLOC_PROBE_MAX caps the worst case so a dense
- * table (tombstone buildup over a long session) can never re-trigger a full scan. */
+ * table (tombstone buildup over a long session) can never re-trigger a full scan.
+ *
+ * With tracking off the table is one entry. Before, the full 8 MB stayed declared
+ * and was only dropped if the optimiser proved every use dead (a Debug build is
+ * -O1 without --gc-sections). 8 MB of BSS comes straight out of the memory vitaGL
+ * sizes its texture pool from, so this must not depend on the optimiser. */
+#if MCSM_MEMTRACE
 #define ALLOC_TABLE_SIZE 1048576
+#else
+#define ALLOC_TABLE_SIZE 1
+#endif
 #define ALLOC_TABLE_MASK (ALLOC_TABLE_SIZE - 1)
 #define ALLOC_PROBE_MAX 256u
 #define PTR_TOMBSTONE ((void *)1)
@@ -172,7 +188,7 @@ static void on_free_locked(void *ptr, unsigned long long *live, unsigned long lo
  * per-frame cost. Compile it OUT for the shipping build (const 0 -> the branch
  * and all tracking code below is dead-code-eliminated, leaving a raw libc call).
  * Flip to 1 only when debugging a memory leak/OOM. */
-static const int g_memtrace_on = 0;
+static const int g_memtrace_on = MCSM_MEMTRACE;
 
 void *malloc_soloader(size_t size) {
     if (!g_memtrace_on) return malloc(size);
