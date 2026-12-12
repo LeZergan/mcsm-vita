@@ -79,6 +79,11 @@ release says otherwise.
   reload the frame from memory afterwards. GL only needs a flush to start queued
   work, which the frame's present already does. Off by default (`keep`) until a
   device log shows how often the game flushes; the logging build now counts them.
+- **Faster archive decompression during loads.** The game's compressed archive
+  blocks are unpacked by the loader's built-in zlib (miniz). Its fast paths, which
+  copy 8 bytes at a time and read input a word at a time, were switched off on
+  ARM, so the Vita ran the byte-by-byte loops. They are now on, using only access
+  patterns the Vita's CPU handles in hardware. Not yet measured on a device.
 - **A thread yield no longer sleeps for a millisecond.** The Vita pthread library
   implements `sched_yield` as a 1 ms sleep. On Android a yield costs microseconds,
   so every engine, FMOD or SDL wait loop built on it lost a full millisecond per
