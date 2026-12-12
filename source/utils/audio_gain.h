@@ -20,6 +20,9 @@
 #define SOLOADER_AUDIO_GAIN_H
 
 #include <stdint.h>
+#ifdef __ARM_NEON
+#include <arm_neon.h>
+#endif
 
 #ifdef __cplusplus
 extern "C" {
@@ -49,6 +52,26 @@ static inline int16_t audio_apply_gain_i16(int16_t sample, int gain_q8) {
     }
     return (int16_t)value;
 }
+
+/* Source and destination may be identical. Configured Q8 gain is 128..512.
+ * Widen before multiplying and narrow with saturation after the shift. */
+static inline void audio_gain_block(int16_t *dst, const int16_t *src,
+                                    unsigned samples, int gain_q8) {
+    unsigned i = 0;
+#ifdef __ARM_NEON
+    for (; samples - i >= 8; i += 8) {
+        int16x8_t v = vld1q_s16(src + i);
+        int32x4_t lo = vmull_n_s16(vget_low_s16(v), (int16_t)gain_q8);
+        int32x4_t hi = vmull_n_s16(vget_high_s16(v), (int16_t)gain_q8);
+        vst1q_s16(dst + i, vcombine_s16(vqshrn_n_s32(lo, 8), vqshrn_n_s32(hi, 8)));
+    }
+#endif
+    for (; i < samples; ++i) dst[i] = audio_apply_gain_i16(src[i], gain_q8);
+}
+
+/* The drain thread owns this port until its join has completed. */
+int mcsm_audio_claim_fmod(int *rate, unsigned *frames);
+void mcsm_audio_release_fmod(void);
 
 #ifdef __cplusplus
 }
