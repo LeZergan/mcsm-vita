@@ -13,6 +13,7 @@
 #include <psp2/io/fcntl.h>
 #include <psp2/io/stat.h>
 
+#include <pthread.h>
 #include <dirent.h>
 #include <errno.h>
 #include <malloc.h>
@@ -67,116 +68,126 @@ static int make_dir_if_missing(const char *path, mode_t mode, int *mkdir_errno) 
     return sce_rc;
 }
 
-/* ★ 2026-08-11 — file_copy IS A SAVE-DATA PATH, SO IT HAD TO STOP BEING DESTRUCTIVE.
- *
- * This function is not a convenience any more. It mirrors prefs.prop after every
- * SavePrefs and it restores save files from backup at boot, so its failure modes are
- * the player's failure modes. It had three, all of which end in a destroyed file
- * rather than a failed copy:
- *
- *   1. file_save() truncated the destination and THEN wrote. Interrupt it -- and this
- *      port is interrupted constantly, because players force-quit from the LiveArea
- *      whenever a scene load looks like a hang -- and the destination is left
- *      truncated. The good copy is gone and the new one was never finished.
- *   2. Neither fwrite nor fclose was checked, so a short write on a full or flaky
- *      memory card returned `true`. A truncated .prop that reports success is exactly
- *      "my choices came back corrupted".
- *   3. file_load did not check fread either, so a partial read produced a full-size
- *      buffer with an uninitialised tail, which was then written out as if it were
- *      the file.
- *
- * Now: read verified, write verified, and committed by rename so the destination is
- * only ever the old file or the whole new one. */
-bool file_copy(const char * path, const char * destination) {
-    if (!file_exists(path)) {
-        l_error("file_copy: Specified source path \"%s\" "
-                "does not exist.", path);
-        return false;
+/* A newlib descriptor is not a SceUID. Fall back to synchronizing the
+ * mount only if newlib has no per-file implementation. Never mask EIO. */
+int file_sync_save_fd(int fd) {
+    int rc;
+    do { rc = fsync(fd); } while (rc < 0 && errno == EINTR);
+    if (rc < 0 && (errno == ENOSYS || errno == ENOTSUP)) {
+        if (sceIoSync("ux0:", 0) >= 0) return 0;
+        errno = EIO;
     }
-
-    if (!file_mkpath(destination, 0755)) {
-        l_error("file_copy: Could not create parent directories for the "
-                "specified destination path \"%s\".", destination);
-        return false;
-    }
-
-    uint8_t * buffer;
-    size_t    size;
-
-    if (!file_load(path, &buffer, &size)) {
-        l_error("file_copy: Failed to read data from "
-                "the source path \"%s\".", path);
-        return false;
-    }
-
-    if (!file_save_atomic(destination, buffer, size)) {
-        l_error("file_copy: Failed to write data to the specified "
-                "destination path \"%s\".", destination);
-        free(buffer);   /* the failure path leaked the whole source file */
-        return false;
-    }
-
-    free(buffer);
-    return true;
+    return rc;
 }
 
-/* Commit-by-rename. The destination is never observed half-written: either the
- * previous contents are intact or the complete new contents are in place.
- *
- * The rename is attempted BEFORE any remove(), so the window in which the
- * destination does not exist at all is entered only on a filesystem that refuses to
- * rename over an existing name -- and even then the finished data is already sitting
- * in the sidecar, so the boot-time recovery pass can still find it. */
-bool file_save_atomic(const char * path, const uint8_t * buffer, size_t size) {
-    if (!path || (!buffer && size > 0)) {
-        l_error("file_save_atomic: Invalid argument(s).");
+static pthread_mutex_t commit_mutex = PTHREAD_MUTEX_INITIALIZER;
+
+/* Called with the stage closed. Vita may refuse a rename over an existing
+ * file. Move that file aside instead of unlinking it. An interruption in
+ * the second rename leaves a complete .mcsm-prev for boot recovery. */
+int file_commit_staged(const char *staged, const char *path) {
+    if (!staged || !path) { errno = EINVAL; return -1; }
+    if (!strcmp(staged, path)) return rename(staged, path);
+    char prev[1056];
+    if ((size_t)snprintf(prev, sizeof(prev), "%s.mcsm-prev", path) >= sizeof(prev)) {
+        errno = ENAMETOOLONG;
+        return -1;
+    }
+    if (pthread_mutex_lock(&commit_mutex)) { errno = EBUSY; return -1; }
+    int rc = -1;
+    struct stat src, dst;
+    if (stat(staged, &src) < 0) goto done;
+    if (!S_ISREG(src.st_mode)) { errno = EINVAL; goto done; }
+    if (stat(path, &dst) < 0) {
+        if (errno == ENOENT) rc = rename(staged, path);
+        goto done;
+    }
+    if (!S_ISREG(dst.st_mode)) { errno = EISDIR; goto done; }
+    if (file_exists(prev)) { errno = EBUSY; goto done; }
+    if (rename(path, prev) != 0) goto done;
+    rc = rename(staged, path);
+    if (rc != 0) {
+        int err = errno;
+        if (rename(prev, path) != 0)
+            l_error("SAVEIO: restore failed, previous file retained at %s", prev);
+        errno = err;
+    } else if (remove(prev) != 0) {
+        l_warn("SAVEIO: rollback copy remains at %s", prev);
+    }
+done:
+    {
+        int err = errno;
+        pthread_mutex_unlock(&commit_mutex);
+        errno = err;
+    }
+    return rc;
+}
+
+/* Mirror and backup with fixed memory use, including large event pages.
+ * Compare the closed stage to the source in chunks. A short read, failed
+ * flush or close, or mismatched byte prevents publication. */
+static pthread_mutex_t copy_mutex = PTHREAD_MUTEX_INITIALIZER;
+static bool stage_copy(const char *path, const uint8_t *data, size_t size, FILE *src) {
+    char tmp[1056];
+    if (!path || (!src && !data && size)) { errno = EINVAL; return false; }
+    if ((size_t)snprintf(tmp, sizeof(tmp), "%s.mcsm-copy", path) >= sizeof(tmp)) {
+        errno = ENAMETOOLONG;
         return false;
     }
-
-    char tmp[512];
-    if ((size_t)snprintf(tmp, sizeof(tmp), "%s.new", path) >= sizeof(tmp)) {
-        /* Path too long for a sidecar: a direct write is worse than no write for a
-         * save file, but refusing outright would silently drop the data. Say so. */
-        l_warn("file_save_atomic: \"%s\" is too long for a .new sidecar — writing "
-               "in place, which is NOT crash-safe", path);
-        return file_save(path, buffer, size);
+    if (!file_mkpath(path, 0755) || pthread_mutex_lock(&copy_mutex)) return false;
+    bool ok = false;
+    uint8_t *buf = malloc(16384);
+    if (!buf) goto done;
+    FILE *out = fopen(tmp, "wb");
+    if (!out) goto done;
+    size_t pos = 0;
+    while (pos < size) {
+        size_t n = size - pos > 8192 ? 8192 : size - pos;
+        if (src && fread(buf, 1, n, src) != n) break;
+        if (fwrite(src ? buf : data + pos, 1, n, out) != n) break;
+        pos += n;
     }
-
-    remove(tmp);
-    if (!file_save(tmp, buffer, size)) {
-        l_error("file_save_atomic: could not stage \"%s\".", tmp);
+    int complete = pos == size && !ferror(out) && fflush(out) == 0 &&
+                   file_sync_save_fd(fileno(out)) == 0;
+    if (fclose(out) != 0 || !complete) goto done;
+    if (src && fseek(src, 0, SEEK_SET) != 0) goto done;
+    FILE *check = fopen(tmp, "rb");
+    if (!check) goto done;
+    pos = 0;
+    while (pos < size) {
+        size_t n = size - pos > 8192 ? 8192 : size - pos;
+        if (src && fread(buf, 1, n, src) != n) break;
+        if (fread(buf + 8192, 1, n, check) != n ||
+            memcmp(buf + 8192, src ? buf : data + pos, n)) break;
+        pos += n;
+    }
+    complete = pos == size && fgetc(check) == EOF && !ferror(check) &&
+               (!src || (fgetc(src) == EOF && !ferror(src)));
+    if (fclose(check) != 0 || !complete) goto done;
+    ok = file_commit_staged(tmp, path) == 0;
+done:
+    if (!ok) {
         remove(tmp);
-        return false;
+        l_error("SAVEIO: copy or verification failed for %s", path);
     }
-
-    /* Verify the staged copy on the card rather than trusting the write calls: this
-     * is the last point at which a short write can still be caught for free. */
-    const long long staged = file_size(tmp);
-    if (staged != (long long)size) {
-        l_error("file_save_atomic: staged \"%s\" is %lld bytes, expected %u — "
-                "discarding rather than committing a truncated file",
-                tmp, staged, (unsigned)size);
-        remove(tmp);
-        return false;
-    }
-
-    if (rename(tmp, path) == 0) {
-        return true;
-    }
-
-    /* Vita's rename refuses an existing destination. Take the old file out of the
-     * way and retry; the complete data is already staged, so this is the only step
-     * that can be interrupted and it leaves .new behind to recover from. */
-    remove(path);
-    if (rename(tmp, path) == 0) {
-        return true;
-    }
-
-    l_warn("file_save_atomic: rename(%s -> %s) failed errno=%d — falling back to a "
-           "direct write", tmp, path, errno);
-    const bool ok = file_save(path, buffer, size);
-    remove(tmp);
+    free(buf);
+    pthread_mutex_unlock(&copy_mutex);
     return ok;
+}
+
+bool file_copy(const char *path, const char *destination) {
+    if (!path || !destination) return false;
+    long long size = file_size(path);
+    if (size < 0 || (uint64_t)size > SIZE_MAX) return false;
+    FILE *in = fopen(path, "rb");
+    if (!in) return false;
+    bool ok = stage_copy(destination, NULL, (size_t)size, in);
+    fclose(in);
+    return ok;
+}
+
+bool file_save_atomic(const char *path, const uint8_t *buffer, size_t size) {
+    return stage_copy(path, buffer, size, NULL);
 }
 
 bool file_exists(const char * path) {
@@ -390,7 +401,9 @@ static bool file_save_sceio(const char *path, const uint8_t *buffer, size_t size
             written += (size_t)chunk;
         }
 
-        sceIoClose(fd);
+        int sync_rc = sceIoSyncByFd(fd, 0);
+        int close_rc = sceIoClose(fd);
+        if (sync_rc < 0 || close_rc < 0) return false;
         if (open_path != path) {
             l_info("file_save_sceio: wrote \"%s\" via alternate path for \"%s\".", open_path, path);
         }
@@ -428,17 +441,15 @@ bool file_save(const char * path, const uint8_t * buffer, size_t size) {
     const size_t want = size;
 #ifdef USE_SCELIBC_IO
     const size_t put = want ? sceLibcBridge_fwrite(buffer, 1, want, f) : 0;
+    const int failed = sceLibcBridge_ferror(f) || sceLibcBridge_fflush(f) != 0;
     const int close_rc = sceLibcBridge_fclose(f);
 #else
     const size_t put = want ? fwrite(buffer, 1, want, f) : 0;
-    /* Durability barrier before the handle goes away: this port is force-quit
-     * routinely, and an unflushed memory-card write does not survive that. */
-    fflush(f);
-    fsync(fileno(f));
+    const int failed = ferror(f) || fflush(f) != 0 || file_sync_save_fd(fileno(f)) != 0;
     const int close_rc = fclose(f);
 #endif
 
-    if (put != want || close_rc != 0) {
+    if (failed || put != want || close_rc != 0) {
         l_error("file_save: short write on \"%s\" (%u of %u bytes, fclose=%d) — the "
                 "file on the card is incomplete",
                 path, (unsigned)put, (unsigned)want, close_rc);
