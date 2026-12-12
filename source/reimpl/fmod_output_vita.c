@@ -80,6 +80,7 @@ static struct {
     atomic_uint play_cursor;
     atomic_int running;
     atomic_int started;
+    atomic_uint stop_generation; /* invalidate a pending block across stop/start */
     SceUID       thread;
     /* Diagnostics: the chain is FMOD mixer -> lock -> unlock -> our ring ->
      * drain thread -> sceAudioOutOutput. Silence means it breaks somewhere in
@@ -108,6 +109,7 @@ static int drain_thread(SceSize args, void *argp) {
     FMOD_OUTPUT_STATE_T *const st = g_out.state;
     int gain = 0;
     while (atomic_load_explicit(&g_out.running, memory_order_acquire)) {
+        const unsigned generation = atomic_load_explicit(&g_out.stop_generation, memory_order_acquire);
         if (!atomic_load_explicit(&g_out.started, memory_order_acquire)) {
             sceKernelDelayThread(5000);
             continue;
@@ -142,12 +144,25 @@ static int drain_thread(SceSize args, void *argp) {
 #endif
         if (!gain) gain = audio_gain_q8();
         if (gain != 256) audio_gain_block(src, src, samples, gain);
-        int rc = sceAudioOutOutput(g_out.port, (void *)src);
+        /* readfrommixer advances by a full grain. On a transient hardware
+         * failure, retry these samples rather than consuming another grain
+         * every 2 ms and running dialogue ahead of the displayed scene.
+         * Stop/start invalidates pending audio even during the retry sleep. */
+        int rc = -1;
+        unsigned delay_us = 2000;
+        while (atomic_load_explicit(&g_out.running, memory_order_acquire) &&
+               atomic_load_explicit(&g_out.started, memory_order_acquire) &&
+               generation == atomic_load_explicit(&g_out.stop_generation, memory_order_acquire)) {
+            rc = sceAudioOutOutput(g_out.port, (void *)src);
 #ifdef DEBUG_SOLOADER
-        g_out.last_out_rc = rc;
-        if (rc < 0) g_out.n_outfail++;
+            g_out.last_out_rc = rc;
+            if (rc < 0) g_out.n_outfail++;
 #endif
-        if (rc < 0) { sceKernelDelayThread(2000); continue; }
+            if (rc >= 0) break;
+            sceKernelDelayThread(delay_us);
+            if (delay_us < 16000) delay_us *= 2;
+        }
+        if (rc < 0) continue;
 #ifdef DEBUG_SOLOADER
         g_out.n_out++;
 #endif
@@ -326,7 +341,10 @@ static FMOD_RESULT_T out_start(FMOD_OUTPUT_STATE_T *s) {
 static FMOD_RESULT_T out_stop(FMOD_OUTPUT_STATE_T *s) {
     if (atomic_flag_test_and_set_explicit(&lifecycle_busy, memory_order_acquire))
         return FMOD_ERR_INTERNAL_T;
-    if (s == g_out.state) atomic_store_explicit(&g_out.started, 0, memory_order_release);
+    if (s && s == g_out.state) {
+        atomic_store_explicit(&g_out.started, 0, memory_order_release);
+        atomic_fetch_add_explicit(&g_out.stop_generation, 1, memory_order_release);
+    }
     atomic_flag_clear_explicit(&lifecycle_busy, memory_order_release);
     return FMOD_OK_T;
 }
@@ -349,7 +367,8 @@ static FMOD_RESULT_T out_getposition(FMOD_OUTPUT_STATE_T *s, unsigned int *pcm) 
 #ifdef DEBUG_SOLOADER
     g_out.n_getpos++;
 #endif
-    if (pcm) *pcm = g_out.frames ? (g_out.play_cursor % g_out.frames) : 0u;
+    /* The drain thread publishes slot * grain after wrapping the slot. */
+    if (pcm) *pcm = atomic_load_explicit(&g_out.play_cursor, memory_order_relaxed);
     return FMOD_OK_T;
 }
 
@@ -360,7 +379,7 @@ static FMOD_RESULT_T out_lock(FMOD_OUTPUT_STATE_T *s, unsigned int offset, unsig
 #ifdef DEBUG_SOLOADER
     g_out.n_lock++;
 #endif
-    offset %= g_out.frames;
+    if (offset >= g_out.frames) offset %= g_out.frames;
     if (length > g_out.frames) length = g_out.frames;
     unsigned first = length;
     if (offset + first > g_out.frames) first = g_out.frames - offset;   /* split at wrap */
