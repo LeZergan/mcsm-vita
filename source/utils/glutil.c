@@ -132,6 +132,9 @@ typedef struct shader_diag_entry {
 #endif
     char *owned_source;
     size_t owned_source_len;
+    /* 1 while vitaGL holds the source we just passed it with glShaderSource;
+     * cleared by the compile, which frees vitaGL's copy. */
+    uint8_t source_at_gl;
 } shader_diag_entry;
 
 /* RAISED 512->2048 (2026-07-17): the progcache key hashes each attached shader's
@@ -474,6 +477,7 @@ static void track_shader_source(GLuint shader, char *source, size_t length) {
     free(entry->owned_source);
     entry->owned_source = source;
     entry->owned_source_len = length;
+    entry->source_at_gl = 1;   /* load_shader just handed this text to vitaGL */
 
 #ifdef DEBUG_SOLOADER
     entry->flags = analyze_shader_source_flags(source);
@@ -1584,6 +1588,11 @@ void gl_swap() {
          * correct, read it from graphics.txt: `blit_flip = 0` (no swap, correct for
          * the new lib) or `1` (swap, correct for the old one). Default follows
          * whichever lib this build links. */
+        /* The blit is a quad draw into a new scene on the display. If a frame
+         * ends with the game's scissor test on (a UI clip rectangle), that
+         * rectangle would crop the whole upscaled picture for the frame. */
+        const GLboolean scissor_on = glIsEnabled(GL_SCISSOR_TEST);
+        if (scissor_on) glDisable(GL_SCISSOR_TEST);
         glBindFramebuffer(GL_READ_FRAMEBUFFER, g_rs_fbo);
         glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
         if (g_rs_blit_flip)
@@ -1592,6 +1601,7 @@ void gl_swap() {
         else
             glBlitFramebuffer(0, 0, g_rs_w, g_rs_h, 0, 0, RS_NATIVE_W, RS_NATIVE_H,
                               GL_COLOR_BUFFER_BIT, g_rs_blit_filter);
+        if (scissor_on) glEnable(GL_SCISSOR_TEST);
     }
     /* PRESENT-SIDE FRAME LOCK (anti-stutter 2026-06-30): the render thread
      * presents independently of the sim, so on a heavy 3D scene frames land at
@@ -3336,13 +3346,15 @@ static int dsamp_is(GLuint id) {
 
 /* Reset every per-texture-name table when a GL name goes away, so a recycled id
  * cannot inherit the previous texture's POT / wrap-intent / downsample state.
- * 1.10 declared this and never defined it. Both callers survive but neither is
- * reachable in the shipped vitaGL build -- texlru_reclaim_vitagl has been an
- * early-return since 2026-07-29 and the other call is in the PVR branch -- hence
- * MCSM_DIAG_HELPER. It is defined rather than deleted so the PVR backend links
- * and so re-enabling reclaim does not silently reintroduce stale name state. */
+ * 1.10 declared this and never defined it. The live caller is the public
+ * glDeleteTextures_soloader wrapper below; the two reclaim callers are not
+ * reachable in the shipped vitaGL build (texlru_reclaim_vitagl has been an
+ * early-return since 2026-07-29 and the other call is in the PVR branch). It
+ * also frees the name's depth-texture slot. */
+static void depthtex_forget(GLuint tex);
 static void texture_name_forget(GLuint id) {
     if (id) {
+        depthtex_forget(id);
         if (s_texlru_bound == id) s_texlru_bound = 0;
         for (int unit = 0; unit < GL_DIAG_TEX_UNIT_CAP; ++unit)
             if (g_diag_bound_texture_2d[unit] == id) g_diag_bound_texture_2d[unit] = 0;
@@ -3442,6 +3454,22 @@ static GLuint depthtex_lookup(GLuint tex) {
         if (g_depthtex_map[i].tex == tex) return g_depthtex_map[i].rbo;
     }
     return 0;
+}
+
+/* The depth texture `tex` was deleted. Free its slot, which nothing did before:
+ * a recycled name inherited the old renderbuffer, and after 32 depth textures in
+ * a session every new one got no depth attachment at all, so its pass rendered
+ * without depth testing. The renderbuffer itself is KEPT in the slot and reused
+ * by the next depth texture (depthtex_make re-specifies it), rather than deleted
+ * while a frame still in flight may be using it. */
+static void depthtex_forget(GLuint tex) {
+    if (!tex) return;
+    for (int i = 0; i < MCSM_DEPTHTEX_MAX; ++i) {
+        if (g_depthtex_map[i].tex == tex) {
+            g_depthtex_map[i].tex = 0;
+            return;
+        }
+    }
 }
 
 static GLuint depthtex_make(GLuint tex, GLsizei w, GLsizei h) {
@@ -3857,6 +3885,34 @@ void glTexImage2D_soloader(GLenum target, GLint level, GLint internalformat,
     free(converted);
 }
 
+/* glCopyTexImage2D re-specifies a texture at a size of its own, so a half-size mark
+ * left from an earlier glTexImage2D of the same name must go, or later sub-uploads
+ * are halved into full-size storage. A framebuffer copy INTO a half-size texture
+ * cannot be scaled here, and at full-size offsets it writes past the storage, so it
+ * is dropped. Both were mapped straight to vitaGL before. */
+void glCopyTexImage2D_soloader(GLenum target, GLint level, GLenum internalformat,
+                               GLint x, GLint y, GLsizei width, GLsizei height,
+                               GLint border) {
+    if (target == GL_TEXTURE_2D && level == 0) {
+        dsamp_unmark((GLuint)s_texlru_bound);
+    }
+    glCopyTexImage2D(target, level, internalformat, x, y, width, height, border);
+}
+
+void glCopyTexSubImage2D_soloader(GLenum target, GLint level, GLint xoffset,
+                                  GLint yoffset, GLint x, GLint y,
+                                  GLsizei width, GLsizei height) {
+    if (target == GL_TEXTURE_2D && dsamp_is((GLuint)s_texlru_bound)) {
+        static unsigned s_dropped = 0;
+        if (s_dropped++ < 8U) {
+            l_warn("glCopyTexSubImage2D: dropped %dx%d copy into half-size texture %u",
+                   width, height, (unsigned)s_texlru_bound);
+        }
+        return;
+    }
+    glCopyTexSubImage2D(target, level, xoffset, yoffset, x, y, width, height);
+}
+
 void glTexSubImage2D_soloader(GLenum target, GLint level, GLint xoffset,
                               GLint yoffset, GLsizei width, GLsizei height,
                               GLenum format, GLenum type, const void *pixels) {
@@ -3951,8 +4007,26 @@ void glTexSubImage2D_soloader(GLenum target, GLint level, GLint xoffset,
     /* If glTexImage2D halved this texture's storage, downsample the sub-image
      * data and halve its region so it matches the 512² allocation. */
     uint8_t *sub_ds = NULL;
-    if (level == 0 && upload_type == GL_UNSIGNED_BYTE && upload_format == GL_RGBA &&
-        upload_pixels && width >= 2 && height >= 2 && dsamp_is((GLuint)s_texlru_bound)) {
+    const int into_halved = level == 0 && dsamp_is((GLuint)s_texlru_bound);
+    if (into_halved &&
+        !(upload_type == GL_UNSIGNED_BYTE && upload_format == GL_RGBA &&
+          upload_pixels && width >= 2 && height >= 2)) {
+        /* ☠ A sub-image this path cannot halve (a 1-pixel strip, another format,
+         * no client pixels) went through at FULL-SIZE offsets and size into the
+         * HALF-SIZE storage. vitaGL is built without bounds checks, so a region in
+         * the upper half of the original wrote past the end of the texture. Drop
+         * it: one stale region is better than corrupted memory. */
+        static unsigned s_dropped = 0;
+        if (s_dropped++ < 8U) {
+            l_warn("glTexSubImage2D: dropped %dx%d at (%d,%d) fmt=0x%X type=0x%X into "
+                   "half-size texture %u (cannot halve this upload)",
+                   width, height, xoffset, yoffset, upload_format, upload_type,
+                   (unsigned)s_texlru_bound);
+        }
+        free(converted_heap);
+        return;
+    }
+    if (into_halved) {
         sub_ds = downsample_rgba8888_2x(upload_pixels, width, height, converted);
         if (!sub_ds) { free(converted_heap); return; }
         if (sub_ds) {
@@ -4803,10 +4877,17 @@ void glCompileShader_soloader(GLuint shader) {
 #else
         (void)err_before;
 #endif
-        if (entry && entry->owned_source) {
+        /* Re-send the source only when vitaGL no longer has it: a second compile of
+         * the same shader, since vitaGL frees its copy after each compile. Sending
+         * it again on the first compile, as before, made vitaGL allocate a second
+         * copy without freeing the first (its glShaderSource never frees the old
+         * one): one leaked cooked source, several KB, for every shader the game
+         * compiles, about a thousand in a playthrough. */
+        if (entry && entry->owned_source && !entry->source_at_gl) {
             const GLchar *src = entry->owned_source;
             glShaderSource(shader, 1, &src, NULL);
         }
+        if (entry) entry->source_at_gl = 0;
         glCompileShader(shader);
         err_after = glGetError();
         glGetShaderiv(shader, GL_COMPILE_STATUS, &status);

@@ -3864,6 +3864,8 @@ static int hook_vertexbuffer_platform_unlock(void *self) {
     /* upload_cpu_buffer binds for glBufferSubData; the engine allocator binds for
      * glBufferData. Binding here as well duplicated the same driver call on every
      * upload (~525/frame in the measured scene). */
+    GLint prev_array_buffer = 0;
+    glGetIntegerv(GL_ARRAY_BUFFER_BINDING, &prev_array_buffer);
     const int ok = upload_cpu_buffer(u32[0x20 / 4], GL_ARRAY_BUFFER, bytes, ptr, "T3VertexBuffer");
 
     /* Only free when the allocation is NOT owned by the reuse table. Asked as a plain
@@ -3878,7 +3880,7 @@ static int hook_vertexbuffer_platform_unlock(void *self) {
 
     u32[0xd0 / 4] = 0;
     u32[0xe0 / 4] = 0;
-    glBindBuffer(GL_ARRAY_BUFFER, 0);
+    glBindBuffer(GL_ARRAY_BUFFER, (GLuint)prev_array_buffer);
     return ok ? 1 : 0;
 }
 
@@ -3909,6 +3911,13 @@ static int hook_indexbuffer_platform_unlock(void *self) {
 
     const void *ptr = (const void *)(uintptr_t)u32[0x3c / 4];
     const size_t bytes = (size_t)u32[0x2c / 4] * (size_t)u32[0x30 / 4];
+    /* The element-array binding belongs to the bound vertex array object in
+     * vitaGL (which advertises OES_vertex_array_object). Binding 0 after the
+     * upload, as this did, cleared the index buffer of whatever VAO the engine
+     * had bound, and its next glDrawElements read the index OFFSET as a client
+     * address. Put back exactly what was bound before. */
+    GLint prev_element_buffer = 0;
+    glGetIntegerv(GL_ELEMENT_ARRAY_BUFFER_BINDING, &prev_element_buffer);
     const int ok = upload_cpu_buffer(u32[0x20 / 4], GL_ELEMENT_ARRAY_BUFFER, bytes, ptr, "T3IndexBuffer");
     /* Leave the element-array binding as we found it, exactly as the vertex unlock
      * does for GL_ARRAY_BUFFER. Walking away with a mesh's index buffer still bound
@@ -3918,7 +3927,7 @@ static int hook_indexbuffer_platform_unlock(void *self) {
      * cleared: unlike the vertex path, that field normally holds the ENGINE's own
      * buffer (PlatformLock only allocates when it finds NULL there), so freeing it
      * would hand the engine's allocation to the wrong allocator. */
-    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0);
+    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, (GLuint)prev_element_buffer);
     return ok ? 1 : 0;
 }
 

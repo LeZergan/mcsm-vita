@@ -128,6 +128,33 @@ release says otherwise.
   slot per program number. The split cache also holds 512 entries instead of 256,
   so a busy frame no longer pushes uploads back through the slow lookup. Which
   materials this affected on a device is not yet known.
+- **Meshes no longer lose their index buffer after an update.** After the loader
+  uploaded new vertex or index data it bound buffer 0. On the Vita's graphics
+  library the bound index buffer belongs to the vertex array object in use, so
+  this cleared the index buffer of whatever object the game had bound. The
+  game's next indexed draw on it then read its index data from a wrong address.
+  The loader now puts back the binding it found.
+- **Every compiled shader leaked a copy of its source.** The loader sent each
+  shader's source to the graphics library a second time just before compiling
+  it. The library keeps the text until the compile and never frees an older copy
+  when it gets a new one, so one copy, several KB, leaked for each of the about
+  thousand shaders a playthrough compiles. The source is now only sent again
+  when the same shader is compiled a second time.
+- **A partial update of a half-size texture can no longer write past it.** Large
+  menu textures are stored at half size. Updates to one of them that could not
+  be halved (another pixel format, or a strip one pixel wide) were written at
+  full size and position into the half-size storage, past its end. They are now
+  dropped and logged. Copies from the screen into such a texture are dropped the
+  same way, and a texture filled by a screen copy is no longer treated as half
+  size.
+- **Depth textures keep their depth buffer for the whole session.** The table
+  that gives each depth texture its depth buffer never freed an entry. A new
+  texture that got a deleted one's number used the old buffer, and after 32 depth
+  textures new ones got none, so their passes drew without depth testing.
+- **The render-scale upscale is never cropped.** If a frame ended with the
+  game's clipping rectangle on, the upscale to the screen was cut to that
+  rectangle for the frame. Clipping is now turned off for the upscale and back on
+  after it.
 
 ### Performance
 
