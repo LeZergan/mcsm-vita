@@ -283,6 +283,49 @@ int __isinf_soloader(double x) { return isinf(x) ? 1 : 0; }
  * UID.
  * A nice <= 0 request on a thread this code lowered restores it to 159. */
 volatile int g_mcsm_game_tid = -1;
+
+/* Engine thread names, for logs only. pthread-embedded names every thread
+ * "pthread" in the kernel and a Vita thread cannot be renamed, so the name the
+ * engine gives itself (pthread_setname_np on itself, prctl PR_SET_NAME) is kept
+ * here by thread UID. A slot is claimed once per UID; a later rename rewrites it. */
+#define MCSM_NAMED_THREADS 48
+static struct { int tid; volatile int ready; char name[16]; } s_thread_names[MCSM_NAMED_THREADS];
+
+void mcsm_thread_name_set(int tid, const char *name) {
+    if (!tid || !name) return;
+    for (int i = 0; i < MCSM_NAMED_THREADS; i++) {
+        int cur = __atomic_load_n(&s_thread_names[i].tid, __ATOMIC_ACQUIRE);
+        if (cur == 0) {
+            int expected = 0;
+            cur = __atomic_compare_exchange_n(&s_thread_names[i].tid, &expected, tid, 0,
+                                              __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE) ? tid : expected;
+        }
+        if (cur != tid) continue;
+        __atomic_store_n(&s_thread_names[i].ready, 0, __ATOMIC_RELEASE);
+        strncpy(s_thread_names[i].name, name, sizeof(s_thread_names[i].name) - 1);
+        s_thread_names[i].name[sizeof(s_thread_names[i].name) - 1] = '\0';
+        __atomic_store_n(&s_thread_names[i].ready, 1, __ATOMIC_RELEASE);
+        return;
+    }
+}
+
+const char *mcsm_thread_name_get(int tid, const char *fallback) {
+    for (int i = 0; i < MCSM_NAMED_THREADS; i++) {
+        if (__atomic_load_n(&s_thread_names[i].tid, __ATOMIC_ACQUIRE) == tid &&
+            __atomic_load_n(&s_thread_names[i].ready, __ATOMIC_ACQUIRE))
+            return s_thread_names[i].name;
+    }
+    return fallback;
+}
+
+/* prctl: only PR_SET_NAME (15) does anything, and only for the log name table. */
+int prctl_soloader(int option, unsigned long arg2, unsigned long arg3,
+                   unsigned long arg4, unsigned long arg5) {
+    (void)arg3; (void)arg4; (void)arg5;
+    if (option == 15 && arg2) mcsm_thread_name_set(sceKernelGetThreadId(), (const char *)arg2);
+    return 0;
+}
+
 #define MCSM_PTHREAD_PRIO   159
 #define MCSM_LOWERED_MAX    169
 int setpriority_soloader(int which, int who, int prio) {
@@ -302,7 +345,7 @@ int setpriority_soloader(int which, int who, int prio) {
     static int s_logged = 0;
     if (__atomic_fetch_add(&s_logged, 1, __ATOMIC_RELAXED) < 32) {
         l_info("THREADPRIO: setpriority(tid=0x%08X '%s', nice=%d) %d -> %d rc=0x%08X",
-               (unsigned)tid, info.name, prio, cur, target, (unsigned)rc);
+               (unsigned)tid, mcsm_thread_name_get(tid, info.name), prio, cur, target, (unsigned)rc);
     }
     return 0;
 }

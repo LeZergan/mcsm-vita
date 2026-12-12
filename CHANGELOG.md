@@ -140,8 +140,9 @@ whether the change did what it should.
 7. **Audio pitch.** Sound should play at normal speed. A `FMODOUT: requested ...
    Hz, hardware port opened at ... Hz` warning means the port opened at a
    different rate and FMOD was switched to it.
-8. **Thread priorities.** The first 32 `THREADPRIO: setpriority(...)` lines name
-   each thread the game lowered and its new priority. If loading or streaming got
+8. **Thread priorities.** The first 32 `THREADPRIO: setpriority(...)` lines show
+   each thread the game lowered and its new priority. The thread is shown by the
+   name the game gave it, or as `pthread` if it never named itself. If loading or streaming got
    slower than in 1.11, a background thread was lowered too far; say which
    thread names appear.
 

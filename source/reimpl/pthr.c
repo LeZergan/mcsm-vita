@@ -649,6 +649,12 @@ int pthread_setname_np_soloader(pthread_t thread, const char* thread_name) {
         return ERANGE;
     }
 
+    /* Kept for logs only, and only when a thread names itself: a pthread_t
+     * cannot be turned into a kernel thread UID through pthread-embedded's API. */
+    if (pthread_equal(thread, pthread_self())) {
+        extern void mcsm_thread_name_set(int tid, const char *name);
+        mcsm_thread_name_set(sceKernelGetThreadId(), thread_name);
+    }
     return 0;
 }
 

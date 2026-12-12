@@ -1174,7 +1174,7 @@ so_default_dynlib default_dynlib[] = {
         { "bsearch", (uintptr_t)&bsearch },
         { "exit", (uintptr_t)&exit_soloader },
         { "lrand48", (uintptr_t)&lrand48 },
-        { "prctl", (uintptr_t)&ret0 },
+        { "prctl", (uintptr_t)&prctl_soloader },
         { "setpriority", (uintptr_t)&setpriority_soloader },
         { "sleep", (uintptr_t)&sleep },
         { "srand48", (uintptr_t)&srand48 },
