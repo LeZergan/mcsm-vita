@@ -286,14 +286,22 @@ static const char *gpu_name_from_alias(const char *v) {
 /* Split a "key = value" (or "key value") line; '=' counts as whitespace.
  * Returns 1 and fills k/v on success. */
 static int split_kv(const char *line, char *k, int ksz, char *v, int vsz) {
-    if (line[0] == '#' || line[0] == ';') return 0;
-    char norm[160]; int n = 0;
-    for (const char *p = line; *p && n < (int)sizeof(norm) - 1; ++p)
-        norm[n++] = (*p == '=') ? ' ' : *p;
-    norm[n] = '\0';
-    char fmt[32];
-    snprintf(fmt, sizeof(fmt), " %%%ds %%%ds", ksz - 1, vsz - 1);
-    return sscanf(norm, fmt, k, v) == 2;
+    /* Also runs from the raw flag reader in the logger. Avoid two format
+     * parsers per line and never treat the tail of a long key as a value. */
+    const char *sep = " \t\r\n\v\f=";
+    const char *key = line + strspn(line, sep);
+    if (!*key || *key == '#' || *key == ';') return 0;
+    const size_t nk = strcspn(key, sep);
+    if (!nk || nk >= (size_t)ksz) return 0;
+    const char *val = key + nk;
+    val += strspn(val, sep);
+    const size_t nv = strcspn(val, sep);
+    if (!nv || nv >= (size_t)vsz || *val == '#' || *val == ';') return 0;
+    memcpy(k, key, nk);
+    k[nk] = 0;
+    memcpy(v, val, nv);
+    v[nv] = 0;
+    return 1;
 }
 
 static void load_cfg(void) {
@@ -318,6 +326,9 @@ static void load_cfg(void) {
     char prefpp[16] = "", reslocr[16] = "", prefcr[16] = "", uspace[16] = "", prefrl[16] = "";
 
     FILE *f = mcsm_open_setting("graphics.txt", "r");
+    /* Match new installs if there is no settings file. Old partial files
+     * without a profile retain the balanced base they were authored for. */
+    if (!f) cfg_set(prof, sizeof(prof), "performance");
     if (f) {
         char line[160], k[24], v[64];
         while (fgets(line, sizeof(line), f)) {
@@ -496,8 +507,17 @@ static void load_cfg(void) {
     apply_profile(&g_cfg, p == PROF_CUSTOM ? PROF_BALANCED : p);
     {
         int w, h;
-        if (res[0] && sscanf(res, "%dx%d", &w, &h) == 2) { g_cfg.render_w = w; g_cfg.render_h = h; }
-        if (fps[0])   g_cfg.fps_cap        = atoi(fps);
+        if (res[0] && sscanf(res, "%4dx%4d", &w, &h) == 2 &&
+            w > 0 && w <= 960 && h > 0 && h <= 544) {
+            g_cfg.render_w = w;
+            g_cfg.render_h = h;
+        }
+        if (fps[0]) {
+            char *end;
+            const long cap = strtol(fps, &end, 10);
+            /* A malformed override must not silently disable pacing. */
+            if (end != fps && !*end && cap >= 0 && cap <= 120) g_cfg.fps_cap = (int)cap;
+        }
         if (vsync[0]) g_cfg.vsync          = parse_bool(vsync, g_cfg.vsync);
         if (outl[0])  g_cfg.outlines       = parse_bool(outl, g_cfg.outlines);
         if (shad[0])  g_cfg.shadows        = parse_bool(shad, g_cfg.shadows);
