@@ -69,9 +69,10 @@ static inline void audio_gain_block(int16_t *dst, const int16_t *src,
     for (; i < samples; ++i) dst[i] = audio_apply_gain_i16(src[i], gain_q8);
 }
 
-/* The drain thread owns this port until its join has completed. */
-int mcsm_audio_claim_fmod(int *rate, unsigned *frames);
-void mcsm_audio_release_fmod(void);
+/* Hardware port accessors implemented by the existing Java audio bridge. */
+int audio_open_port(int sample_rate, int channels, int desired_frames);
+int mcsm_audio_port_id(void);
+void audio_close_port(void);
 
 #ifdef __cplusplus
 }
