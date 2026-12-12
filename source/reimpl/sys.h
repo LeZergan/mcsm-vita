@@ -77,8 +77,7 @@ extern volatile int g_mcsm_game_tid;
 /* Engine-given thread names by thread UID (log use only). */
 void mcsm_thread_name_set(int tid, const char *name);
 const char *mcsm_thread_name_get(int tid, const char *fallback);
-int prctl_soloader(int option, unsigned long arg2, unsigned long arg3,
-                   unsigned long arg4, unsigned long arg5);
+int prctl_soloader(int option, ...);
 #ifdef DEBUG_SOLOADER
 /* Engine sched_yield calls, read by the PACING log line. */
 unsigned mcsm_sched_yield_calls_take(void);

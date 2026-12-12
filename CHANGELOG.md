@@ -83,6 +83,11 @@ release says otherwise.
   implements `sched_yield` as a 1 ms sleep. On Android a yield costs microseconds,
   so every engine, FMOD or SDL wait loop built on it lost a full millisecond per
   pass, on the game thread too. A yield now gives the core away for 0.1 ms.
+- **Futex waits no longer spin.** A raw futex wait returned at once, so any
+  engine code waiting on one spun at full speed and took the core from the
+  thread it was waiting for. While the value is unchanged, a wait now gives the
+  core away for 0.1 ms, like a yield. Futex waits are allowed to wake early, and
+  the caller checks again.
 - **Engine background threads can run below the game thread.** The game asks for
   lower priority on its worker threads with `setpriority`, which did nothing
   here, so every worker competed with the game thread as an equal. Requests to

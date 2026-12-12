@@ -163,8 +163,25 @@ long syscall_soloader(long c, ...) {
             void *timeout = va_arg(args, void *);
             int *uaddr2 = va_arg(args, int *);
             int val3 = va_arg(args, int);
-            (void)uaddr; (void)timeout; (void)uaddr2; (void)val3;
-            if ((op & 0xF) == 1) ret = val; else ret = 0;
+            (void)uaddr2; (void)val3;
+            const int cmd = op & 0x7F;              // drop FUTEX_PRIVATE / CLOCK_REALTIME
+            if (cmd == 1 || cmd == 10) {            // WAKE, WAKE_BITSET: report all woken
+                ret = val;
+            } else if (cmd == 0 || cmd == 9) {      // WAIT, WAIT_BITSET
+                /* There is no wait queue, so this returned at once and every waiter
+                 * spun hot on its core, starving whichever thread it was waiting
+                 * for, at equal or (setpriority) lower priority. Futex waits may
+                 * wake spuriously and callers re-check the word, so while it still
+                 * holds the expected value, give the core away for 0.1 ms, the same
+                 * as sched_yield_soloader. A zero timeout means poll only. */
+                const struct timespec *ts = (const struct timespec *)timeout;
+                const int poll_only = ts && ts->tv_sec == 0 && ts->tv_nsec == 0;
+                if (uaddr && !poll_only && __atomic_load_n(uaddr, __ATOMIC_ACQUIRE) == val)
+                    sceKernelDelayThread(100);
+                ret = 0;
+            } else {
+                ret = 0;
+            }
             break;
         }
         case 224: ret = sceKernelGetThreadId(); break; // gettid, same id as gettid()
@@ -319,10 +336,13 @@ const char *mcsm_thread_name_get(int tid, const char *fallback) {
 }
 
 /* prctl: only PR_SET_NAME (15) does anything, and only for the log name table. */
-int prctl_soloader(int option, unsigned long arg2, unsigned long arg3,
-                   unsigned long arg4, unsigned long arg5) {
-    (void)arg3; (void)arg4; (void)arg5;
-    if (option == 15 && arg2) mcsm_thread_name_set(sceKernelGetThreadId(), (const char *)arg2);
+int prctl_soloader(int option, ...) {
+    if (option == 15) {   // PR_SET_NAME
+        va_list ap; va_start(ap, option);
+        const char *name = (const char *)va_arg(ap, unsigned long);
+        va_end(ap);
+        if (name) mcsm_thread_name_set(sceKernelGetThreadId(), name);
+    }
     return 0;
 }
 
