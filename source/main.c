@@ -1954,11 +1954,53 @@ static int controls_emit_sdl_trigger(int32_t keycode, ControlsAction action) {
     return 1;
 }
 
+/* ★ IN-GAME SHOULDER MODE (issue #13). game.txt `shoulders` needs a quit and a
+ * file edit, and the player who hit the Ep4 crafting soft-lock had neither to
+ * hand. SELECT has no binding in this game, so:
+ *   SELECT + L  ->  L/R report as L1/R1 only
+ *   SELECT + R  ->  L/R report as L2/R2 only
+ * The same combo again returns to the game.txt setting. The combo press itself
+ * is never delivered. Not saved: every boot starts from game.txt.
+ * Everything here runs on the input thread (poll_pad -> level sync). */
+static int g_shoulder_override = -1;            /* -1 = follow game.txt */
+static unsigned char g_shoulder_swallow[2];     /* drop this side's next release */
+static unsigned char g_select_down;
+
+static int shoulder_mode_now(void) {
+    return g_shoulder_override >= 0 ? g_shoulder_override : mcsm_game()->shoulders;
+}
+
+static const char *shoulder_mode_name(int mode) {
+    return mode == MCSM_SHOULDERS_BUMPERS ? "bumpers (L1/R1)" :
+           mode == MCSM_SHOULDERS_TRIGGERS ? "triggers (L2/R2)" : "both";
+}
+
+/* Every route a shoulder edge takes, for one mode. The InputMapper routes carry
+ * nothing for L1/R1 (no abstract code; generic is suppressed, see below) and the
+ * keyboard fallback skips pad keys, so this is the complete delivery. */
+static void shoulder_route(int side, ControlsAction action, int mode) {
+    const int32_t keycode = side == 0 ? AKEYCODE_BUTTON_L1 : AKEYCODE_BUTTON_R1;
+    const int send_bumper  = mode != MCSM_SHOULDERS_TRIGGERS;
+    const int send_trigger = mode != MCSM_SHOULDERS_BUMPERS;
+    /* Same order as before the split: SDL button, SDL axis, native L1, native L2. */
+    if (send_bumper)  controls_emit_sdl_pad_button(keycode, action);
+    if (send_trigger) controls_emit_sdl_trigger(keycode, action);
+    if (send_bumper)
+        controls_queue_engine_input(g_platform_input_queue, "platform-shoulder-1",
+                                    side == 0 ? MCSM_VITA_L1 : MCSM_VITA_R1,
+                                    action, 0.0f, 0.0f);
+    if (send_trigger)
+        controls_queue_engine_input(g_platform_input_queue, "platform-shoulder-2",
+                                    side == 0 ? MCSM_VITA_L2 : MCSM_VITA_R2,
+                                    action, 0.0f, 0.0f);
+}
+
 /* Called every poll from poll_pad() with the LIVE shoulder levels. If the latch
  * disagrees with the hardware it is corrected here, and a shoulder the engine
  * still believes is held gets a real release delivered down every route rather
  * than being left stuck. Costs two comparisons per poll on the input thread. */
-void controls_shoulder_level_sync(int left_down, int right_down) {
+void controls_shoulder_level_sync(int left_down, int right_down, int select_down) {
+    g_select_down = select_down ? 1 : 0;
     const int level[2] = { left_down ? 1 : 0, right_down ? 1 : 0 };
     for (int side = 0; side < 2; ++side) {
         if (g_shoulder_down[side] == (unsigned char)level[side]) {
@@ -2015,11 +2057,7 @@ void controls_handler_key(int32_t keycode, ControlsAction action) {
     const int sdl_pad_candidate = is_android_sdl_pad_keycode(keycode);
     int engine_key_sent __attribute__((unused)) = 0;
     int sdl_pad_sent = 0;
-    /* The Vita has ONE shoulder pair -> dedicate physical L1/R1 to console L2/R2.
-     * The fight ButtonMash QTE reads L2/R2 ONLY as SDL trigger axes, so route the
-     * shoulders to the trigger axes (controls_emit_sdl_trigger) — NOT the platform
-     * mapper queue (which that QTE never samples) and NOT the generic route (below,
-     * suppressed) which would inject a spurious second InputMapper event. */
+    /* Physical L/R: routed entirely by shoulder_route() in the block below. */
     const int is_shoulder_remap =
         (keycode == AKEYCODE_BUTTON_L1 || keycode == AKEYCODE_BUTTON_R1);
 
@@ -2032,62 +2070,53 @@ void controls_handler_key(int32_t keycode, ControlsAction action) {
         if (action != CONTROLS_ACTION_DOWN && action != CONTROLS_ACTION_UP) return;
         if (g_shoulder_down[side] == next) return;
         g_shoulder_down[side] = next;
+
+        if (next && g_select_down) {
+            const int old_mode = shoulder_mode_now();
+            const int pick = side == 0 ? MCSM_SHOULDERS_BUMPERS : MCSM_SHOULDERS_TRIGGERS;
+            g_shoulder_override = (g_shoulder_override == pick) ? -1 : pick;
+            const int new_mode = shoulder_mode_now();
+            g_shoulder_swallow[side] = 1;
+            /* The other shoulder may be held, delivered under the old routing.
+             * Release it there now and drop its physical release later, so no
+             * identity the new mode no longer sends is left held. */
+            const int other = side ^ 1;
+            if (old_mode != new_mode && g_shoulder_down[other] && !g_shoulder_swallow[other]) {
+                shoulder_route(other, CONTROLS_ACTION_UP, old_mode);
+                g_shoulder_swallow[other] = 1;
+            }
+            l_info("INPUT: SELECT+%c -> shoulders = %s%s", side == 0 ? 'L' : 'R',
+                   shoulder_mode_name(new_mode),
+                   g_shoulder_override < 0 ? " (game.txt setting)" : "");
+            return;
+        }
+        if (!next && g_shoulder_swallow[side]) {
+            g_shoulder_swallow[side] = 0;
+            return;
+        }
+
+        /* The Vita has ONE shoulder pair, and MCSM binds shoulder actions to L1/R1
+         * on some screens and L2/R2 on others, reading them over THREE routes: SDL
+         * shoulder buttons, SDL trigger axes (the fight ButtonMash QTE reads L2/R2
+         * ONLY there), and Telltale's native platform queue. So in the default mode
+         * one physical press reports BOTH identities on every route.
+         * The generic InputMapper route is deliberately NOT used: it has no L2/R2
+         * codes (MCSM_INPUT_BUTTON_6/7 are aliased to BACK/START) and duplicates
+         * what SDL already delivers.
+         * Issue #13: a screen that binds different actions to L1 and L2 (Ep4's
+         * diamond-tool crafting: "press R" to craft opened the recipe list) gets
+         * both at once in the default mode; game.txt `shoulders` or SELECT+L/R
+         * picks one identity. */
+        shoulder_route(side, action, shoulder_mode_now());
+        return;
     }
 
-    /* game.txt `shoulders`: which of the two console identities a physical
-     * L/R press reports. Read per event (an acquire load once parsed). */
-    const int shoulder_mode = is_shoulder_remap ? mcsm_game()->shoulders
-                                                : MCSM_SHOULDERS_BOTH;
-    const int send_bumper  = shoulder_mode != MCSM_SHOULDERS_TRIGGERS;
-    const int send_trigger = shoulder_mode != MCSM_SHOULDERS_BUMPERS;
+    sdl_pad_sent = controls_emit_sdl_pad_button(keycode, action);
 
-    if (!is_shoulder_remap || send_bumper) {
-        sdl_pad_sent = controls_emit_sdl_pad_button(keycode, action);
-    }
-
-    if (is_shoulder_remap) {
-        /* SHOULDER FIX (2026-07-23): "L and R are very inconsistent". MCSM binds
-         * shoulder actions to L1/R1 on some screens and L2/R2 on others, and reads
-         * them over THREE routes: SDL shoulder buttons, SDL trigger axes, and
-         * Telltale's own native platform queue. Previously L/R drove only the two
-         * SDL routes and were excluded from the native queue entirely, so any
-         * screen reading the native mapper saw nothing -> worked in some places,
-         * dead in others. Now one physical shoulder press reports BOTH identities
-         * on BOTH stacks: SDL button (L1/R1) + SDL trigger axis (L2/R2), plus the
-         * native platform codes for L1 AND L2 (R1 AND R2).
-         * NOTE: the generic InputMapper route is deliberately NOT used here --
-         * it has no L2/R2 codes (MCSM_INPUT_BUTTON_6/7 are aliased to BACK/START,
-         * so emitting them would fire back/start), and it duplicates the same
-         * shoulder identity SDL already delivers. */
-        /* Issue #13: a screen that binds different actions to L1 and L2 (Ep4's
-         * diamond-tool crafting: "press R" to craft opened the recipe list)
-         * receives both at once in the default mode; `shoulders = bumpers` or
-         * `= triggers` in game.txt sends only one identity on every route. */
-        const int is_left = (keycode == AKEYCODE_BUTTON_L1);
-        if (send_trigger) {
-            controls_emit_sdl_trigger(keycode, action);
-        }
-        if (send_bumper) {
-            controls_queue_engine_input(g_platform_input_queue,
-                                        "platform-shoulder-1",
-                                        is_left ? MCSM_VITA_L1 : MCSM_VITA_R1,
-                                        action,
-                                        0.0f,
-                                        0.0f);
-        }
-        if (send_trigger) {
-            controls_queue_engine_input(g_platform_input_queue,
-                                        "platform-shoulder-2",
-                                        is_left ? MCSM_VITA_L2 : MCSM_VITA_R2,
-                                        action,
-                                        0.0f,
-                                        0.0f);
-        }
-    }
     /* Stick clicks (rear touchpad). Same reasoning as the shoulders: SDL takes the
      * pad event, which would otherwise skip Telltale's native queue entirely and
      * leave L3/R3 dead on any screen that reads the native mapper. Emit both. */
-    else if (keycode == AKEYCODE_BUTTON_THUMBL || keycode == AKEYCODE_BUTTON_THUMBR) {
+    if (keycode == AKEYCODE_BUTTON_THUMBL || keycode == AKEYCODE_BUTTON_THUMBR) {
         controls_queue_engine_input(g_platform_input_queue,
                                     "platform-stickclick",
                                     (keycode == AKEYCODE_BUTTON_THUMBL) ? MCSM_VITA_L3

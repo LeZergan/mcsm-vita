@@ -143,7 +143,7 @@ Three settings are worth knowing about:
 
 - `outlines = off` in `graphics.txt` skips the per-mesh toon-outline pass. It is the largest single draw-count saving available, so it is the first thing to try if crowded scenes run badly.
 - `logging = off` in `game.txt` disables the log, as described above.
-- `shoulders = both` in `game.txt` (1.12 and later) controls what L and R count as. The game was made for pads with both bumpers (L1/R1) and triggers (L2/R2), so by default one press is both. If a prompt asks for R and pressing it does something else, such as opening the recipe list while crafting in Episode 4, set `shoulders = bumpers` or `shoulders = triggers` for that scene, then set it back to `both`.
+- `shoulders = both` in `game.txt` (1.12 and later) controls what L and R count as. The game was made for pads with both bumpers (L1/R1) and triggers (L2/R2), so by default one press is both. If a prompt asks for R and pressing it does something else, such as opening the recipe list while crafting in Episode 4, set `shoulders = bumpers` or `shoulders = triggers` for that scene, then set it back to `both`. You can also switch while playing: hold SELECT and press L for L1/R1 only, or R for L2/R2 only. The same combo again returns to the `game.txt` setting. The switch is not saved.
 
 ## Trophies
 

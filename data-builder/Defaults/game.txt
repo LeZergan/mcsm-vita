@@ -59,6 +59,12 @@ chapter8 = auto    # A Journey's End?
 #   If a prompt asks for R but pressing it does something else (for example
 #   it opens the recipe list instead of crafting), try `bumpers`, then
 #   `triggers`, and switch back to `both` afterwards.
+#
+#   You can also switch while playing, without editing this file:
+#     SELECT + L   L/R are L1/R1 only
+#     SELECT + R   L/R are L2/R2 only
+#   Press the same combo again to go back to the setting below. The switch
+#   is not saved; every start uses this file.
 
 shoulders = both
 

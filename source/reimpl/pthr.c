@@ -630,7 +630,7 @@ int pthread_once_soloader(volatile int *once_control, void (*init_routine)(void)
     }
 
     while (__atomic_load_n(once_control, __ATOMIC_ACQUIRE) == 1) {
-        sceKernelDelayThread(1000);
+        sceKernelDelayThread(100);   /* same as sched_yield_soloader */
     }
 
     return 0;

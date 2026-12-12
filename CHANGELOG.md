@@ -45,6 +45,11 @@ release says otherwise.
   different things, such as Episode 4's diamond-tool crafting, gets both at once.
   In that case "press R" can open the recipe list instead of crafting. Set
   `shoulders = bumpers` or `shoulders = triggers` to send only one of them.
+- **Switch the shoulders while playing.** Hold SELECT and press L for L1/R1
+  only, or R for L2/R2 only. The same combo again goes back to the `game.txt`
+  setting. A player stuck at a scene no longer has to quit and edit a file. The
+  combo press is not passed to the game, and a shoulder held during the switch
+  is released cleanly. The switch is not saved.
 - The virtual controller is registered once per session. Before, a failed
   registration was retried on every input event.
 - From the review branch: shoulder levels are matched to the hardware once per
@@ -79,6 +84,9 @@ release says otherwise.
   raise a thread are still ignored, as is any request for the game thread itself
   or a thread the loader gave its own priority (audio output, GPU workers).
 - **Fallback audio gain uses the NEON path** that the FMOD output already used.
+- **Shader caches from 1.10 and 1.11 still load.** The cache key comes from the
+  patched shader source and the shader optimisation level, and neither has
+  changed, so progcache captures made with 1.10 stay valid.
 - From the review branch: shader and uniform lookups are indexed; symbol and import
   lookups use one bounded index; asset opens and directory reads allocate less;
   JNI method lookups are cached by ID; and disabled JNI logging costs nothing.
@@ -125,9 +133,11 @@ whether the change did what it should.
 3. **Choices in slot 2 or 3.** Play past a choice in a slot other than 1, quit,
    reload. An `EVENTLOG: ★ EventLogCreate was given a name ...` line should name
    that slot, not slot 1.
-4. **Episode 4 diamond-tool crafting (issue #13).** Try `shoulders = bumpers`,
-   then `shoulders = triggers`, and note which one crafts. The `CONFIG(game)`
-   line records the setting in use.
+4. **Episode 4 diamond-tool crafting (issue #13).** At the crafting prompt,
+   hold SELECT and press R (L2/R2 only), then press R. If that does not craft,
+   hold SELECT and press L (L1/R1 only) and press R again. Note which one
+   crafts. Each switch logs `INPUT: SELECT+... -> shoulders = ...`. The
+   `shoulders` lines in `game.txt` do the same from boot.
 5. **A fight QTE with the default `shoulders = both`.** It should still respond
    to L and R.
 6. **Performance data.** Every `PACING` line now ends with `engine glFlush=N

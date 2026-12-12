@@ -307,7 +307,8 @@ void poll_pad() {
      * one side latched and silently eats every later press of that shoulder. */
     controls_shoulder_level_sync(
         (current_buttons & (SCE_CTRL_LTRIGGER | SCE_CTRL_L1)) != 0,
-        (current_buttons & (SCE_CTRL_RTRIGGER | SCE_CTRL_R1)) != 0);
+        (current_buttons & (SCE_CTRL_RTRIGGER | SCE_CTRL_R1)) != 0,
+        (current_buttons & SCE_CTRL_SELECT) != 0);
 
     for (unsigned i = 0; (pressed_buttons | released_buttons) && i < sizeof(mapping) / sizeof(mapping[0]); ++i) {
         if (pressed_buttons & mapping[i].sce_button) {
