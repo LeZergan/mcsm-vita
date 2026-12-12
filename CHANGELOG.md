@@ -87,6 +87,37 @@ release says otherwise.
   `Get<Type>ArrayElements` return a copy, so a write through the returned pointer
   was lost. `GetStringUTFRegion` now ends its output with a NUL.
 - The `libshacccg.suprx` copy step logs whether it worked.
+- **Reused mutex memory is set up again.** If the game frees a mutex or
+  condition variable without destroying it and creates a new one at the same
+  address, the new one is now initialised instead of using the old pointer.
+- **The free-space check never fails.** If the Vita's storage query fails,
+  `statfs` reports the fixed 2 GB free that 1.11 always reported, rather than an
+  error the game could take as "cannot save".
+- The preference registration on its separate Lua thread now runs as a
+  protected call. A Lua error there is logged instead of aborting the game.
+
+### Checking 1.12 on hardware
+
+Use the logging build. After each check, `ux0:data/mcsm/loader.log` shows
+whether the change did what it should.
+
+1. **Boot to the menu.** At boot, each hook logs `Patch: hooked <name> at
+   <address>`. Lines ending in `(trampoline)` use the fast path. A crash or
+   freeze right after boot that 1.11 did not have points at the hook change first.
+2. **Settings.** Change the volume or subtitles, close the game from the
+   LiveArea, start it again. `PREFSCREATE: created` should appear once and no
+   `raised Lua error` line should follow.
+3. **Choices in slot 2 or 3.** Play past a choice in a slot other than 1, quit,
+   reload. An `EVENTLOG: ★ EventLogCreate was given a name ...` line should name
+   that slot, not slot 1.
+4. **Episode 4 diamond-tool crafting (issue #13).** Try `shoulders = bumpers`,
+   then `shoulders = triggers`, and note which one crafts. The `CONFIG(game)`
+   line records the setting in use.
+5. **A fight QTE with the default `shoulders = both`.** It should still respond
+   to L and R.
+6. **Audio pitch.** Sound should play at normal speed. A `FMODOUT: requested ...
+   Hz, hardware port opened at ... Hz` warning means the port opened at a
+   different rate and FMOD was switched to it.
 
 ## 1.11 — 2026-08-12
 
