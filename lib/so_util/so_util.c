@@ -17,6 +17,7 @@
 
 #include "utils/dialog.h"
 #include "so_util.h"
+#include "import_index.h"
 
 #ifndef SCE_KERNEL_MEMBLOCK_TYPE_USER_RX
 #define SCE_KERNEL_MEMBLOCK_TYPE_USER_RX                 (0x0C20D050)
@@ -392,7 +393,8 @@ uintptr_t so_resolve_link(so_module *mod, const char *symbol) {
             {
                 so_module *curr = head;
                 while (curr) {
-                    if (curr != mod && strcmp(curr->soname, mod->dynstr + mod->dynamic[i].d_un.d_ptr) == 0) {
+                    if (curr != mod && curr->soname &&
+                        !strcmp(curr->soname, mod->dynstr + mod->dynamic[i].d_un.d_ptr)) {
                         uintptr_t link = so_symbol(curr, symbol);
                         if (link)
                             return link;
@@ -455,7 +457,10 @@ __attribute__((naked)) void plt0_stub()
 }
 
 int so_resolve(so_module *mod, so_default_dynlib *default_dynlib, int size_default_dynlib, int default_dynlib_only) {
-    uintptr_t val;
+    const size_t count = size_default_dynlib > 0 ?
+        (size_t)size_default_dynlib / sizeof(*default_dynlib) : 0;
+    so_import_index *storage = count ? malloc(sizeof(*storage)) : NULL;
+    const so_import_index *index = so_import_build(storage, default_dynlib, count);
     for (int i = 0; i < mod->num_reldyn + mod->num_relplt; i++) {
         Elf32_Rel *rel = i < mod->num_reldyn ? &mod->reldyn[i] : &mod->relplt[i - mod->num_reldyn];
         Elf32_Sym *sym = &mod->dynsym[ELF32_R_SYM(rel->r_info)];
@@ -468,39 +473,20 @@ int so_resolve(so_module *mod, so_default_dynlib *default_dynlib, int size_defau
             case R_ARM_JUMP_SLOT:
             {
                 if (sym->st_shndx == SHN_UNDEF) {
-                    int resolved = 0;
-                    if (!default_dynlib_only) {
-                        uintptr_t link = so_resolve_link(mod, mod->dynstr + sym->st_name);
-                        if (link) {
-                            sceClibPrintf("Resolved from dependencies: %s\n", mod->dynstr + sym->st_name);
-                            if (type == R_ARM_ABS32) {
-                                val = *ptr + link;
-                                so_reloc_store(mod, ptr, val);
-                            } else {
-                                val = link;
-                                so_reloc_store(mod, ptr, val);
-                            }
-                            resolved = 1;
-                        }
+                    const char *name = mod->dynstr + sym->st_name;
+                    /* Defaults previously overwrote the dependency result.
+                     * Look them up first and write the final value just once. */
+                    const so_default_dynlib *entry = so_import_find(index, default_dynlib, count, name);
+                    if (entry) {
+                        so_reloc_store(mod, ptr, entry->func);
+                        break;
                     }
-
-                    for (int j = 0; j < size_default_dynlib / sizeof(so_default_dynlib); j++) {
-                        if (strcmp(mod->dynstr + sym->st_name, default_dynlib[j].symbol) == 0) {
-                            val = default_dynlib[j].func;
-                            so_reloc_store(mod, ptr, val);
-                            resolved = 1;
-                            break;
-                        }
-                    }
-
-                    if (!resolved) {
-                        if (type == R_ARM_JUMP_SLOT) {
-                            sceClibPrintf("Unresolved import: %s\n", mod->dynstr + sym->st_name);
-                            *ptr = (uintptr_t)&plt0_stub;
-                        }
-                        else {
-                            sceClibPrintf("Unresolved import: %s\n", mod->dynstr + sym->st_name);
-                        }
+                    uintptr_t link = default_dynlib_only ? 0 : so_resolve_link(mod, name);
+                    if (link) {
+                        so_reloc_store(mod, ptr, type == R_ARM_ABS32 ? *ptr + link : link);
+                    } else {
+                        sceClibPrintf("Unresolved import: %s\n", name);
+                        if (type == R_ARM_JUMP_SLOT) *ptr = (uintptr_t)&plt0_stub;
                     }
                 }
 
@@ -511,6 +497,7 @@ int so_resolve(so_module *mod, so_default_dynlib *default_dynlib, int size_defau
         }
     }
 
+    free(storage);
     return 0;
 }
 
@@ -557,7 +544,7 @@ void so_initialize(so_module *mod) {
 }
 
 uint32_t so_hash(const uint8_t *name) {
-    uint64_t h = 0, g;
+    uint32_t h = 0, g; /* only 28 bits survive each iteration */
     while (*name) {
         h = (h << 4) + *name++;
         if ((g = (h & 0xf0000000)) != 0)
