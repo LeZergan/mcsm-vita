@@ -85,29 +85,25 @@ release says otherwise.
 
 ### Animation
 
-- **Lip sync no longer falls behind the voice after a stutter.** The engine keeps
+- **Lip sync after a stutter.** The engine keeps
   two frame clocks: a safe one, capped at 0.1 s, for body animation, and the real
   elapsed time, which facial and audio-synced animation uses to catch up after a
   slow frame. The 1.11 correction overwrote the real one with the capped value
   on every frame slower than 0.1 s, so each stutter left mouths a little further
   behind the dialogue. It also could not undo the cap, which was its purpose, and
   on an ordinary frame it replaced any delta the engine chose itself (a pause or
-  a time scale) with raw elapsed time. Now ordinary frames are left alone. A frame
+  a time scale) with raw elapsed time. A frame
   between 0.1 s and 0.5 s gets the body clock restored to the real time, up to
   0.25 s, as 1.10 did. After a load longer than 0.5 s, the facial and audio clock
   no longer jumps several seconds ahead. `anim_dt_repair = off` in `graphics.txt`
   still turns all of this off. Not yet confirmed on a device.
-- **New, off by default: `anim_dt_snap = on` in `graphics.txt`.** The screen only
-  changes on a display refresh, so at 30 fps every frame is shown for exactly
-  33.4 ms. The engine times each frame from when its own loop wakes up, and that
-  moment moves with thread scheduling. Frames shown for the same time can then move
-  by different amounts, so motion looks uneven at a steady frame rate. With this
-  setting on, a frame time within a quarter of a refresh of a whole number of
-  refreshes is rounded to it. The rounding is carried into the next frame, so no
-  time is lost and the voice stays in step. Slow frames, loads, pauses and time
-  scales are left alone. It needs vsync and a cap of 60, 30, 20 or 15. The logging
-  build's `ANIMDT:` lines show how uneven the engine's frame times are, so a
-  log shows whether turning it on can help. Not yet tried on a device.
+- **Automatic motion smoothing in the performance preset.** With
+  `anim_dt_snap = auto`, full-rate animation, frame repair and vsync enabled,
+  the loader aligns ordinary frame times close to a display refresh boundary.
+  The cap must be 60, 30, 20 or 15 fps. It carries the rounding difference
+  into the next ordinary frame. The goal is more even movement when the
+  engine wakes up at slightly different times. It cannot make a missed frame
+  appear. Explicit `on` and `off` settings still take precedence.
 - **Leaving the game running for a day no longer resets its clock.** The loader's
   sanity check on the engine's total-time clock treated anything over 24 hours as
   garbage and set it to zero. The game keeps the Vita awake, so a game left on a
@@ -172,6 +168,28 @@ release says otherwise.
 
 ### Performance
 
+- **New installations use the performance preset.** It targets 30 fps at
+  640×362, limits draw distance to 2500 and disables outlines and shadows.
+  Both skinning and animation run at full rate. Select `balanced` to restore
+  720×408 and outlines. Existing settings files are not rewritten.
+- **Rendering and scene changes.** The release loader binds twelve pass-through
+  graphics calls directly to vitaGL. Successful EGL calls leave pending errors
+  intact. New mutexes and condition variables use a hash table to avoid a scan
+  under the registry lock. Asset directory entries share storage, and each
+  asset and its path use one allocation.
+- **Repeated Android errors.** The logger keeps the first four identical
+  reports and a count every 256 occurrences. Fatal errors, save errors and
+  explicit synchronous logging still flush immediately.
+- **Reading crowd performance logs.** Every 240 eligible frames the logging
+  build reports `MESHFRAME` for two groups, fewer than 128 spare-buffer
+  attempts and 128 or more. The threshold measures upload activity.
+  Compare time spent outside the swap with time in scaling, pacing, swapping
+  and cleanup. The report includes frames over 40 ms and 100 ms, the worst
+  frame, and fallback counts. It excludes gaps over 500 ms. With the buffer
+  ring disabled the heavy group cannot be measured this way.
+- The separate [crowd upload diff](review/crowd-mesh-uploads.patch)
+  proposes direct buffer updates, protection for active staging buffers and
+  deferred deletion in small batches. It is not compiled into the loader.
 - **Hooked engine functions no longer rewrite their own code on every call.**
   Calling the original function behind a hook used to cost four kernel calls: the
   saved instructions were copied back, the cache was flushed, and both steps were
