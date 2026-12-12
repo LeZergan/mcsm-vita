@@ -17,10 +17,14 @@ release says otherwise.
   played in slot 2 or 3, those choices went into slot 1's log. The repair now takes
   the slot from the request, or from the newest save bundle on the card, and only
   fills in the parts that are missing.
-- **The first Load() after boot keeps its arguments.** The 1.11 preference reload
-  ran inside `luaLoad` and cleared the Lua stack it shared with the caller, so the
-  load request lost its argument. The reload now runs on a separate Lua thread and
-  leaves the caller's stack as it was.
+- **The first save loaded after boot loads again.** 1.11 reloaded the settings
+  from inside the game's `Load()` call and cleared the Lua stack that call was
+  using. Once a settings file existed, the first `Load()` after every boot lost
+  the name of the save it was asked to load and failed without an error. This is
+  the likely cause of issue #12: Episode 2 kept its choices for the whole
+  session, but after a restart Episode 3 opened with Gabriel instead of Petra and
+  with other default choices. The reload now runs on a separate Lua thread and
+  leaves the caller's stack as it was. Not yet confirmed on a device.
 - **Long save paths are not truncated.** A redirected save path that would not fit
   is left alone and logged, so the save does not go to a wrong path.
 - **A slow or failed card sync no longer fails the save.** `fsync` failures
@@ -210,6 +214,11 @@ whether the change did what it should.
    name the game gave it, or as `pthread` if it never named itself. If loading or streaming got
    slower than in 1.11, a background thread was lowered too far; say which
    thread names appear.
+9. **Choices across a restart (issue #12).** Finish an episode, close the game
+   from the LiveArea, start it again and continue into the next episode. Its
+   opening should match your earlier choices (Petra, not Gabriel, at the start
+   of Episode 3 if you saved Petra). The log should show `PREFSCREATE: created
+   ... on a scratch coroutine (caller stack of N preserved)` once after boot.
 
 ## 1.11 — 2026-08-12
 
