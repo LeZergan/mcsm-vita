@@ -358,9 +358,7 @@ void audio_output_i16_frames(const int16_t *samples, int frames, int channels) {
             if (gain_q8 == 256) {
                 memcpy(g_audio_scratch, out, (size_t)samples_per_chunk * sizeof(int16_t));
             } else {
-                for (int i = 0; i < samples_per_chunk; ++i) {
-                    g_audio_scratch[i] = audio_apply_gain_i16(out[i], gain_q8);
-                }
+                audio_gain_block(g_audio_scratch, out, (unsigned)samples_per_chunk, gain_q8);
             }
             memset(g_audio_scratch + samples_per_chunk, 0, (size_t)(full_samples - samples_per_chunk) * sizeof(int16_t));
             out = g_audio_scratch;

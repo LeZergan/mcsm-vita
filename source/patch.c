@@ -23,6 +23,10 @@
 #include <stdlib.h>
 #include <stdio.h>
 #include <string.h>
+#include <strings.h>
+#include <dirent.h>
+#include <time.h>
+#include <sys/stat.h>
 
 #include "reimpl/mem.h"
 #include "utils/glutil.h"
@@ -4486,7 +4490,12 @@ static int redirect_logical_user_to_temp(void *L, int idx) {
     if (!suffix) {
         return 0;
     }
-    char newpath[256];
+    char newpath[512];
+    if (strlen(suffix) >= sizeof(newpath) - (sizeof("logical:<Temp>/") - 1)) {
+        /* A truncated name would bind a DIFFERENT resource than the one asked for. */
+        l_warn("SAVEFIX2: refusing to redirect an over-long resource name");
+        return 0;
+    }
     sceClibSnprintf(newpath, sizeof(newpath), "logical:<Temp>/%s", suffix);
 #ifdef DEBUG_SOLOADER
     static uint32_t redirect_count = 0;
@@ -4783,16 +4792,67 @@ static int hook_lua_delete_all_events_after(void *L) {
  * why fixing the preference load is most of fixing choices.
  *
  * This is the belt to that braces: a name that did not survive the preference lookup
- * is repaired from the save slot, which is knowable without prefs -- slot 1 is what
- * every path in this port uses, and the file it names is on the card. A degenerate
- * name is REFUSED rather than bound, because binding it creates a second event log
- * that silently competes with the real one. */
-static int event_log_name_is_degenerate(const char *s) {
-    if (!s || !*s) return 1;
-    /* The real form is "<slot>_id" — anything shorter than that never carried a slot. */
-    if (strcmp(s, "_id") == 0) return 1;
-    if (!strstr(s, "saveslot") && !strstr(s, "saveSlot")) return 1;
-    return 0;
+ * is repaired from the save slot. ★ It used to be repaired to slot 1 unconditionally,
+ * and it overwrote BOTH arguments whenever EITHER looked wrong -- so a player on slot
+ * 2 or 3 whose name arg degenerated had every choice of the session written into slot
+ * 1's log, and any event log that is not slot-shaped at all was hijacked into slot 1
+ * as well. The slot is now taken from whichever argument still carries it; only when
+ * both have lost it is the card consulted (the one slot bundle present, the most
+ * recently written one if several are, slot 1 if there are none -- the slot a fresh
+ * game creates). Only the argument that is actually missing is rewritten, and a log
+ * whose name is intact but not slot-shaped is left alone. */
+#define EVENT_SLOT_STEM_MAX 48
+
+/* Parses "[_]saveslot<digits><suffix>" (case-insensitive) out of the last path
+ * component of `s` and writes the canonical "_saveslot<digits>" stem -- the form the
+ * shipped EventLog.lua produces and the one the .estore/.epage files on the card use. */
+static int event_slot_stem(const char *s, const char *suffix, char stem[EVENT_SLOT_STEM_MAX]) {
+    if (!s) return 0;
+    const char *slash = strrchr(s, '/');
+    const char *base = slash ? slash + 1 : s;
+    const char *p = base + (*base == '_');
+    if (strncasecmp(p, "saveslot", 8) != 0) return 0;
+    const char *digits = p + 8;
+    const char *q = digits;
+    while (*q >= '0' && *q <= '9') ++q;
+    if (q == digits || strcasecmp(q, suffix) != 0) return 0;
+    const size_t n = (size_t)(q - digits);
+    if (n + sizeof("_saveslot") > EVENT_SLOT_STEM_MAX) return 0;
+    memcpy(stem, "_saveslot", 9);
+    memcpy(stem + 9, digits, n);
+    stem[9 + n] = 0;
+    return 1;
+}
+
+/* Both arguments lost the slot: pick it from the card. One slot bundle -> that one;
+ * several -> the most recently written; none -> slot 1, which is what a fresh game
+ * creates first. Always produces a stem. */
+static void event_slot_from_card(char stem[EVENT_SLOT_STEM_MAX]) {
+    sceClibSnprintf(stem, EVENT_SLOT_STEM_MAX, "_saveslot1");
+    DIR *d = opendir(DATA_PATH "Temp/");
+    if (!d) return;
+    char candidate[EVENT_SLOT_STEM_MAX], first[EVENT_SLOT_STEM_MAX];
+    time_t newest = 0;
+    int found = 0, several = 0;
+    struct dirent *e;
+    while ((e = readdir(d)) != NULL) {
+        if (!event_slot_stem(e->d_name, ".bundle", candidate)) continue;
+        char full[320];
+        struct stat st;
+        sceClibSnprintf(full, sizeof(full), DATA_PATH "Temp/%s", e->d_name);
+        const time_t mtime = stat(full, &st) == 0 ? st.st_mtime : 0;
+        if (!found) memcpy(first, candidate, sizeof(first));
+        else if (strcmp(candidate, first) != 0) several = 1;
+        if (!found || mtime > newest) {
+            memcpy(stem, candidate, sizeof(candidate));
+            newest = mtime;
+        }
+        found = 1;
+    }
+    closedir(d);
+    if (several)
+        l_warn("EVENTLOG: several save slots on the card and no slot in the event-log "
+               "arguments -- using the most recently written one, %s", stem);
 }
 
 static so_hook g_hook_lua_event_log_create;
@@ -4807,31 +4867,55 @@ static int hook_lua_event_log_create(void *L) {
     }
 #endif
 
-    if (event_log_name_is_degenerate(name) || event_log_name_is_degenerate(res)) {
-        /* Repair both arguments to the slot the rest of this port already uses, so
-         * the choices land in the log the save actually references. */
+    char by_name[EVENT_SLOT_STEM_MAX], by_path[EVENT_SLOT_STEM_MAX];
+    const int have_name = event_slot_stem(name, "_id", by_name);
+    const int have_path = event_slot_stem(res, "_id.estore", by_path);
+    const char *leaf = res ? strrchr(res, '/') : NULL;
+    leaf = leaf ? leaf + 1 : res;
+    /* "Missing" is exactly what EventLog.lua produces from an absent/empty
+     * "Saved Game Bundle" preference: string.sub("", 1, -8) .. "_id". */
+    const int missing_name = !name || !*name || strcmp(name, "_id") == 0;
+    const int missing_path = !leaf || !*leaf || strcmp(leaf, "_id.estore") == 0 ||
+                             strcmp(leaf, ".estore") == 0;
+
+    if (missing_name || missing_path) {
+        const char *stem = have_name ? by_name : have_path ? by_path : NULL;
+        if (!stem) {
+            event_slot_from_card(by_name);
+            stem = by_name;
+        }
         typedef const char *(*LuaPushStringFn3)(void *, const char *);
         typedef void (*LuaReplaceFn3)(void *, int);
         LuaPushStringFn3 pushs = (LuaPushStringFn3)so_symbol(&so_mod_gameengine, "lua_pushstring");
         LuaReplaceFn3    repl  = (LuaReplaceFn3)so_symbol(&so_mod_gameengine, "lua_replace");
-        if (pushs && repl) {
-            pushs(L, "_saveslot1_id");            repl(L, 1);
-            pushs(L, "logical:<Temp>/_saveslot1_id.estore"); repl(L, 3);
+        if (pushs && repl && g_lua_gettop_fast && g_lua_gettop_fast(L) >= 3) {
+            char value[96];
+            if (missing_name) {
+                sceClibSnprintf(value, sizeof(value), "%s_id", stem);
+                pushs(L, value);
+                repl(L, 1);
+            }
+            if (missing_path) {
+                sceClibSnprintf(value, sizeof(value), "logical:<Temp>/%s_id.estore", stem);
+                pushs(L, value);
+                repl(L, 3);
+            }
             l_warn("EVENTLOG: ★ EventLogCreate was given a name the preference lookup "
-                   "did not survive (name='%s' resource='%s') — rebuilt as "
-                   "'_saveslot1_id' / 'logical:<Temp>/_saveslot1_id.estore'. Choices "
-                   "made this session would otherwise have gone into a log the save "
-                   "does not reference.",
-                   name ? name : "(nil)", res ? res : "(nil)");
+                   "did not survive (name='%s' resource='%s') — rebuilt %s%s%s for slot "
+                   "%s. Choices made this session would otherwise have gone into a log "
+                   "the save does not reference.",
+                   name ? name : "(nil)", res ? res : "(nil)",
+                   missing_name ? "the name" : "",
+                   missing_name && missing_path ? " and " : "",
+                   missing_path ? "the resource" : "", stem);
         } else {
             l_warn("EVENTLOG: EventLogCreate name is degenerate (name='%s') and "
-                   "lua_pushstring/lua_replace are unavailable — choices this session "
-                   "will not be recorded against the save",
+                   "the Lua API is unavailable — choices this session will not be "
+                   "recorded against the save",
                    name ? name : "(nil)");
         }
-    } else {
-        redirect_logical_user_to_temp(L, 3); /* the backing-resource path arg */
     }
+    redirect_logical_user_to_temp(L, 3); /* the backing-resource path arg */
 
     int ret = SO_CONTINUE(int, g_hook_lua_event_log_create, L);
 #ifdef DEBUG_SOLOADER
@@ -4934,34 +5018,58 @@ static int hook_lua_set_download_completed_cb(void *L) {
  *
  * Only prefs.prop. choice.prop deliberately excluded: it EXISTS (114665 bytes of
  * shipped crowd data) and creating over it would destroy that. */
-static void prefs_create_resource_once(void *L) {
+/* ☠ THE CALLER'S STACK MUST SURVIVE THIS. luaCreate wants index 1 and clears the
+ * whole stack, which is harmless under luaSavePrefs/luaGetPrefsLoaded (no arguments)
+ * but NOT under luaLoad -- and the preference reload below is also triggered from the
+ * luaLoad hook, BEFORE the real luaLoad runs. Clearing L there deleted the resource
+ * name of the first Load() after boot whenever a saved prefs file existed, so that
+ * load silently failed. luaCreate now runs on a scratch coroutine (lua_newthread
+ * shares the globals and registry, so the resource it registers is the same one),
+ * and L is restored to exactly its incoming height. Without lua_newthread it only
+ * runs when the caller's frame is already empty, and otherwise defers to the next
+ * argument-less trigger.
+ *
+ * Returns 1 once the resource has been registered (or registration is disabled or
+ * impossible), 0 if it had to be deferred. */
+static int prefs_create_resource_once(void *L) {
     static int done = 0;
-    if (done || !L || !mcsm_cfg()->prefs_create) return;
-    done = 1;
+    if (done || !mcsm_cfg()->prefs_create) return 1;
+    if (!L) return 0;
 
     typedef int  (*LuaGetTopFn)(void *);
     typedef void (*LuaSetTopFn)(void *, int);
     typedef const char *(*LuaPushStringFn)(void *, const char *);
+    typedef void *(*LuaNewThreadFn)(void *);
     typedef int  (*LuaCFn)(void *);
 
     LuaGetTopFn     gettop = (LuaGetTopFn)so_symbol(&so_mod_gameengine, "lua_gettop");
     LuaSetTopFn     settop = (LuaSetTopFn)so_symbol(&so_mod_gameengine, "lua_settop");
     LuaPushStringFn pushs  = (LuaPushStringFn)so_symbol(&so_mod_gameengine, "lua_pushstring");
+    LuaNewThreadFn  newthr = (LuaNewThreadFn)so_symbol(&so_mod_gameengine, "lua_newthread");
     LuaCFn          create = (LuaCFn)so_symbol(&so_mod_gameengine, "_Z9luaCreateP9lua_State");
     if (!gettop || !settop || !pushs || !create) {
+        done = 1;
         l_warn("PREFSCREATE: lua_gettop/settop/pushstring/luaCreate not all resolved "
                "— cannot register prefs.prop; settings will not persist");
-        return;
+        return 1;
     }
 
     const int before = gettop(L);
-    settop(L, 0);
-    pushs(L, "logical:<Temp>/prefs.prop");
-    (void)create(L);
-    settop(L, 0);
-    l_info("PREFSCREATE: created 'logical:<Temp>/prefs.prop' (stack was %d, cleared "
-           "— luaSavePrefs reads no arguments). If settings now persist, this was the "
-           "missing registration LocateResource needed.", before);
+    void *T = newthr ? newthr(L) : NULL;   /* pushed onto L; popped below */
+    if (!T && before != 0) {
+        if (newthr) settop(L, before);
+        return 0;   /* not safe to clear this frame -- wait for SavePrefs/GetPrefsLoaded */
+    }
+    void *S = T ? T : L;
+    done = 1;
+    settop(S, 0);
+    pushs(S, "logical:<Temp>/prefs.prop");
+    (void)create(S);
+    settop(S, 0);
+    settop(L, before);
+    l_info("PREFSCREATE: created 'logical:<Temp>/prefs.prop' on %s (caller stack of %d "
+           "preserved)", T ? "a scratch coroutine" : "an empty frame", before);
+    return 1;
 }
 
 /* ★★ 2026-08-11 — THE PREFERENCE LOAD RUNS BEFORE THE RESOURCE IT NEEDS EXISTS.
@@ -5021,12 +5129,13 @@ static void prefs_reload_once(void *L) {
         return;
     }
 
-    done = 1;
-
     /* Make the resource exist before asking for it again. This is the same one-shot
      * registration the first SavePrefs used to perform; doing it here simply moves it
-     * ahead of the read instead of behind it. */
-    prefs_create_resource_once(L);
+     * ahead of the read instead of behind it. If it had to be deferred (no scratch
+     * coroutine and a live caller frame), so does the reload -- the next trigger
+     * retries both. */
+    if (!prefs_create_resource_once(L)) return;
+    done = 1;
 
     typedef int (*OpenUserPrefsFn)(void *self);
     OpenUserPrefsFn open_prefs = (OpenUserPrefsFn)so_symbol(&so_mod_gameengine,
