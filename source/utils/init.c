@@ -327,8 +327,16 @@ static long long save_min_size(const char *name);
 
 /* Only an explicit rollback file proves that a missing destination was
  * being replaced. Orphan backups alone could belong to a deleted slot. */
+static int name_has_suffix(const char *name, size_t n, const char *suffix, size_t sn) {
+    return n > sn && strcmp(name + n - sn, suffix) == 0;
+}
+
 static void scan_save_repairs(const char *dir, int migrate) {
     const char suffix[] = ".mcsm-prev";
+    /* utils.c stage_copy's scratch file. It is only ever published by rename, so
+     * one left behind is a mirror/backup copy cut off by a crash or power loss:
+     * never the only copy of anything, and safe to drop before the game starts. */
+    const char scratch[] = ".mcsm-copy";
     DIR *d = opendir(dir);
     if (!d) return;
     struct Pending { struct Pending *next; char name[]; } *list = NULL;
@@ -337,8 +345,8 @@ static void scan_save_repairs(const char *dir, int migrate) {
         size_t n = strlen(e->d_name);
         if (migrate) {
             if (!save_name_is_backed_up(e->d_name)) continue;
-        } else if (n <= sizeof(suffix) - 1 ||
-                   strcmp(e->d_name + n - (sizeof(suffix) - 1), suffix)) continue;
+        } else if (!name_has_suffix(e->d_name, n, suffix, sizeof(suffix) - 1) &&
+                   !name_has_suffix(e->d_name, n, scratch, sizeof(scratch) - 1)) continue;
         struct Pending *item = malloc(sizeof(*item) + n + 1);
         if (!item) { l_warn("SAVEGUARD: incomplete scan of %s", dir); break; }
         memcpy(item->name, e->d_name, n + 1);
@@ -367,6 +375,11 @@ static void scan_save_repairs(const char *dir, int migrate) {
         }
         char prev[512], live[512];
         if ((size_t)snprintf(prev, sizeof(prev), "%s%s", dir, name) >= sizeof(prev)) continue;
+        if (name_has_suffix(name, (size_t)len_name, scratch, sizeof(scratch) - 1)) {
+            if (remove(prev)) l_warn("SAVEGUARD: cannot remove stale %s", prev);
+            else l_info("SAVEGUARD: removed interrupted copy %s", prev);
+            continue;
+        }
         size_t len = strlen(prev) - (sizeof(suffix) - 1);
         memcpy(live, prev, len);
         live[len] = 0;
