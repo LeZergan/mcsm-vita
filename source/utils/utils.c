@@ -228,11 +228,9 @@ bool file_load(const char * path, uint8_t ** buffer, size_t * size) {
         return false;
     }
 
-    if (!file_exists(path)) {
-        l_error("file_load: Specified source path \"%s\" "
-                "does not exist.", path);
-        return false;
-    }
+    *buffer = NULL;
+    *size = 0;
+    if (!path || !*path) return false;
 
 #ifdef USE_SCELIBC_IO
     FILE * f = sceLibcBridge_fopen(path, "rb");
@@ -247,17 +245,15 @@ bool file_load(const char * path, uint8_t ** buffer, size_t * size) {
     }
 
 #ifdef USE_SCELIBC_IO
-    sceLibcBridge_fseek(f, 0, SEEK_END);
-    *size = sceLibcBridge_ftell(f);
-    sceLibcBridge_fseek(f, 0, SEEK_SET);
+    long length = sceLibcBridge_fseek(f, 0, SEEK_END) == 0 ? sceLibcBridge_ftell(f) : -1;
+    int ready = length > 0 && sceLibcBridge_fseek(f, 0, SEEK_SET) == 0;
 #else
-    fseek(f, 0, SEEK_END);
-    *size = ftell(f);
-    fseek(f, 0, SEEK_SET);
+    long length = fseek(f, 0, SEEK_END) == 0 ? ftell(f) : -1;
+    int ready = length > 0 && fseek(f, 0, SEEK_SET) == 0;
 #endif
 
-    if (*size <= 0) {
-        l_error("file_load: The specified source file \"%s\" is empty.", path);
+    if (!ready) {
+        l_error("file_load: empty file or seek failure: %s", path);
     #ifdef USE_SCELIBC_IO
         sceLibcBridge_fclose(f);
     #else
@@ -266,6 +262,7 @@ bool file_load(const char * path, uint8_t ** buffer, size_t * size) {
         return false;
     }
 
+    *size = (size_t)length;
     *buffer = malloc(*size);
 
     if (!*buffer) {
@@ -506,15 +503,13 @@ char * str_sha1sum(const char * str, size_t size) {
     sha1_update(&ctx, (uint8_t *)str, size);
     sha1_final(&ctx, (uint8_t *)sha1);
 
-    char hash[42];
-    memset(hash, 0, sizeof(hash));
-
-    for (int i = 0; i < 20; i++) {
-        char string[4];
-        sprintf(string, "%02X", sha1[i]);
-        strcat(hash, string);
+    static const char hex[] = "0123456789ABCDEF";
+    char *hash = malloc(41);
+    if (!hash) return NULL;
+    for (int i = 0; i < 20; ++i) {
+        hash[2 * i] = hex[sha1[i] >> 4];
+        hash[2 * i + 1] = hex[sha1[i] & 15];
     }
-
-    hash[41] = '\0';
-    return strdup(hash);
+    hash[40] = '\0';
+    return hash;
 }
