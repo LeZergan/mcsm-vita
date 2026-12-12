@@ -66,6 +66,8 @@ int obb_is_fd(int fd) { (void)fd; return 0; }
 typedef struct SaveDataFd {
     int fd;
     int wrote;
+    int error; /* A later successful close must not hide a failed write. */
+    int pref;
 } SaveDataFd;
 
 /* Only writable save descriptors need durability tracking. Paths are
@@ -120,6 +122,33 @@ static int path_is_savedata_bundle(const char *path) {
            path_has_extension(path, ".bundle");
 }
 
+/* Keep the identity of the three mirrored preferences, not a path
+ * buffer for each descriptor. The engine can close them after SavePrefs. */
+static const char *const pref_paths[][2] = {
+    { DATA_PATH "prefs.prop", DATA_PATH "Temp/prefs.prop" },
+    { DATA_PATH "user.prop", DATA_PATH "Temp/user.prop" },
+    { DATA_PATH "game_prefs.prop", DATA_PATH "Temp/game_prefs.prop" }
+};
+
+static int pref_id(const char *path) {
+    for (unsigned i = 0; i < sizeof(pref_paths) / sizeof(pref_paths[0]); ++i)
+        for (unsigned j = 0; j < 2; ++j)
+            if (!strcmp(path, pref_paths[i][j])) return 1 + (int)(i * 2 + j);
+    return 0;
+}
+
+static int mirror_closed_pref(int id) {
+    if (!id) return 0;
+    const char *const *pair = pref_paths[(id - 1) / 2];
+    int side = (id - 1) & 1;
+    if (file_size(pair[side]) <= 0 || !file_copy(pair[side], pair[!side])) {
+        l_error("SAVEIO: could not verify preference mirror for %s", pair[side]);
+        errno = EIO;
+        return -1;
+    }
+    return 0;
+}
+
 /* Callers below hold the lock. */
 static int savedata_find_fd_locked(int fd) {
     for (int i = 0; i < g_savedata_fd_count; ++i) {
@@ -135,10 +164,11 @@ static void savedata_track_fd(const char *path, int fd, int flags, int dirty) {
         return;
     }
 
+    const int pref = pref_id(path);
     savedata_lock();
     const int existing = savedata_find_fd_locked(fd);
     if (existing >= 0) {
-        g_savedata_fds[existing].wrote = dirty;
+        g_savedata_fds[existing] = (SaveDataFd){fd, dirty, 0, pref};
         savedata_unlock();
         l_info("SAVEIO open existing fd=%d flags=0x%X path=%s", fd, flags, path);
         return;
@@ -147,8 +177,7 @@ static void savedata_track_fd(const char *path, int fd, int flags, int dirty) {
     int overflowed = 0;
     if (g_savedata_fd_count < SAVEDATA_FD_MAX) {
         SaveDataFd *slot = &g_savedata_fds[g_savedata_fd_count++];
-        slot->fd = fd;
-        slot->wrote = dirty;
+        *slot = (SaveDataFd){fd, dirty, 0, pref};
     } else if (!g_savedata_overflow_warned) {
         g_savedata_overflow_warned = 1;
         overflowed = 1;
@@ -166,32 +195,30 @@ static void savedata_track_fd(const char *path, int fd, int flags, int dirty) {
     l_info("SAVEIO open fd=%d flags=0x%X path=%s", fd, flags, path);
 }
 
-static int savedata_note_write_fd(int fd, int changed) {
+static int savedata_note_write_fd(int fd, int changed, int err) {
     savedata_lock();
     int idx = savedata_find_fd_locked(fd);
     if (idx >= 0 && changed) g_savedata_fds[idx].wrote = 1;
+    if (idx >= 0 && err && !g_savedata_fds[idx].error) g_savedata_fds[idx].error = err;
     savedata_unlock();
     return idx >= 0;
 }
 
 /* Consume the record before the OS can reuse the descriptor. */
-static int savedata_take_fd(int fd) {
+static SaveDataFd savedata_take_fd(int fd) {
     savedata_lock();
     int idx = savedata_find_fd_locked(fd);
-    int dirty = 0;
+    SaveDataFd result = {0};
     if (idx >= 0) {
-        dirty = g_savedata_fds[idx].wrote;
+        result = g_savedata_fds[idx];
         g_savedata_fds[idx] = g_savedata_fds[--g_savedata_fd_count];
     }
     savedata_unlock();
-    return dirty;
+    return result;
 }
 
 static int sync_save(int fd) {
-    int rc;
-    do { rc = fsync(fd); } while (rc < 0 && errno == EINTR);
-    /* Keep the original close semantics on filesystems without fsync. */
-    if (rc < 0 && (errno == ENOSYS || errno == ENOTSUP)) return 0;
+    int rc = file_sync_save_fd(fd);
     if (rc < 0) {
         int err = errno;
         l_error("SAVEIO fsync failed fd=%d errno=%d", fd, err);
@@ -1196,16 +1223,9 @@ int rename_soloader(const char *oldp, const char *newp) {
     const char *b = remap_android_path(newp, to);
     if (!b) return -1;
     ensure_parent_dirs_for_path(b, 0777);
-    int r = rename(a, b);
-    if (r == 0) {
-        l_debug("rename(%s -> %s) ok", a, b);
-        if (path_is_savedata_bundle(a) || path_is_savedata_bundle(b)) {
-            l_info("SAVEIO rename commit %s -> %s", a, b);
-        }
-    } else {
-        l_warn("rename(%s -> %s) failed errno=%d", a, b, errno);
-    }
-    return r;
+    if (!path_is_savedata_bundle(b)) return rename(a, b);
+    if (file_commit_staged(a, b) != 0) return -1;
+    return mirror_closed_pref(pref_id(b));
 }
 
 int unlink_soloader(const char *path) {
@@ -1276,7 +1296,7 @@ int truncate_soloader(const char *path, off_t length) {
 
 int ftruncate_soloader(int fd, off_t length) {
     int r = ftruncate(fd, length);
-    if (savedata_note_write_fd(fd, r == 0)) {
+    if (savedata_note_write_fd(fd, r == 0, r < 0 ? (errno ? errno : EIO) : 0)) {
         if (r == 0) {
             l_info("SAVEIO ftruncate fd=%d len=%lld", fd, (long long)length);
         } else {
@@ -1361,15 +1381,28 @@ ssize_t read_soloader(int fd, void *buf, size_t count) {
 
 ssize_t write_soloader(int fd, const void *buf, size_t count) {
     if (asset_vfd_is(fd)) { errno = EBADF; return -1; }
-    ssize_t r = write(fd, buf, count);
-    if (savedata_note_write_fd(fd, r > 0)) {
-        if (r >= 0) {
-            l_info("SAVEIO write fd=%d count=%u -> %d", fd, (unsigned)count, (int)r);
-        } else {
-            l_warn("SAVEIO write fd=%d count=%u failed errno=%d", fd, (unsigned)count, errno);
-        }
+    if (!savedata_note_write_fd(fd, 0, 0)) return write(fd, buf, count);
+    if (!count) return 0;
+    if (!buf || count > INT_MAX) {
+        int err = !buf ? EFAULT : EINVAL;
+        savedata_note_write_fd(fd, 0, err);
+        errno = err;
+        return -1;
     }
-    return r;
+    size_t done = 0;
+    while (done < count) {
+        ssize_t n = write(fd, (const uint8_t *)buf + done, count - done);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) {
+            const int err = n < 0 && errno ? errno : EIO;
+            savedata_note_write_fd(fd, done != 0, err);
+            errno = err;
+            return done ? (ssize_t)done : -1;
+        }
+        done += (size_t)n;
+    }
+    savedata_note_write_fd(fd, 1, 0);
+    return (ssize_t)done;
 }
 
 off_t lseek_soloader(int fd, off_t offset, int whence) {
@@ -1438,12 +1471,15 @@ int fclose_soloader(FILE * f) {
 #ifdef DEBUG_SOLOADER
     obb_forget_fd(fd);
 #endif
-    int err = 0;
-    if (fd >= 0 && savedata_take_fd(fd)) {
-        if (fflush(f) != 0 || sync_save(fd) != 0) err = errno ? errno : EIO;
+    SaveDataFd save = savedata_take_fd(fd);
+    int err = save.error;
+    if (save.wrote && !err) {
+        if (ferror(f)) err = EIO;
+        else if (fflush(f) != 0 || sync_save(fd) != 0) err = errno ? errno : EIO;
     }
     int rc = fclose(f);
     if (err) { errno = err; return EOF; }
+    if (rc == 0 && save.wrote && mirror_closed_pref(save.pref)) return EOF;
     return rc;
 #endif
 }
@@ -1456,10 +1492,12 @@ int close_soloader(int fd) {
 #ifdef DEBUG_SOLOADER
     obb_forget_fd(fd);
 #endif
-    int err = 0;
-    if (savedata_take_fd(fd) && sync_save(fd) < 0) err = errno ? errno : EIO;
+    SaveDataFd save = savedata_take_fd(fd);
+    int err = save.error;
+    if (save.wrote && !err && sync_save(fd) < 0) err = errno ? errno : EIO;
     int rc = close(fd);
     if (err) { errno = err; return -1; }
+    if (rc == 0 && save.wrote) return mirror_closed_pref(save.pref);
     return rc;
 }
 
@@ -1528,7 +1566,8 @@ int ioctl_soloader(int fd, int request, ...) {
 }
 
 int fsync_soloader(int fd) {
-    int ret = fsync(fd);
-    l_debug("fsync(%i): %i", fd, ret);
+    if (!savedata_note_write_fd(fd, 0, 0)) return fsync(fd);
+    int ret = sync_save(fd);
+    if (ret < 0) savedata_note_write_fd(fd, 0, errno ? errno : EIO);
     return ret;
 }
