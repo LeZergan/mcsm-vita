@@ -1093,10 +1093,11 @@ void gl_preload() {
         && !file_exists("ur0:/data/external/libshacccg.suprx")) {
         // Create the external dir and copy the compiler module
         sceIoMkdir("ur0:/data/external", 0777);
-        int rc = file_copy("ur0:/data/libshacccg.suprx",
-                           "ur0:/data/external/libshacccg.suprx");
-        l_info("copy libshacccg.suprx -> ur0:/data/external/ -> %d (%s)",
-               rc, rc == 0 ? "OK" : "FAIL");
+        /* file_copy() returns true on success. */
+        const bool copied = file_copy("ur0:/data/libshacccg.suprx",
+                                      "ur0:/data/external/libshacccg.suprx");
+        l_info("copy libshacccg.suprx -> ur0:/data/external/ -> %s",
+               copied ? "OK" : "FAIL");
     } else if (!file_exists("ur0:/data/libshacccg.suprx")
                && !file_exists("ur0:/data/external/libshacccg.suprx")) {
         fatal_error("Error: libshacccg.suprx is not installed. "

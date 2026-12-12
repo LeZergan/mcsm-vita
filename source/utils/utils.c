@@ -71,14 +71,30 @@ static int make_dir_if_missing(const char *path, mode_t mode, int *mkdir_errno) 
 
 /* A newlib descriptor is not a SceUID. Fall back to synchronizing the
  * mount only if newlib has no per-file implementation. Never mask EIO. */
+/* ★ BEST-EFFORT, NEVER A SAVE FAILURE. By the time this runs every write has already
+ * succeeded and (for staged copies) been read back, so a failed sync means only that
+ * durability could not be CONFIRMED -- the data is not known to be bad. main ignored
+ * the result; making it fatal turned any driver that rejects the call (SD2Vita/USB
+ * mounts behind gamesd/YAMT/StorageMgr are the common case on real consoles) into
+ * "every save close fails, every mirror and backup copy fails", which is far worse
+ * than an unconfirmed flush. Fall back to a whole-device sync, report the first
+ * failure once, and let the save stand. */
 int file_sync_save_fd(int fd) {
     int rc;
     do { rc = fsync(fd); } while (rc < 0 && errno == EINTR);
-    if (rc < 0 && (errno == ENOSYS || errno == ENOTSUP)) {
-        if (sceIoSync("ux0:", 0) >= 0) return 0;
-        errno = EIO;
+    if (rc == 0) return 0;
+    const int err = errno;
+    const int dev = sceIoSync("ux0:", 0);
+    if (dev < 0) {
+        static int s_warned = 0;
+        if (!s_warned) {
+            s_warned = 1;
+            l_warn("SAVEIO: fsync(fd=%d) failed errno=%d and sceIoSync(ux0:) returned "
+                   "0x%08X -- saves are written but their flush cannot be confirmed on "
+                   "this storage; continuing", fd, err, (unsigned)dev);
+        }
     }
-    return rc;
+    return 0;
 }
 
 static pthread_mutex_t commit_mutex = PTHREAD_MUTEX_INITIALIZER;
@@ -98,7 +114,8 @@ int file_commit_staged(const char *staged, const char *path) {
     int rc = -1;
     struct stat src, dst;
     if (stat(staged, &src) < 0) goto done;
-    if (!S_ISREG(src.st_mode)) { errno = EINVAL; goto done; }
+    /* Not a staged file (e.g. a save-named directory): plain rename, as before. */
+    if (!S_ISREG(src.st_mode)) { rc = rename(staged, path); goto done; }
     if (stat(path, &dst) < 0) {
         if (errno == ENOENT) rc = rename(staged, path);
         goto done;
@@ -107,15 +124,21 @@ int file_commit_staged(const char *staged, const char *path) {
     /* Keep the same lower bounds as the boot recovery pass. Do not
      * replace an intact save with a partial header or an empty event log. */
     const char *ext = strrchr(path, '.');
+    off_t minimum = ext && !strcasecmp(ext, ".bundle") ? 40 : 1;
     if (ext && (!strcasecmp(ext, ".bundle") || !strcasecmp(ext, ".estore") ||
                 !strcasecmp(ext, ".epage") || !strcasecmp(ext, ".prop"))) {
-        off_t minimum = !strcasecmp(ext, ".bundle") ? 40 : 1;
         if (src.st_size < minimum && dst.st_size >= minimum) {
             errno = EIO;
             goto done;
         }
     }
-    if (file_exists(prev)) { errno = EBUSY; goto done; }
+    /* A rollback left by an earlier failed cleanup or restore would block
+     * every later commit to this name for the rest of the session. Retire
+     * it under the boot pass's rule: only while the live file is intact. */
+    if (file_exists(prev) && (dst.st_size < minimum || remove(prev) != 0)) {
+        errno = EBUSY;
+        goto done;
+    }
     if (rename(path, prev) != 0) goto done;
     rc = rename(staged, path);
     if (rc == 0 && file_size(path) != (long long)src.st_size) {

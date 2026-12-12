@@ -1225,7 +1225,10 @@ int rename_soloader(const char *oldp, const char *newp) {
     ensure_parent_dirs_for_path(b, 0777);
     if (!path_is_savedata_bundle(b)) return rename(a, b);
     if (file_commit_staged(a, b) != 0) return -1;
-    return mirror_closed_pref(pref_id(b));
+    /* The rename has happened. Reporting a mirror failure as a failed rename
+     * invites a caller's remove-and-retry fallback to delete the new file. */
+    (void)mirror_closed_pref(pref_id(b));
+    return 0;
 }
 
 int unlink_soloader(const char *path) {
@@ -1479,7 +1482,8 @@ int fclose_soloader(FILE * f) {
     }
     int rc = fclose(f);
     if (err) { errno = err; return EOF; }
-    if (rc == 0 && save.wrote && mirror_closed_pref(save.pref)) return EOF;
+    /* This stream's data is durable; a mirror failure is logged, not its error. */
+    if (rc == 0 && save.wrote) (void)mirror_closed_pref(save.pref);
     return rc;
 #endif
 }
@@ -1497,7 +1501,8 @@ int close_soloader(int fd) {
     if (save.wrote && !err && sync_save(fd) < 0) err = errno ? errno : EIO;
     int rc = close(fd);
     if (err) { errno = err; return -1; }
-    if (rc == 0 && save.wrote) return mirror_closed_pref(save.pref);
+    /* This descriptor's data is durable; a mirror failure is logged, not its error. */
+    if (rc == 0 && save.wrote) (void)mirror_closed_pref(save.pref);
     return rc;
 }
 
