@@ -1,0 +1,525 @@
+diff --git a/source/patch.c b/source/patch.c
+--- a/source/patch.c
++++ b/source/patch.c
+@@ -18,2 +18,6 @@
+ #include <psp2/kernel/clib.h>
++#include <psp2/appmgr.h>
++#include <dirent.h>
++#include <limits.h>
++#include <strings.h>
+ #include <psp2/io/fcntl.h>
+@@ -2520,4 +2524,3 @@
+     const uintptr_t now = (fn + 0x20) + (uintptr_t)*pool;
+-    l_info("PREFSPATH: GameEngine::SavePrefs now writes '%s' (was 'prefs.prop') — "
+-           "in-game settings persist", (const char *)now);
++    l_info("PREFSPATH: requested path is now '%s' (write still pending)", (const char *)now);
+ }
+@@ -4488,3 +4491,7 @@
+     }
+-    char newpath[256];
++    char newpath[512];
++    if (strlen(suffix) > sizeof(newpath) - sizeof("logical:<Temp>/")) {
++        l_warn("SAVEIO: refusing to truncate a long resource name");
++        return 0;
++    }
+     sceClibSnprintf(newpath, sizeof(newpath), "logical:<Temp>/%s", suffix);
+@@ -4784,13 +4791,41 @@
+  *
+- * This is the belt to that braces: a name that did not survive the preference lookup
+- * is repaired from the save slot, which is knowable without prefs -- slot 1 is what
+- * every path in this port uses, and the file it names is on the card. A degenerate
+- * name is REFUSED rather than bound, because binding it creates a second event log
+- * that silently competes with the real one. */
+-static int event_log_name_is_degenerate(const char *s) {
+-    if (!s || !*s) return 1;
+-    /* The real form is "<slot>_id" — anything shorter than that never carried a slot. */
+-    if (strcmp(s, "_id") == 0) return 1;
+-    if (!strstr(s, "saveslot") && !strstr(s, "saveSlot")) return 1;
+-    return 0;
++ * Recover from either argument. Slot enumeration is only a last resort when
++ * both arguments have lost their slot. Never pick another player's first slot
++ * from an ambiguous directory. */
++static int event_slot_stem(const char *s, const char *suffix, char stem[48]) {
++    if (!s) return 0;
++    const char *slash = strrchr(s, '/');
++    const char *base = slash ? slash + 1 : s;
++    const char *p = base + (*base == '_');
++    if (strncasecmp(p, "saveslot", 8)) return 0;
++    p += 8;
++    if (*p < '0' || *p > '9') return 0;
++    while (*p >= '0' && *p <= '9') ++p;
++    size_t n = (size_t)(p - base);
++    if (n >= 48 || strcasecmp(p, suffix)) return 0;
++    memcpy(stem, base, n);
++    stem[n] = 0;
++    return 1;
++}
++
++static int event_only_slot(char stem[48]) {
++    DIR *d = opendir(DATA_PATH "Temp/");
++    if (!d) return 0;
++    char candidate[48];
++    int found = 0;
++    struct dirent *e;
++    while ((e = readdir(d))) {
++        if (!event_slot_stem(e->d_name, ".bundle", candidate)) continue;
++        const char *slot = candidate + (candidate[0] == '_');
++        if (found && strcasecmp(stem + 1, slot)) {
++            closedir(d);
++            return 0;
++        }
++        if (strlen(slot) + 2 > 48) { closedir(d); return 0; }
++        stem[0] = '_';
++        strcpy(stem + 1, slot);
++        found = 1;
++    }
++    closedir(d);
++    return found;
+ }
+@@ -4809,28 +4844,37 @@
+ 
+-    if (event_log_name_is_degenerate(name) || event_log_name_is_degenerate(res)) {
+-        /* Repair both arguments to the slot the rest of this port already uses, so
+-         * the choices land in the log the save actually references. */
+-        typedef const char *(*LuaPushStringFn3)(void *, const char *);
+-        typedef void (*LuaReplaceFn3)(void *, int);
+-        LuaPushStringFn3 pushs = (LuaPushStringFn3)so_symbol(&so_mod_gameengine, "lua_pushstring");
+-        LuaReplaceFn3    repl  = (LuaReplaceFn3)so_symbol(&so_mod_gameengine, "lua_replace");
+-        if (pushs && repl) {
+-            pushs(L, "_saveslot1_id");            repl(L, 1);
+-            pushs(L, "logical:<Temp>/_saveslot1_id.estore"); repl(L, 3);
+-            l_warn("EVENTLOG: ★ EventLogCreate was given a name the preference lookup "
+-                   "did not survive (name='%s' resource='%s') — rebuilt as "
+-                   "'_saveslot1_id' / 'logical:<Temp>/_saveslot1_id.estore'. Choices "
+-                   "made this session would otherwise have gone into a log the save "
+-                   "does not reference.",
+-                   name ? name : "(nil)", res ? res : "(nil)");
+-        } else {
+-            l_warn("EVENTLOG: EventLogCreate name is degenerate (name='%s') and "
+-                   "lua_pushstring/lua_replace are unavailable — choices this session "
+-                   "will not be recorded against the save",
+-                   name ? name : "(nil)");
+-        }
+-    } else {
+-        redirect_logical_user_to_temp(L, 3); /* the backing-resource path arg */
+-    }
+-
++    char by_name[48], by_path[48];
++    int have_name = event_slot_stem(name, "_id", by_name);
++    int have_path = event_slot_stem(res, "_id.estore", by_path);
++    const char *leaf = res ? strrchr(res, '/') : NULL;
++    leaf = leaf ? leaf + 1 : res;
++    const int missing_name = !name || !*name || !strcmp(name, "_id");
++    const int missing_path = !leaf || !*leaf || !strcmp(leaf, "_id.estore") ||
++                             !strcmp(leaf, ".estore");
++    const char *stem = have_name ? by_name : have_path ? by_path : NULL;
++    if (!stem && missing_name && missing_path && event_only_slot(by_name))
++        stem = by_name;
++    if (stem && (missing_name || missing_path) && g_lua_gettop_fast &&
++        g_lua_gettop_fast(L) >= 3) {
++        typedef const char *(*PushStr)(void *, const char *);
++        typedef void (*Replace)(void *, int);
++        PushStr push = (PushStr)so_symbol(&so_mod_gameengine, "lua_pushstring");
++        Replace replace = (Replace)so_symbol(&so_mod_gameengine, "lua_replace");
++        if (push && replace) {
++            char value[96];
++            if (missing_name) {
++                sceClibSnprintf(value, sizeof(value), "%s_id", stem);
++                push(L, value);
++                replace(L, 1);
++            }
++            if (missing_path) {
++                sceClibSnprintf(value, sizeof(value), "logical:<Temp>/%s_id.estore", stem);
++                push(L, value);
++                replace(L, 3);
++            }
++            l_info("EVENTLOG: reconstructed missing argument for %s", stem);
++        }
++    } else if (missing_name || missing_path) {
++        l_warn("EVENTLOG: cannot identify a unique slot, leaving event binding to engine");
++    }
++    redirect_logical_user_to_temp(L, 3);
+     int ret = SO_CONTINUE(int, g_hook_lua_event_log_create, L);
+@@ -5326,7 +5370,3 @@
+ static so_hook g_hook_lua_is_storage_selected;
+-static so_hook g_hook_lua_save_load_has_available_space;
+-static so_hook g_hook_lua_platform_get_free_disk_space;
+-static so_hook g_hook_lua_storage_device_error_on_removal;
+-static so_hook g_hook_lua_is_save_game_corrupt;
+-static so_hook g_hook_lua_file_is_last_error_corrupt_save_file;
++static so_hook g_hook_lua_platform_get_free_disk_space;
+ static so_hook g_hook_gameengine_get_trial_version;
+@@ -5687,5 +5727,14 @@
+ 
+-static int hook_lua_platform_is_user_space_available(void *L) {
+-    static uint32_t count = 0;
+-    int ret = hook_forced_lua_bool(L, 1, "PlatformIsUserSpaceAvailable", &count);
++/* The data directory is on ux0. Only the Lua integer return value needs
++ * narrowing. Let SaveLoadHasAvailableSpace check the requested amount and
++ * let the engine report removal and corruption errors. */
++static int save_device_bytes(void) {
++    uint64_t total = 0, available = 0;
++    if (sceAppMgrGetDevInfo("ux0:", &total, &available) < 0) return -1;
++    return available > INT_MAX ? INT_MAX : (int)available;
++}
++
++static int hook_lua_platform_is_user_space_available(void *L) {
++    static uint32_t count = 0;
++    int ret = hook_forced_lua_bool(L, save_device_bytes() > 0, "PlatformIsUserSpaceAvailable", &count);
+     return ret >= 0 ? ret : SO_CONTINUE(int, g_hook_lua_platform_is_user_space_available, L);
+@@ -5695,37 +5744,10 @@
+     static uint32_t count = 0;
+-    int ret = hook_forced_lua_bool(L, 1, "IsStorageSelected", &count);
+-    return ret >= 0 ? ret : SO_CONTINUE(int, g_hook_lua_is_storage_selected, L);
+-}
+-
+-static int hook_lua_save_load_has_available_space(void *L) {
+-    static uint32_t count = 0;
+-    int ret = hook_forced_lua_bool(L, 1, "SaveLoadHasAvailableSpace", &count);
+-    return ret >= 0 ? ret : SO_CONTINUE(int, g_hook_lua_save_load_has_available_space, L);
+-}
+-
+-static int hook_lua_platform_get_free_disk_space(void *L) {
+-    MCSM_DIAG_COUNTER(count);
+-    if (count <= 12U || (count & 0x7fU) == 0U) {
+-        l_info("SAVEFIX: PlatformGetFreeDiskSpace -> 536870912 count=%u L=%p", count, L);
+-    }
+-    int ret = lua_push_forced_integer(L, 536870912, "PlatformGetFreeDiskSpace");
+-    return ret >= 0 ? ret : SO_CONTINUE(int, g_hook_lua_platform_get_free_disk_space, L);
+-}
+-
+-static int hook_lua_storage_device_error_on_removal(void *L) {
+-    static uint32_t count = 0;
+-    int ret = hook_forced_lua_bool(L, 0, "StorageDeviceErrorOnRemoval", &count);
+-    return ret >= 0 ? ret : SO_CONTINUE(int, g_hook_lua_storage_device_error_on_removal, L);
+-}
+-
+-static int hook_lua_is_save_game_corrupt(void *L) {
+-    static uint32_t count = 0;
+-    int ret = hook_forced_lua_bool(L, 0, "IsSaveGameCorrupt", &count);
+-    return ret >= 0 ? ret : SO_CONTINUE(int, g_hook_lua_is_save_game_corrupt, L);
+-}
+-
+-static int hook_lua_file_is_last_error_corrupt_save_file(void *L) {
+-    static uint32_t count = 0;
+-    int ret = hook_forced_lua_bool(L, 0, "FileIsLastErrorCorruptSaveFile", &count);
+-    return ret >= 0 ? ret : SO_CONTINUE(int, g_hook_lua_file_is_last_error_corrupt_save_file, L);
++    int ret = hook_forced_lua_bool(L, save_device_bytes() >= 0, "IsStorageSelected", &count);
++    return ret >= 0 ? ret : SO_CONTINUE(int, g_hook_lua_is_storage_selected, L);
++}
++
++static int hook_lua_platform_get_free_disk_space(void *L) {
++    int available = save_device_bytes();
++    int ret = lua_push_forced_integer(L, available < 0 ? 0 : available, "PlatformGetFreeDiskSpace");
++    return ret >= 0 ? ret : SO_CONTINUE(int, g_hook_lua_platform_get_free_disk_space, L);
+ }
+@@ -5758,17 +5780,9 @@
+ static int hook_ttplatform_is_user_space_available(void *self) {
+-    MCSM_DIAG_COUNTER(count);
+-    (void)self;
+-    if (count <= 12U || (count & 0x7fU) == 0U) {
+-        l_info("SAVEFIX: TTPlatform::IsUserSpaceAvailable -> true (#%u)", count);
+-    }
+-    return 1;
+-}
+-
+-static int hook_platform_android_is_user_space_available(void *self) {
+-    MCSM_DIAG_COUNTER(count);
+-    (void)self;
+-    if (count <= 12U || (count & 0x7fU) == 0U) {
+-        l_info("SAVEFIX: Platform_Android::IsUserSpaceAvailable -> true (#%u)", count);
+-    }
+-    return 1;
++    (void)self;
++    return save_device_bytes() > 0;
++}
++
++static int hook_platform_android_is_user_space_available(void *self) {
++    (void)self;
++    return save_device_bytes() > 0;
+ }
+@@ -7232,7 +7246,2 @@
+     (void)hook_symbol_checked(&so_mod_gameengine,
+-                              "_Z28luaSaveLoadHasAvailableSpaceP9lua_State",
+-                              "luaSaveLoadHasAvailableSpace",
+-                              (uintptr_t)&hook_lua_save_load_has_available_space,
+-                              &g_hook_lua_save_load_has_available_space);
+-    (void)hook_symbol_checked(&so_mod_gameengine,
+                               "_Z27luaPlatformGetFreeDiskSpaceP9lua_State",
+@@ -7242,17 +7251,2 @@
+     (void)hook_symbol_checked(&so_mod_gameengine,
+-                              "_Z30luaStorageDeviceErrorOnRemovalP9lua_State",
+-                              "luaStorageDeviceErrorOnRemoval",
+-                              (uintptr_t)&hook_lua_storage_device_error_on_removal,
+-                              &g_hook_lua_storage_device_error_on_removal);
+-    (void)hook_symbol_checked(&so_mod_gameengine,
+-                              "_Z20luaIsSaveGameCorruptP9lua_State",
+-                              "luaIsSaveGameCorrupt",
+-                              (uintptr_t)&hook_lua_is_save_game_corrupt,
+-                              &g_hook_lua_is_save_game_corrupt);
+-    (void)hook_symbol_checked(&so_mod_gameengine,
+-                              "_Z33luaFileIsLastErrorCorruptSaveFileP9lua_State",
+-                              "luaFileIsLastErrorCorruptSaveFile",
+-                              (uintptr_t)&hook_lua_file_is_last_error_corrupt_save_file,
+-                              &g_hook_lua_file_is_last_error_corrupt_save_file);
+-    (void)hook_symbol_checked(&so_mod_gameengine,
+                               "_ZN10GameEngine15GetTrialVersionEv",
+diff --git a/source/reimpl/io.c b/source/reimpl/io.c
+--- a/source/reimpl/io.c
++++ b/source/reimpl/io.c
+@@ -69,14 +69,16 @@
+     int error; /* A later successful close must not hide a failed write. */
+     int pref;
+-} SaveDataFd;
+-
+-/* Only writable save descriptors need durability tracking. Paths are
+- * classified once on open, never retained or copied on close. */
+-#define SAVEDATA_FD_MAX 256
+-
+-static SaveDataFd g_savedata_fds[SAVEDATA_FD_MAX];
+-static int g_savedata_fd_count = 0;
+-static atomic_flag g_savedata_lock = ATOMIC_FLAG_INIT;
+-static int g_savedata_overflow_warned = 0;
++    char *path;
++    off_t start;
++    size_t length;
++    uint32_t hash;
++} SaveDataFd;
++
++/* Only writable saves retain a path, for reopening after close. */
++#define SAVEDATA_FD_MAX 256
++
++static SaveDataFd g_savedata_fds[SAVEDATA_FD_MAX];
++static int g_savedata_fd_count = 0;
++static atomic_flag g_savedata_lock = ATOMIC_FLAG_INIT;
+ 
+ static void savedata_lock(void) {
+@@ -160,47 +162,111 @@
+ }
+ 
+-static void savedata_track_fd(const char *path, int fd, int flags, int dirty) {
+-    if (fd < 0 || !(flags & (O_WRONLY | O_RDWR | O_TRUNC)) || !path_is_savedata_bundle(path)) {
+-        return;
+-    }
+-
+-    const int pref = pref_id(path);
+-    savedata_lock();
+-    const int existing = savedata_find_fd_locked(fd);
+-    if (existing >= 0) {
+-        g_savedata_fds[existing] = (SaveDataFd){fd, dirty, 0, pref};
+-        savedata_unlock();
+-        l_info("SAVEIO open existing fd=%d flags=0x%X path=%s", fd, flags, path);
+-        return;
+-    }
+-
+-    int overflowed = 0;
+-    if (g_savedata_fd_count < SAVEDATA_FD_MAX) {
+-        SaveDataFd *slot = &g_savedata_fds[g_savedata_fd_count++];
+-        *slot = (SaveDataFd){fd, dirty, 0, pref};
+-    } else if (!g_savedata_overflow_warned) {
+-        g_savedata_overflow_warned = 1;
+-        overflowed = 1;
+-    }
+-    savedata_unlock();
+-
+-    if (overflowed) {
+-        /* Never let this be silent again: from here on some save writes close
+-         * without a durability barrier, and that is exactly the shape of "my
+-         * choices survive a few reboots and then vanish". */
+-        l_warn("SAVEIO: save-fd table FULL at %d entries — '%s' will close WITHOUT "
+-               "an fsync. Save writes from here on may not survive a force-quit.",
+-               SAVEDATA_FD_MAX, path);
+-    }
+-    l_info("SAVEIO open fd=%d flags=0x%X path=%s", fd, flags, path);
+-}
+-
+-static int savedata_note_write_fd(int fd, int changed, int err) {
+-    savedata_lock();
+-    int idx = savedata_find_fd_locked(fd);
+-    if (idx >= 0 && changed) g_savedata_fds[idx].wrote = 1;
+-    if (idx >= 0 && err && !g_savedata_fds[idx].error) g_savedata_fds[idx].error = err;
+-    savedata_unlock();
+-    return idx >= 0;
++static int savedata_track_fd(const char *path, int fd, int flags, int dirty) {
++    if (fd < 0 || !(flags & (O_WRONLY | O_RDWR | O_TRUNC)) || !path_is_savedata_bundle(path)) {
++        return 0;
++    }
++
++    SaveDataFd entry = { .fd = fd, .wrote = dirty, .pref = pref_id(path),
++                         .path = strdup(path) };
++    if (!entry.path) { errno = ENOMEM; return -1; }
++    char *old = NULL;
++    savedata_lock();
++    int i = savedata_find_fd_locked(fd);
++    if (i >= 0) old = g_savedata_fds[i].path;
++    else if (g_savedata_fd_count < SAVEDATA_FD_MAX) i = g_savedata_fd_count++;
++    if (i >= 0) g_savedata_fds[i] = entry;
++    savedata_unlock();
++    free(old);
++    if (i < 0) {
++        free(entry.path);
++        l_error("SAVEIO: no verification slot for %s", path);
++        errno = EMFILE;
++        return -1;
++    }
++    return 0;
++}
++
++static int savedata_note_write_fd(int fd, int changed, int err) {
++    savedata_lock();
++    int idx = savedata_find_fd_locked(fd);
++    if (idx >= 0 && changed) {
++        g_savedata_fds[idx].wrote = 1;
++        g_savedata_fds[idx].length = 0; /* truncation or incomplete write */
++    }
++    if (idx >= 0 && err && !g_savedata_fds[idx].error) g_savedata_fds[idx].error = err;
++    savedata_unlock();
++    return idx >= 0;
++}
++
++static uint32_t save_hash(uint32_t hash, const uint8_t *bytes, size_t n) {
++    while (n--) hash = (hash ^ *bytes++) * 16777619u;
++    return hash;
++}
++
++/* Track the contiguous range most recently written. The common sequential
++ * rewrite covers the whole file. A header backfill starts a fresh range,
++ * so legitimate seeks never cause a false checksum mismatch. */
++static void savedata_written(int fd, const void *data, size_t n) {
++    off_t end = lseek(fd, 0, SEEK_CUR);
++    savedata_lock();
++    int i = savedata_find_fd_locked(fd);
++    if (i < 0) { savedata_unlock(); return; }
++    SaveDataFd *s = &g_savedata_fds[i];
++    s->wrote = 1;
++    if (end < 0 || (uint64_t)end < n) {
++        s->length = 0;
++        savedata_unlock();
++        return;
++    }
++    off_t pos = end - (off_t)n;
++    int extend = s->length && (uint64_t)s->start + s->length == (uint64_t)pos;
++    uint32_t hash = extend ? s->hash : 2166136261u;
++    size_t length = extend ? s->length : 0;
++    off_t start = extend ? s->start : pos;
++    savedata_unlock();
++    hash = save_hash(hash, data, n);
++    savedata_lock();
++    i = savedata_find_fd_locked(fd);
++    if (i >= 0) {
++        s = &g_savedata_fds[i];
++        s->hash = hash;
++        s->start = start;
++        s->length = length + n;
++    }
++    savedata_unlock();
++}
++
++/* The directory entry may only show its final size after close. For
++ * buffered stdio, which bypasses write_soloader, verify the complete
++ * extent is readable. Never mirror a failed or mismatched preference. */
++static int savedata_finish(SaveDataFd *s, off_t expected, int err) {
++    if (!s->wrote || !s->path) goto done;
++    if (err) goto done;
++    long long actual = file_size(s->path);
++    if (actual < 0 || (expected >= 0 && actual != expected) ||
++        (s->length && (uint64_t)s->start + s->length > (uint64_t)actual)) {
++        err = EIO;
++        goto done;
++    }
++    FILE *in = fopen(s->path, "rb");
++    if (!in) { err = errno ? errno : EIO; goto done; }
++    if (s->length && s->start && fseeko(in, s->start, SEEK_SET)) err = EIO;
++    uint32_t hash = 2166136261u;
++    long long left = s->length ? (long long)s->length : actual;
++    uint8_t block[2048];
++    while (!err && left > 0) {
++        size_t n = left > (long long)sizeof(block) ? sizeof(block) : (size_t)left;
++        if (fread(block, 1, n, in) != n) { err = EIO; break; }
++        if (s->length) hash = save_hash(hash, block, n);
++        left -= n;
++    }
++    if (ferror(in) || (s->length && hash != s->hash)) err = EIO;
++    if (fclose(in) != 0 && !err) err = EIO;
++    if (!err && mirror_closed_pref(s->pref)) err = errno ? errno : EIO;
++done:
++    if (err && s->path) l_error("SAVEIO: close or readback failed for %s errno=%d", s->path, err);
++    free(s->path);
++    if (err) { errno = err; return -1; }
++    return 0;
+ }
+ 
+@@ -1117,6 +1183,11 @@
+     /* Raw fwrite bypasses write_soloader. Treat writable stdio saves as
+      * dirty so fclose flushes userspace data before the hardware barrier. */
+-    if (ret && (*mode == 'w' || *mode == 'a' || strchr(mode, '+')))
+-        savedata_track_fd(filename, fileno(ret), O_WRONLY, 1);
++    if (ret && (*mode == 'w' || *mode == 'a' || strchr(mode, '+')) &&
++        savedata_track_fd(filename, fileno(ret), O_WRONLY, 1) < 0) {
++        int err = errno;
++        fclose(ret);
++        errno = err;
++        return NULL;
++    }
+ #endif
+ 
+@@ -1175,5 +1246,10 @@
+     obb_track_fd(path, ret);
+ #endif
+-    savedata_track_fd(path, ret, oflag, (oflag & O_TRUNC) != 0);
++    if (savedata_track_fd(path, ret, oflag, (oflag & O_TRUNC) != 0) < 0) {
++        int err = errno;
++        close(ret);
++        errno = err;
++        return -1;
++    }
+     return ret;
+ }
+@@ -1402,5 +1478,5 @@
+         done += (size_t)n;
+     }
+-    savedata_note_write_fd(fd, 1, 0);
++    savedata_written(fd, buf, done);
+     return (ssize_t)done;
+ }
+@@ -1473,13 +1549,14 @@
+ #endif
+     SaveDataFd save = savedata_take_fd(fd);
+-    int err = save.error;
+-    if (save.wrote && !err) {
+-        if (ferror(f)) err = EIO;
+-        else if (fflush(f) != 0 || sync_save(fd) != 0) err = errno ? errno : EIO;
+-    }
+-    int rc = fclose(f);
+-    if (err) { errno = err; return EOF; }
+-    if (rc == 0 && save.wrote && mirror_closed_pref(save.pref)) return EOF;
+-    return rc;
++    if (!save.path) return fclose(f);
++    int err = save.error;
++    if (save.wrote && !err) {
++        if (ferror(f)) err = EIO;
++        else if (fflush(f) != 0 || sync_save(fd) != 0) err = errno ? errno : EIO;
++    }
++    off_t expected = save.wrote && !err ? lseek(fd, 0, SEEK_END) : -1;
++    save.length = 0; /* fdopen can mix descriptor and buffered writes. */
++    if (fclose(f) && !err) err = errno ? errno : EIO;
++    return savedata_finish(&save, expected, err) ? EOF : 0;
+ #endif
+ }
+@@ -1494,10 +1571,10 @@
+ #endif
+     SaveDataFd save = savedata_take_fd(fd);
+-    int err = save.error;
+-    if (save.wrote && !err && sync_save(fd) < 0) err = errno ? errno : EIO;
+-    int rc = close(fd);
+-    if (err) { errno = err; return -1; }
+-    if (rc == 0 && save.wrote) return mirror_closed_pref(save.pref);
+-    return rc;
++    if (!save.path) return close(fd);
++    int err = save.error;
++    if (save.wrote && !err && sync_save(fd) < 0) err = errno ? errno : EIO;
++    off_t expected = save.wrote && !err ? lseek(fd, 0, SEEK_END) : -1;
++    if (close(fd) && !err) err = errno ? errno : EIO;
++    return savedata_finish(&save, expected, err);
+ }
+ 
