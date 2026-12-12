@@ -677,7 +677,15 @@ so_default_dynlib default_dynlib[] = {
 #undef EGLFN
 
 
-        // OpenGL
+        // In a fast vitaGL build these wrappers just forward their parameters.
+        // Bind the real entry points once. Keep diagnostics and PVR dispatch
+        // intact, as well as all stateful texture, uniform and program wrappers.
+#if !defined(USE_PVR_PSP2) && !defined(DEBUG_SOLOADER) && \
+    (!defined(MCSM_FAST_FINAL_RUNTIME) || MCSM_FAST_FINAL_RUNTIME)
+#define DRAW_ENTRY(api, native) { #api, (uintptr_t)&native }
+#else
+#define DRAW_ENTRY(api, native) { #api, (uintptr_t)&api##_soloader }
+#endif
         { "glActiveTexture", (uintptr_t)&glActiveTexture_soloader },
         { "glAlphaFunc", (uintptr_t)&glAlphaFunc },
         { "glAlphaFuncx", (uintptr_t)&glAlphaFuncx },
@@ -734,19 +742,19 @@ so_default_dynlib default_dynlib[] = {
         { "glDeleteSync", (uintptr_t)&glDeleteSync_soloader },
         { "glDeleteTextures", (uintptr_t)&glDeleteTextures_soloader },
         { "glDeleteVertexArrays", (uintptr_t)&glDeleteVertexArrays },
-        { "glDeleteVertexArraysOES", (uintptr_t)&glDeleteVertexArraysOES_soloader },
+        DRAW_ENTRY(glDeleteVertexArraysOES, glDeleteVertexArrays),
         { "glDepthFunc", (uintptr_t)&glDepthFunc },
         { "glDepthMask", (uintptr_t)&glDepthMask },
         { "glDepthRangef", (uintptr_t)&glDepthRangef },
         { "glDepthRangex", (uintptr_t)&glDepthRangex },
         { "glDetachShader", (uintptr_t)&glDetachShader },
-        { "glDisable", (uintptr_t)&glDisable_soloader },
+        DRAW_ENTRY(glDisable, glDisable),
         { "glDisableClientState", (uintptr_t)&glDisableClientState },
         { "glDisableVertexAttribArray", (uintptr_t)&glDisableVertexAttribArray },
-        { "glDrawArrays", (uintptr_t)&glDrawArrays_soloader },
-        { "glDrawElements", (uintptr_t)&glDrawElements_soloader },
+        DRAW_ENTRY(glDrawArrays, glDrawArrays),
+        DRAW_ENTRY(glDrawElements, glDrawElements),
         { "glDrawElementsInstanced", (uintptr_t)&glDrawElementsInstanced },
-        { "glDrawElementsInstancedEXT", (uintptr_t)&glDrawElementsInstancedEXT_soloader },
+        DRAW_ENTRY(glDrawElementsInstancedEXT, glDrawElementsInstanced),
         { "glDrawTexfOES", (uintptr_t)&ret0 },
         { "glDrawTexfvOES", (uintptr_t)&ret0 },
         { "glDrawTexiOES", (uintptr_t)&ret0 },
@@ -757,7 +765,7 @@ so_default_dynlib default_dynlib[] = {
         { "glDrawTexxvOES", (uintptr_t)&ret0 },
         { "glEGLImageTargetRenderbufferStorageOES", (uintptr_t)&ret0 },
         { "glEGLImageTargetTexture2DOES", (uintptr_t)&ret0 },
-        { "glEnable", (uintptr_t)&glEnable_soloader },
+        DRAW_ENTRY(glEnable, glEnable),
         { "glEnableClientState", (uintptr_t)&glEnableClientState },
         { "glEnableVertexAttribArray", (uintptr_t)&glEnableVertexAttribArray },
         { "glFenceSync", (uintptr_t)&glFenceSync_soloader },
@@ -783,7 +791,7 @@ so_default_dynlib default_dynlib[] = {
         { "glGenRenderbuffersOES", (uintptr_t)&glGenRenderbuffers },
         { "glGenTextures", (uintptr_t)&glGenTextures },
         { "glGenVertexArrays", (uintptr_t)&glGenVertexArrays },
-        { "glGenVertexArraysOES", (uintptr_t)&glGenVertexArraysOES_soloader },
+        DRAW_ENTRY(glGenVertexArraysOES, glGenVertexArrays),
         { "glGetActiveAttrib", (uintptr_t)&glGetActiveAttrib },
         { "glGetActiveUniform", (uintptr_t)&glGetActiveUniform },
         { "glGetAttribLocation", (uintptr_t)&glGetAttribLocation },
@@ -885,7 +893,7 @@ so_default_dynlib default_dynlib[] = {
         { "glSampleCoveragex", (uintptr_t)&ret0 },
         { "glScalef", (uintptr_t)&glScalef },
         { "glScalex", (uintptr_t)&glScalex },
-        { "glScissor", (uintptr_t)&glScissor_soloader },
+        DRAW_ENTRY(glScissor, glScissor),
         { "glShadeModel", (uintptr_t)&glShadeModel },
         { "glShaderBinary", (uintptr_t)&ret0 },
         { "glShaderSource", (uintptr_t)&glShaderSource_soloader },
@@ -944,16 +952,17 @@ so_default_dynlib default_dynlib[] = {
         { "glUseProgram", (uintptr_t)&glUseProgram_soloader },
         { "glValidateProgram", (uintptr_t)&glValidateProgram },
         { "glVertexAttribDivisor", (uintptr_t)&glVertexAttribDivisor },
-        { "glVertexAttribDivisorEXT", (uintptr_t)&glVertexAttribDivisorEXT_soloader },
+        DRAW_ENTRY(glVertexAttribDivisorEXT, glVertexAttribDivisor),
         { "glVertexAttrib4f", (uintptr_t)&glVertexAttrib4f },
         { "glVertexAttrib4fv", (uintptr_t)&glVertexAttrib4fv },
-        { "glVertexAttribPointer", (uintptr_t)&glVertexAttribPointer_soloader },
+        DRAW_ENTRY(glVertexAttribPointer, glVertexAttribPointer),
         { "glVertexPointer", (uintptr_t)&glVertexPointer },
-        { "glViewport", (uintptr_t)&glViewport_soloader },
+        DRAW_ENTRY(glViewport, glViewport),
         { "glWaitSync", (uintptr_t)&glWaitSync_soloader },
         { "glBindVertexArray", (uintptr_t)&glBindVertexArray },
-        { "glBindVertexArrayOES", (uintptr_t)&glBindVertexArrayOES_soloader },
+        DRAW_ENTRY(glBindVertexArrayOES, glBindVertexArray),
         { "glWeightPointerOES", (uintptr_t)&ret0 },
+#undef DRAW_ENTRY
 
 
         // OpenSL ES. FMOD can resolve these through direct imports, an
