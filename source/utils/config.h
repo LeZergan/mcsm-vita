@@ -231,23 +231,14 @@ typedef struct {
                                * (the default, as before) (was anim_nonskel.txt).  */
     int  audio_rate;          /* FMOD output sample rate, 0 = engine default
                                * (was audio_rate.txt).                             */
-    int  anim_dt_repair;      /* ★ 2026-08-06 — DEFAULT 0: THE ENGINE OWNS ITS OWN
-                               * ANIMATION CLOCKS AND THE LOADER DOES NOT TOUCH THEM.
-                               *
-                               * 0 = Metrics::NewFrame is not hooked at all and no
-                               *     loader code writes mFrameTime / mActualFrameTime
-                               *     / mTotalTime. This is the least-interference
-                               *     configuration and the one to judge animation on.
-                               * 1 = install the NewFrame hook and repair the engine's
-                               *     0.1s frame-delta clamp on hitch frames.
-                               *
-                               * The clamp is real (verified by disassembly at
-                               * 0xc71e38 and seen in device logs as
-                               * engine=0.100000/2.585000), but repairing it means
-                               * writing the engine's own timing state from a hook
-                               * every frame, and that has not been shown to make
-                               * animation better on a real device. Off unless a
-                               * measurement says otherwise.                        */
+    int  anim_dt_repair;      /* DEFAULT 1. 1 = hook Metrics::NewFrame and correct
+                               * the engine's frame deltas on hitch frames (restore
+                               * the safe delta the 0.1s clamp cut, up to 0.25s)
+                               * and load frames (stop the actual delta jumping
+                               * seconds ahead); normal frames are never written.
+                               * 0 = Metrics::NewFrame is not hooked and no loader
+                               * code writes mFrameTime / mActualFrameTime /
+                               * mTotalTime. See anim_repair_frame_deltas().       */
     int  prefs_path_patch;    /* ☠ DISPROVED, DEFAULT 0. Rewrites the filename literal
                                * GameEngine::SavePrefs builds. It applies, and settings
                                * still do not persist: the save bails at

@@ -66,6 +66,21 @@ release says otherwise.
   poll, so a missed release cannot leave a button stuck. Slow touch drags are kept,
   and the first touch point is never replaced.
 
+### Animation
+
+- **Lip sync no longer falls behind the voice after a stutter.** The engine keeps
+  two frame clocks: a safe one, capped at 0.1 s, for body animation, and the real
+  elapsed time, which facial and audio-synced animation uses to catch up after a
+  slow frame. The 1.11 correction overwrote the real one with the capped value
+  on every frame slower than 0.1 s, so each stutter left mouths a little further
+  behind the dialogue. It also could not undo the cap, which was its purpose, and
+  on an ordinary frame it replaced any delta the engine chose itself (a pause or
+  a time scale) with raw elapsed time. Now ordinary frames are left alone. A frame
+  between 0.1 s and 0.5 s gets the body clock restored to the real time, up to
+  0.25 s, as 1.10 did. After a load longer than 0.5 s, the facial and audio clock
+  no longer jumps several seconds ahead. `anim_dt_repair = off` in `graphics.txt`
+  still turns all of this off. Not yet confirmed on a device.
+
 ### Graphics
 
 - **Shader constant arrays keep every element after a busy load.** The engine
@@ -215,7 +230,12 @@ whether the change did what it should.
    name the game gave it, or as `pthread` if it never named itself. If loading or streaming got
    slower than in 1.11, a background thread was lowered too far; say which
    thread names appear.
-9. **Choices across a restart (issue #12).** Finish an episode, close the game
+9. **Animation timing.** In a heavy dialogue scene, watch mouths against the
+   voice through a few stutters; they should stay together. The log shows
+   `ANIM: hitch[newframe]` for each slow frame that was corrected and
+   `ANIM: load[newframe]` once after each load. Compare with
+   `anim_dt_repair = off` if anything looks worse.
+10. **Choices across a restart (issue #12).** Finish an episode, close the game
    from the LiveArea, start it again and continue into the next episode. Its
    opening should match your earlier choices (Petra, not Gabriel, at the start
    of Episode 3 if you saved Petra). The log should show `PREFSCREATE: created

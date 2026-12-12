@@ -1376,217 +1376,109 @@ static void metrics_diag_tick(uint32_t loop_count, const char *phase) {
 #endif
 }
 
-static int playback_dt_is_usable(float value);
+/* ANIMATION DELTA REPAIR --------------------------------------------------
+ *
+ * Metrics::NewFrame (disassembled 2026-08-06 at 0x00c71d58) produces two clocks
+ * every frame:
+ *     mFrameTime        = elapsed - mMinFrameTime, then clamped:
+ *                         if (> 5.0f) = <const>;  if (> 0.1f) = 0.1f  (0x3dcccccd)
+ *     mActualFrameTime  = the true elapsed time, unclamped
+ * and playback controllers choose between them per controller: ordinary body
+ * animation runs on the safe delta, while facial and audio-synced controllers
+ * use the actual delta so they catch up with the voice track after a hitch (see
+ * hook_playback_controller_update). mMinFrameTime is BSS nothing here writes, so
+ * on a normal frame both clocks already equal real elapsed time.
+ *
+ * ☠ 2026-12-12 — WHAT THE PREVIOUS GOVERNOR GOT WRONG. It measured its own wall
+ * clock and wrote that value into BOTH clocks on every frame where it differed
+ * from the engine's by more than 0.5ms, with a 0.1s ceiling:
+ *   - on a hitch the ceiling equalled the engine's own clamp, so the safe delta
+ *     could never be restored -- the one thing it existed to do -- while the
+ *     ACTUAL delta was cut from, say, 0.3s down to 0.1s. That threw away exactly
+ *     the time facial/audio controllers need to catch up: every stutter left the
+ *     lips a little further behind the voice. "Animations play at slightly
+ *     different times" is that, accumulated over a scene.
+ *   - on an ordinary frame it replaced any delta the engine chose on purpose
+ *     (a time scale, a zero delta while paused, a min-frame-time) with raw
+ *     elapsed time, and floored a zero delta at 1/240s.
+ *
+ * Now there are three cases, decided from the engine's own two clocks:
+ *   NORMAL  the engine did not clamp: nothing is written.
+ *   HITCH   actual in (0.1s, 0.5s] and the safe delta sits on the 0.1s clamp:
+ *           the safe delta is restored to the real time, up to 0.25s -- what 1.10
+ *           did for hitches, the build animation was reported best on. The actual
+ *           delta is left alone.
+ *   LOAD    actual over 0.5s: the engine was blocked, and so was everything that
+ *           would have run during it, so there is nothing to catch up to. The
+ *           actual delta is lowered to the safe one, so facial/audio controllers
+ *           do not jump seconds ahead on the first frame after a scene load. The
+ *           safe delta is the engine's own value (1.11 behaviour: no 0.25s lurch).
+ * mTotalTime is kept consistent with any change to the safe delta. */
+#define ANIM_ENGINE_CLAMP_SECONDS 0.1f
+#define ANIM_HITCH_MAX_SECONDS    0.25f
+#define ANIM_LOAD_SECONDS         0.5f
 
-/* ANIMATION DELTA GOVERNOR ------------------------------------------------
- *
- * Metrics::NewFrame (disassembled 2026-08-06 at 0x00c71d58) computes
- *     frameTime = elapsed - Metrics::mMinFrameTime
- * and then hard-clamps it:
- *     if (frameTime > 5.0f)  frameTime = <const>
- *     if (frameTime > 0.1f)  frameTime = 0.1f      <-- 0x3dcccccd at 0xc7212c
- *
- * mMinFrameTime is BSS and nothing on this platform writes it, so the
- * subtraction is a no-op and the engine's delta is true elapsed -- RIGHT UP TO
- * THE 0.1s CLAMP. Below 10fps (heavy crowd scenes, and every scene-load hitch)
- * the engine advances animation by at most 100ms per frame while real time and
- * the FMOD audio clock advance by more. That is slow-motion animation that
- * drifts behind dialogue, and it gets worse the heavier the scene -- which is
- * exactly the "animations play at the wrong speed" and "facial animation breaks
- * in high-load scenes" reports.
- *
- * 1.10 removed this governor and left Metrics::NewFrame native. The intent was
- * right -- the engine keeps a safe delta and a real delta and controllers pick
- * between them, so flattening both is lossy -- but the 0.1s clamp means native
- * is not correct either.
- *
- * So: widen the ceiling to 0.25s instead of removing the correction. Normal
- * frames are untouched (the engine's own value is already true elapsed and well
- * under the clamp, so the >0.5ms guard below simply never fires). Only frames
- * the engine would have clamped get repaired, and genuine multi-second stalls
- * still clamp so a scene load cannot fling the pose across the room. */
-#define ANIM_DT_MIN_SECONDS   (1.0f / 240.0f)
-/* ★ 2026-08-11 — 0.25s -> 0.1s. The ceiling only ever applies to a frame the engine
- * ALREADY clamped at 0.1s (Metrics::NewFrame's own limit, device-confirmed), so any
- * ceiling above that is pure overshoot: it hands animation MORE time than the engine
- * believes passed, on exactly the frames that are already the roughest. Matching the
- * engine's clamp means the repair can restore a truncated hitch and can never
- * manufacture motion beyond it. */
-#define ANIM_DT_MAX_SECONDS   (1.0f / 10.0f)
-#define ANIM_STALL_RESET_US   500000ULL
-
-static float clamp_animation_dt(float value) {
-    if (!float_bits_finite(value) || value <= 0.0f) {
-        return ANIM_DT_MIN_SECONDS;
-    }
-    if (value < ANIM_DT_MIN_SECONDS) {
-        return ANIM_DT_MIN_SECONDS;
-    }
-    if (value > ANIM_DT_MAX_SECONDS) {
-        return ANIM_DT_MAX_SECONDS;
-    }
-    return value;
+static int anim_safe_dt_is_clamped(float ft) {
+    /* The clamp stores the literal 0.1f; allow for nothing else but float noise. */
+    return float_bits_finite(ft) && ft >= 0.0999f && ft <= 0.1001f;
 }
 
-static float abs_float_delta(float a, float b) {
-    return (a >= b) ? (a - b) : (b - a);
-}
-
-static float g_anim_governed_dt = ANIM_DT_MIN_SECONDS;
-static uint64_t g_anim_governor_last_us = 0;
-static int g_anim_governor_initialized = 0;
-
-static float animation_governor_update(float engine_frame_time,
-                                       float engine_actual_frame_time,
-                                       const char *phase,
-                                       uint32_t count) {
-    const uint64_t now = sceKernelGetSystemTimeWide();
-    float target = ANIM_DT_MIN_SECONDS;
-    uint64_t elapsed_us = 0;
-
-    if (g_anim_governor_last_us != 0ULL && now >= g_anim_governor_last_us) {
-        elapsed_us = now - g_anim_governor_last_us;
-    }
-    g_anim_governor_last_us = now;
-
-    if (elapsed_us >= 4000ULL && elapsed_us <= ANIM_STALL_RESET_US) {
-        target = clamp_animation_dt((float)elapsed_us / 1000000.0f);
-    } else if (elapsed_us > ANIM_STALL_RESET_US) {
-        /* ★ 2026-08-11 — A LOAD IS A PAUSE, NOT LOST TIME. THIS IS THE LURCH.
-         *
-         * This used to force ANIM_DT_MAX (0.25s) after any stall over half a second,
-         * on the reasoning that dropping the pause entirely is what put mouths behind
-         * the soundtrack. That reasoning conflates two different events:
-         *
-         *   - a HITCH (100-500ms): the game kept running, audio kept playing, and the
-         *     engine's own 0.1s clamp threw away the difference. Real time genuinely
-         *     elapsed and animation must catch up. The branch above does exactly that.
-         *   - a LOAD (multi-second): the whole engine was blocked. Audio is blocked
-         *     with it -- there is no soundtrack running ahead to catch up TO. Feeding
-         *     0.25s here does not fix a desync, it invents a quarter-second of motion
-         *     nobody asked for, applied to every animated object at once, on the first
-         *     frame after every scene transition. That single frame is the visible
-         *     lurch, and it is why this whole repair was switched off as "breaks
-         *     gameplay animation" rather than being narrowed to the case it fixes.
-         *
-         * Advance by nothing across a load: hand back the engine's own value so this
-         * frame is a no-op and the pose resumes exactly where it paused. */
-        if (playback_dt_is_usable(engine_frame_time)) {
-            target = clamp_animation_dt(engine_frame_time);
-        } else {
-            target = ANIM_DT_MIN_SECONDS;
-        }
-    } else if (playback_dt_is_usable(engine_frame_time)) {
-        target = clamp_animation_dt(engine_frame_time);
-    } else if (playback_dt_is_usable(engine_actual_frame_time)) {
-        target = clamp_animation_dt(engine_actual_frame_time);
-    }
-
-    /* Animation and audio must see the same wall-clock cadence, so no EMA here:
-     * smoothing intentionally lags variable-rate scenes by a frame or more. */
-    g_anim_governed_dt = target;
-    g_anim_governor_initialized = 1;
-
-    if (count <= 16U ||
-        elapsed_us > ANIM_STALL_RESET_US ||
-        (abs_float_delta(engine_frame_time, g_anim_governed_dt) > 0.020f) ||
-        (count % 512U) == 0U) {
-        l_info("ANIM: dt governor[%s] count=%u elapsed=%lluus engine=%.6f/%.6f target=%.6f out=%.6f",
-               phase ? phase : "?",
-               count,
-               (unsigned long long)elapsed_us,
-               engine_frame_time,
-               engine_actual_frame_time,
-               target,
-               g_anim_governed_dt);
-    }
-
-    return g_anim_governed_dt;
-}
-
-static float animation_governor_current_or_repair(float frame_time,
-                                                  float actual_frame_time) {
-    if (g_anim_governor_initialized) {
-        return clamp_animation_dt(g_anim_governed_dt);
-    }
-    if (playback_dt_is_usable(frame_time)) {
-        return clamp_animation_dt(frame_time);
-    }
-    if (playback_dt_is_usable(actual_frame_time)) {
-        return clamp_animation_dt(actual_frame_time);
-    }
-    return ANIM_DT_MIN_SECONDS;
-}
-
-static void metrics_force_animation_dt(float dt, const char *phase, uint32_t count) {
+static void anim_repair_frame_deltas(const char *phase, uint32_t count) {
     if (!g_boot_scene_active || !g_metrics_diag.initialized) {
         return;
     }
+    float *const ft_p = g_metrics_diag.frame_time;
+    float *const aft_p = g_metrics_diag.actual_frame_time;
+    if (!ft_p || !aft_p) {
+        return;
+    }
+    const float ft = *ft_p;
+    const float aft = *aft_p;
+    if (!float_bits_finite(ft) || !float_bits_finite(aft) || ft < 0.0f) {
+        return;   /* garbage is metrics_diag_tick()'s job, not a timing decision */
+    }
 
-    const float fixed_dt = clamp_animation_dt(dt);
-    const float old_ft = g_metrics_diag.frame_time ? *g_metrics_diag.frame_time : fixed_dt;
-    const float old_aft = g_metrics_diag.actual_frame_time ? *g_metrics_diag.actual_frame_time : fixed_dt;
+    float new_ft = ft;
+    float new_aft = aft;
+    const char *kind;
+    if (aft > ANIM_LOAD_SECONDS) {
+        if (ft >= aft) {
+            return;
+        }
+        new_aft = ft;
+        kind = "load";
+    } else if (aft > ANIM_ENGINE_CLAMP_SECONDS + 0.0005f && anim_safe_dt_is_clamped(ft)) {
+        new_ft = aft < ANIM_HITCH_MAX_SECONDS ? aft : ANIM_HITCH_MAX_SECONDS;
+        kind = "hitch";
+    } else {
+        return;   /* NORMAL: the engine's clocks are right as they are */
+    }
+
     const float old_total = g_metrics_diag.total_time ? *g_metrics_diag.total_time : 0.0f;
-    int changed = 0;
-
-    /* Only correct a delta the engine actually got wrong. On a normal frame the
-     * engine's value already IS the elapsed time, both of these differ by well
-     * under half a millisecond, and this whole function is a no-op -- which is
-     * what preserves the engine's own safe/actual distinction in the common
-     * case and limits the rewrite to frames the 0.1s clamp truncated. */
-    if (g_metrics_diag.frame_time && abs_float_delta(*g_metrics_diag.frame_time, fixed_dt) > 0.0005f) {
-        *g_metrics_diag.frame_time = fixed_dt;
-        changed = 1;
+    if (new_ft != ft) {
+        *ft_p = new_ft;
+        /* NewFrame already folded ft into mTotalTime; move it by the same amount. */
+        if (g_metrics_diag.total_time && *g_metrics_diag.total_time >= ft) {
+            *g_metrics_diag.total_time += new_ft - ft;
+        }
     }
-    /* ★ 2026-08-06 — WRITE BOTH, EXACTLY AS SHIPPED IN v1.10.
-     *
-     * I split these for a while. Metrics::NewFrame produces two clocks on
-     * purpose -- mFrameTime is the safe delta it clamps at 0.1s, mActualFrameTime
-     * is the real wall-clock delta -- so repairing only the clamped one is the
-     * theoretically correct shape, and the log after a 2.6s load looked wrong
-     * doing otherwise (aft 2.585000 -> 0.250000, discarding catch-up information
-     * the engine had computed correctly).
-     *
-     * The device disagreed. Animation was reported clearly worse with the split,
-     * and worse again with the whole repair disabled, measured against a v1.10
-     * baseline that wrote BOTH. The report wins: restored to what shipped.
-     *
-     * Do not re-split this without a device run showing the split is actually
-     * better. The argument above is exactly as convincing as it was the first
-     * time, and it was wrong. */
-    if (g_metrics_diag.actual_frame_time &&
-        abs_float_delta(*g_metrics_diag.actual_frame_time, fixed_dt) > 0.0005f) {
-        *g_metrics_diag.actual_frame_time = fixed_dt;
-        changed = 1;
-    }
-    /* averageFrameTime, fixedTimeStep and delay have separate engine meanings;
-     * flattening them to one value destabilizes pacing and simulation. */
-    if (g_metrics_diag.total_time &&
-        playback_dt_is_usable(old_ft) &&
-        old_ft <= 1.0f &&
-        *g_metrics_diag.total_time >= old_ft) {
-        /* Metrics::NewFrame already folded old_ft into mTotalTime. Apply the
-         * difference in both directions so the clock the engine reports stays
-         * consistent with the deltas we just handed it. */
-        *g_metrics_diag.total_time += (fixed_dt - old_ft);
-        changed = 1;
+    if (new_aft != aft) {
+        *aft_p = new_aft;
     }
 
-    if (changed &&
-        (count <= 32U ||
-         old_ft > ANIM_DT_MAX_SECONDS ||
-         old_aft > ANIM_DT_MAX_SECONDS ||
-         (count % 512U) == 0U)) {
-        l_info("ANIM: metrics fixed[%s] count=%u ft %.6f->%.6f aft %.6f->%.6f total %.3f->%.3f",
-               phase ? phase : "?",
-               count,
-               old_ft,
-               g_metrics_diag.frame_time ? *g_metrics_diag.frame_time : fixed_dt,
-               old_aft,
-               g_metrics_diag.actual_frame_time ? *g_metrics_diag.actual_frame_time : fixed_dt,
-               old_total,
+#ifdef DEBUG_SOLOADER
+    static uint32_t s_logged = 0;
+    if (s_logged++ < 48U || (s_logged & 0xFFU) == 0U) {
+        l_info("ANIM: %s[%s] frame=%u ft %.4f->%.4f aft %.4f->%.4f total %.3f->%.3f",
+               kind, phase ? phase : "?", count, ft, new_ft, aft, new_aft, old_total,
                g_metrics_diag.total_time ? *g_metrics_diag.total_time : old_total);
     }
+#else
+    (void)kind;
+    (void)phase;
+    (void)count;
+    (void)old_total;
+#endif
 }
 
 static int return_address_in_symbol(void *retaddr, uintptr_t symbol_addr, size_t symbol_size) {
@@ -2832,13 +2724,10 @@ static void hook_metrics_new_frame(uint32_t min_frame_time_bits) {
     }
 
     /* Runs AFTER the real NewFrame has written mFrameTime/mActualFrameTime and
-     * BEFORE the rest of the loop consumes them -- the only point where the 0.1s
-     * clamp can still be repaired for the frame it applies to. On frames the
-     * engine timed correctly this is a no-op (see metrics_force_animation_dt). */
-    const float engine_ft = g_metrics_diag.frame_time ? *g_metrics_diag.frame_time : 0.0f;
-    const float engine_aft = g_metrics_diag.actual_frame_time ? *g_metrics_diag.actual_frame_time : 0.0f;
-    const float fixed_dt = animation_governor_update(engine_ft, engine_aft, "newframe", count);
-    metrics_force_animation_dt(fixed_dt, "newframe", count);
+     * BEFORE the rest of the loop consumes them -- the only point where a delta can
+     * be corrected for the frame it applies to. A no-op on every normal frame (see
+     * anim_repair_frame_deltas). */
+    anim_repair_frame_deltas("newframe", count);
 
     metrics_diag_tick(count, "newframe");
 }
@@ -2885,18 +2774,10 @@ static void hook_gameengine_loop(void) {
     force_application_active("loop-post");
     force_native_render_dimensions("loop-post");
     metrics_diag_tick(count, "post");
-    /* Only when the repair is explicitly enabled. With anim_dt_repair = 0 the
-     * loader must not write the engine's timing state from here either -- leaving
-     * this call unguarded would have kept rewriting mFrameTime every frame while
-     * the log claimed NewFrame was left native. */
-    if (mcsm_cfg()->anim_dt_repair) {
-        metrics_force_animation_dt(
-            animation_governor_current_or_repair(
-                g_metrics_diag.frame_time ? *g_metrics_diag.frame_time : 0.0f,
-                g_metrics_diag.actual_frame_time ? *g_metrics_diag.actual_frame_time : 0.0f),
-            "loop-post",
-            count);
-    }
+    /* No timing write here. This used to re-apply the governor's delta after the
+     * loop, which overwrote anything the engine itself set during the frame (a
+     * pause, a time scale). The NewFrame hook is the only place deltas are
+     * corrected, and only on hitch and load frames. */
     /* The render presenter is the only frame-rate gate. Sleeping the simulation
      * here as well stacked two independent caps; a small vblank miss at 30 FPS
      * became a 3-vblank/20 FPS frame and starved animation preparation. */
@@ -3098,10 +2979,6 @@ static void hook_gamerender_render_scene(void *scene_ctx, const void *params) {
     } else {
         SO_CONTINUE_VOID(g_hook_gamerender_render_scene, scene_ctx, params);
     }
-}
-
-static int playback_dt_is_usable(float value) {
-    return float_bits_finite(value) && value > 0.0001f && value < 1.0f;
 }
 
 static void hook_playback_controller_update(uint32_t frame_time_bits,
@@ -4081,19 +3958,12 @@ static void patch_engine_diag_hooks(void) {
     patch_resource_default_location();
     patch_saveprefs_path();
 
-    /* ★ OFF BY DEFAULT — THE ENGINE OWNS ITS ANIMATION CLOCKS.
-     *
-     * With anim_dt_repair = 0 (the default) Metrics::NewFrame is left completely
-     * native: no hook, no trampoline, and no loader code writes mFrameTime,
-     * mActualFrameTime or mTotalTime anywhere. That is the least-interference
-     * configuration, and it is the one animation should be judged on.
-     *
-     * The engine's 0.1s frame-delta clamp is real (disassembled at 0xc71e38, and
-     * visible in device logs as engine=0.100000/2.585000 after a load), but
-     * repairing it means writing the engine's own timing state from a hook on
-     * every frame, and that has never been shown to make animation better on
-     * hardware. `anim_dt_repair = on` in graphics.txt turns it back on without a
-     * rebuild if a measurement ever justifies it. */
+    /* ON BY DEFAULT (graphics.txt `anim_dt_repair`). The hook corrects the engine's
+     * frame deltas on hitch and load frames only and writes nothing on a normal
+     * frame; anim_repair_frame_deltas() above has the three cases and why.
+     * `anim_dt_repair = off` leaves Metrics::NewFrame completely native: no hook,
+     * no trampoline, and no loader code writes mFrameTime, mActualFrameTime or
+     * mTotalTime anywhere. */
     if (!mcsm_cfg()->anim_dt_repair) {
         l_info("ANIM: Metrics::NewFrame left NATIVE (anim_dt_repair=off) — the engine "
                "owns mFrameTime/mActualFrameTime/mTotalTime; the loader writes none of them");
@@ -4107,7 +3977,7 @@ static void patch_engine_diag_hooks(void) {
         if (!g_metrics_new_frame_tramp) {
             l_warn("TRAMP: Metrics::NewFrame using guarded SO_CONTINUE fallback");
         }
-        l_info("ANIM: frame-delta repair ENABLED (anim_dt_repair=on)");
+        l_info("ANIM: frame-delta repair ENABLED (anim_dt_repair=on; hitch/load frames only)");
     }
 
     g_renderframe_push_view_addr =

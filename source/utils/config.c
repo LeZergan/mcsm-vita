@@ -131,35 +131,13 @@ static void apply_profile(McsmCfg *c, int prof) {
     c->gc_core3       = 1;      /* no_core3.txt absent = core 3 used */
     c->anim_nonskel   = -1;     /* -1 = follow skinning_full, as before */
     c->audio_rate     = 0;      /* 0 = engine default                */
-    c->anim_dt_repair = 1;      /* ★ 2026-08-11 — ON, with the thing that broke it
-                                 * REMOVED rather than the whole repair disabled.
-                                 *
-                                 * It was reported to make gameplay animation worse
-                                 * twice, and both reports were right about the effect
-                                 * while the cause sat one branch away: on any stall
-                                 * over 500ms the governor forced a 0.25s delta, so
-                                 * every scene transition ended with a single frame
-                                 * that advanced EVERY animated object by a quarter of
-                                 * a second at once. That is the lurch people saw, and
-                                 * it fires after each load -- far more visible than
-                                 * the drift the repair exists to fix.
-                                 *
-                                 * A load is a pause, not lost time: the engine is
-                                 * blocked and so is audio, so there is nothing to
-                                 * catch up to. That branch now advances by nothing.
-                                 * The ceiling also dropped 0.25s -> 0.1s to match the
-                                 * engine's own clamp, so a repaired frame can restore
-                                 * a truncated hitch and can never exceed it.
-                                 *
-                                 * What remains is the case the repair was written for
-                                 * and which the device confirms is real: a 100-500ms
-                                 * hitch during which audio keeps playing while
-                                 * Metrics::NewFrame clamps mFrameTime at 0.1s and
-                                 * throws the difference away. Accumulated over a
-                                 * session that is animation running progressively
-                                 * behind the soundtrack -- "animations play at
-                                 * slightly different times".
-                                 *
+    c->anim_dt_repair = 1;      /* Hitch and load frames only; a normal frame is
+                                 * never written. The 1.11 version also overwrote
+                                 * the engine's ACTUAL delta with its clamped one on
+                                 * every hitch (and could not restore the clamped
+                                 * one), which put facial/audio animation behind the
+                                 * voice after each stutter. See
+                                 * anim_repair_frame_deltas() in patch.c.
                                  * `anim_dt_repair = off` in graphics.txt restores the
                                  * engine's untouched clocks. */
     c->prefs_path_patch = 0;    /* disproved on device, see config.h */
