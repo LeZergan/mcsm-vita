@@ -140,6 +140,7 @@ static void apply_profile(McsmCfg *c, int prof) {
                                  * anim_repair_frame_deltas() in patch.c.
                                  * `anim_dt_repair = off` in graphics.txt restores the
                                  * engine's untouched clocks. */
+    c->anim_dt_snap   = 0;      /* opt-in until a device log shows the jitter */
     c->prefs_path_patch = 0;    /* disproved on device, see config.h */
     c->resloc_repair    = 0;    /* unverified; did not fix saving   */
     c->prefs_create   = 1;      /* register prefs.prop so it can save */
@@ -312,7 +313,7 @@ static void load_cfg(void) {
     char mips[16] = "", mipmin[16] = "", dsmin[16] = "", vramres[16] = "", gxmt[16] = "";
     char glflush[16] = "";
     char rhooks[16] = "", keepres[16] = "", core3[16] = "", anonskel[16] = "";
-    char arate_hz[16] = "", dumpsh[16] = "", adiag[16] = "", adtrep[16] = "", simprb[16] = "";
+    char arate_hz[16] = "", dumpsh[16] = "", adiag[16] = "", adtrep[16] = "", adtsnap[16] = "", simprb[16] = "";
     char prefpp[16] = "", reslocr[16] = "", prefcr[16] = "", uspace[16] = "", prefrl[16] = "";
 
     FILE *f = mcsm_open_setting("graphics.txt", "r");
@@ -379,6 +380,7 @@ static void load_cfg(void) {
             else if (!strcmp(k, "anim_nonskel"))   cfg_set(anonskel, sizeof(anonskel), v);
             else if (!strcmp(k, "audio_rate"))     cfg_set(arate_hz, sizeof(arate_hz), v);
             else if (!strcmp(k, "anim_dt_repair")) cfg_set(adtrep, sizeof(adtrep), v);
+            else if (!strcmp(k, "anim_dt_snap"))   cfg_set(adtsnap, sizeof(adtsnap), v);
             else if (!strcmp(k, "prefs_path_patch")) cfg_set(prefpp, sizeof(prefpp), v);
             else if (!strcmp(k, "resloc_repair"))   cfg_set(reslocr, sizeof(reslocr), v);
             else if (!strcmp(k, "prefs_create"))   cfg_set(prefcr, sizeof(prefcr), v);
@@ -533,6 +535,7 @@ static void load_cfg(void) {
         if (anonskel[0]) g_cfg.anim_nonskel  = parse_bool(anonskel, g_cfg.anim_nonskel);
         if (arate_hz[0]) { int a = atoi(arate_hz); if (a >= 8000 && a <= 48000) g_cfg.audio_rate = a; }
         if (adtrep[0])   g_cfg.anim_dt_repair = parse_bool(adtrep, g_cfg.anim_dt_repair);
+        if (adtsnap[0])  g_cfg.anim_dt_snap   = parse_bool(adtsnap, g_cfg.anim_dt_snap);
         if (prefpp[0])   g_cfg.prefs_path_patch = parse_bool(prefpp, g_cfg.prefs_path_patch);
         if (reslocr[0])  g_cfg.resloc_repair    = parse_bool(reslocr, g_cfg.resloc_repair);
         if (prefcr[0])   g_cfg.prefs_create   = parse_bool(prefcr, g_cfg.prefs_create);

@@ -239,6 +239,12 @@ typedef struct {
                                * 0 = Metrics::NewFrame is not hooked and no loader
                                * code writes mFrameTime / mActualFrameTime /
                                * mTotalTime. See anim_repair_frame_deltas().       */
+    int  anim_dt_snap;        /* DEFAULT 0, untested. 1 = round an ordinary frame's
+                               * delta to a whole number of display refreshes when
+                               * it is within a quarter of one, carrying the
+                               * difference into the next frame so no time is lost.
+                               * Needs anim_dt_repair, vsync and a whole-refresh
+                               * fps cap (60/30/20/15). See anim_snap_frame().     */
     int  prefs_path_patch;    /* ☠ DISPROVED, DEFAULT 0. Rewrites the filename literal
                                * GameEngine::SavePrefs builds. It applies, and settings
                                * still do not persist: the save bails at

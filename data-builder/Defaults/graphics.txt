@@ -95,6 +95,13 @@ advanced_fbfetch_zero    = off       # on fixes solid-white glass/lights
 
 gl_flush = keep
 
+# anim_dt_snap = on  rounds each frame's animation time to the display's refresh
+#                   steps, so frames shown for the same time also move by the
+#                   same amount. Try it if motion looks uneven at a steady frame
+#                   rate. Needs vsync on and a cap of 60, 30, 20 or 15.
+
+anim_dt_snap = off
+
 # ============================================================================
 #   RESET
 # ============================================================================

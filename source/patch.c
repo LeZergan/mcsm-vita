@@ -18,6 +18,7 @@
 #include <psp2/kernel/clib.h>
 #include <psp2/io/fcntl.h>
 #include <psp2/power.h>      /* scePowerSetArmClockFrequency for the adaptive clock governor */
+#include <psp2/display.h>    /* sceDisplayGetRefreshRate for frame-delta snapping */
 
 #include <stdint.h>
 #include <stdlib.h>
@@ -1310,11 +1311,14 @@ static void metrics_diag_tick(uint32_t loop_count, const char *phase) {
 #else
                                         0);
 #endif
+    /* The ceiling only has to catch garbage. It was 86400 (one day), and the
+     * loader keeps the Vita awake, so a game left running for a day had its clock
+     * reset to zero under every timer waiting on it. 1e7 s is about 115 days. */
     repair_count += repair_metric_float(g_metrics_diag.total_time,
                                         "mTotalTime",
                                         0.0f,
                                         0.0f,
-                                        86400.0f,
+                                        1.0e7f,
                                         repairs,
 #ifdef DEBUG_SOLOADER
                                         sizeof(repairs));
@@ -1423,6 +1427,115 @@ static int anim_safe_dt_is_clamped(float ft) {
     return float_bits_finite(ft) && ft >= 0.0999f && ft <= 0.1001f;
 }
 
+/* FRAME-DELTA SNAPPING (2026-12-12). OPT-IN: graphics.txt `anim_dt_snap = on`.
+ *
+ * The screen only changes on a refresh (vblank). At the default 30 fps cap every
+ * frame stays up for exactly two of them, 33.4 ms, or three when a frame is late.
+ * The engine instead takes each frame's delta from the moment its own loop wakes
+ * up, and that moment moves with thread scheduling. A steady 30 fps can therefore
+ * carry deltas of, say, 31, 36, 32 and 35 ms: every frame is on screen for the
+ * same time but moves a different distance, which looks like uneven motion at a
+ * frame rate that is steady.
+ *
+ * With snapping on, an ordinary frame whose delta is within a quarter of a refresh
+ * of a whole number of refreshes is set to exactly that many. The difference is
+ * carried into the next frame, so over any run of frames no time is gained or
+ * lost and the voice track stays in step. A delta far from the refresh grid, hitch
+ * and load frames, and any frame whose two clocks disagree (a pause, a time scale,
+ * a fixed step) are left alone, and the carry is dropped.
+ *
+ * Off by default because it has not run on a device. The logging build prints an
+ * `ANIMDT:` line every 512 ordinary frames with how far the engine's own deltas
+ * sit from the refresh grid, whether snapping is on or off, so one log answers
+ * whether there is jitter here to remove. Needs anim_dt_repair (the NewFrame hook),
+ * vsync and a whole-refresh cap: 60, 30, 20 or 15. */
+#define ANIM_SNAP_TOLERANCE 0.25f   /* fraction of one refresh */
+
+static float g_anim_refresh_s = 0.0f;   /* one refresh in seconds; 0 = unknown */
+static int   g_anim_snap_on = 0;
+static float g_anim_snap_carry = 0.0f;
+
+static void anim_snap_init(void) {
+    float hz = 0.0f;
+    if (sceDisplayGetRefreshRate(&hz) < 0 || !(hz > 50.0f && hz < 70.0f)) {
+        hz = 59.94006f;
+    }
+    g_anim_refresh_s = 1.0f / hz;
+
+    const McsmCfg *c = mcsm_cfg();
+    const int whole_cap = c->fps_cap > 0 && c->fps_cap <= 60 && (60 % c->fps_cap) == 0;
+    g_anim_snap_on = c->anim_dt_snap && c->vsync && whole_cap;
+    if (c->anim_dt_snap && !g_anim_snap_on) {
+        l_warn("ANIM: anim_dt_snap ignored: needs vsync on and fps_cap 60, 30, 20 or 15 "
+               "(vsync=%d fps_cap=%d)", c->vsync, c->fps_cap);
+    }
+    l_info("ANIM: refresh %.3f Hz, frame-delta snapping %s", hz,
+           g_anim_snap_on ? "ON (anim_dt_snap)" : "off");
+}
+
+#ifdef DEBUG_SOLOADER
+/* How far the engine's own deltas sit from the refresh grid, before any change. */
+static void anim_snap_stats(float ft) {
+    static uint32_t n = 0, on_grid = 0, near_grid = 0, off_grid = 0;
+    static uint32_t dev_sum_us = 0, dev_max_us = 0;
+    const float v = g_anim_refresh_s;
+    const int k = (int)(ft / v + 0.5f);
+    float dev = ft - (float)k * v;
+    if (dev < 0.0f) dev = -dev;
+    const uint32_t dev_us = (uint32_t)(dev * 1000000.0f);
+    n++;
+    if (k >= 1 && dev_us < 1000u) {
+        on_grid++;
+    } else if (k >= 1 && dev <= ANIM_SNAP_TOLERANCE * v) {
+        near_grid++;
+    } else {
+        off_grid++;
+    }
+    dev_sum_us += dev_us;
+    if (dev_us > dev_max_us) dev_max_us = dev_us;
+    if (n == 512u) {
+        l_info("ANIMDT: last %u frames: within 1ms of the refresh grid=%u, within %.1fms=%u, "
+               "off grid=%u, mean offset=%uus, max=%uus, snapping %s",
+               n, on_grid, ANIM_SNAP_TOLERANCE * v * 1000.0f, near_grid, off_grid,
+               dev_sum_us / n, dev_max_us, g_anim_snap_on ? "on" : "off");
+        n = on_grid = near_grid = off_grid = dev_sum_us = dev_max_us = 0;
+    }
+}
+#endif
+
+/* An ordinary frame: the engine did not clamp it. Returns 1 with *out set when its
+ * delta should change. Both clocks are equal on such a frame and stay equal. */
+static int anim_snap_frame(float ft, float aft, float *out) {
+    const float v = g_anim_refresh_s;
+    if (v <= 0.0f) {
+        return 0;
+    }
+    const float skew = ft - aft;
+    if (skew > 0.00005f || skew < -0.00005f || ft < 0.5f * v || ft > ANIM_ENGINE_CLAMP_SECONDS) {
+        g_anim_snap_carry = 0.0f;   /* the engine chose this delta itself: leave it */
+        return 0;
+    }
+#ifdef DEBUG_SOLOADER
+    anim_snap_stats(ft);
+#endif
+    if (!g_anim_snap_on) {
+        return 0;
+    }
+    const float want = ft + g_anim_snap_carry;
+    const int k = (int)(want / v + 0.5f);
+    const float grid = (float)k * v;
+    const float err = want - grid;
+    const float tol = ANIM_SNAP_TOLERANCE * v;
+    if (k >= 1 && err <= tol && err >= -tol) {
+        g_anim_snap_carry = err;
+        *out = grid;
+    } else {
+        g_anim_snap_carry = 0.0f;   /* off the grid: pay back what was carried */
+        *out = want;
+    }
+    return *out != ft;
+}
+
 static void anim_repair_frame_deltas(const char *phase, uint32_t count) {
     if (!g_boot_scene_active || !g_metrics_diag.initialized) {
         return;
@@ -1442,14 +1555,19 @@ static void anim_repair_frame_deltas(const char *phase, uint32_t count) {
     float new_aft = aft;
     const char *kind;
     if (aft > ANIM_LOAD_SECONDS) {
+        g_anim_snap_carry = 0.0f;
         if (ft >= aft) {
             return;
         }
         new_aft = ft;
         kind = "load";
     } else if (aft > ANIM_ENGINE_CLAMP_SECONDS + 0.0005f && anim_safe_dt_is_clamped(ft)) {
+        g_anim_snap_carry = 0.0f;
         new_ft = aft < ANIM_HITCH_MAX_SECONDS ? aft : ANIM_HITCH_MAX_SECONDS;
         kind = "hitch";
+    } else if (anim_snap_frame(ft, aft, &new_ft)) {
+        new_aft = new_ft;   /* both clocks were equal; keep them equal */
+        kind = "snap";
     } else {
         return;   /* NORMAL: the engine's clocks are right as they are */
     }
@@ -1468,7 +1586,8 @@ static void anim_repair_frame_deltas(const char *phase, uint32_t count) {
 
 #ifdef DEBUG_SOLOADER
     static uint32_t s_logged = 0;
-    if (s_logged++ < 48U || (s_logged & 0xFFU) == 0U) {
+    /* A snap can happen every frame; the ANIMDT summary covers those. */
+    if (kind[0] != 's' && (s_logged++ < 48U || (s_logged & 0xFFU) == 0U)) {
         l_info("ANIM: %s[%s] frame=%u ft %.4f->%.4f aft %.4f->%.4f total %.3f->%.3f",
                kind, phase ? phase : "?", count, ft, new_ft, aft, new_aft, old_total,
                g_metrics_diag.total_time ? *g_metrics_diag.total_time : old_total);
@@ -3978,6 +4097,7 @@ static void patch_engine_diag_hooks(void) {
             l_warn("TRAMP: Metrics::NewFrame using guarded SO_CONTINUE fallback");
         }
         l_info("ANIM: frame-delta repair ENABLED (anim_dt_repair=on; hitch/load frames only)");
+        anim_snap_init();
     }
 
     g_renderframe_push_view_addr =

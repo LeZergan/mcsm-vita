@@ -80,6 +80,22 @@ release says otherwise.
   0.25 s, as 1.10 did. After a load longer than 0.5 s, the facial and audio clock
   no longer jumps several seconds ahead. `anim_dt_repair = off` in `graphics.txt`
   still turns all of this off. Not yet confirmed on a device.
+- **New, off by default: `anim_dt_snap = on` in `graphics.txt`.** The screen only
+  changes on a display refresh, so at 30 fps every frame is shown for exactly
+  33.4 ms. The engine times each frame from when its own loop wakes up, and that
+  moment moves with thread scheduling. Frames shown for the same time can then move
+  by different amounts, so motion looks uneven at a steady frame rate. With this
+  setting on, a frame time within a quarter of a refresh of a whole number of
+  refreshes is rounded to it. The rounding is carried into the next frame, so no
+  time is lost and the voice stays in step. Slow frames, loads, pauses and time
+  scales are left alone. It needs vsync and a cap of 60, 30, 20 or 15. The logging
+  build's `ANIMDT:` lines show how uneven the engine's frame times are, so a
+  log shows whether turning it on can help. Not yet tried on a device.
+- **Leaving the game running for a day no longer resets its clock.** The loader's
+  sanity check on the engine's total-time clock treated anything over 24 hours as
+  garbage and set it to zero. The game keeps the Vita awake, so a game left on a
+  menu overnight could reach that, and any timer counting on that clock would
+  then stop working.
 
 ### Graphics
 
@@ -234,7 +250,10 @@ whether the change did what it should.
    voice through a few stutters; they should stay together. The log shows
    `ANIM: hitch[newframe]` for each slow frame that was corrected and
    `ANIM: load[newframe]` once after each load. Compare with
-   `anim_dt_repair = off` if anything looks worse.
+   `anim_dt_repair = off` if anything looks worse. Every 512 frames an `ANIMDT:`
+   line shows how far the engine's frame times sit from the display refresh.
+   If most frames are "off grid" or the mean offset is above about 1500us, try
+   `anim_dt_snap = on` and say whether a slow camera pan looks smoother.
 10. **Choices across a restart (issue #12).** Finish an episode, close the game
    from the LiveArea, start it again and continue into the next episode. Its
    opening should match your earlier choices (Petra, not Gabriel, at the start
