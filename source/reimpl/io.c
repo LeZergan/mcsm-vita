@@ -1231,6 +1231,21 @@ int rename_soloader(const char *oldp, const char *newp) {
     return 0;
 }
 
+/* The game deleted a save file: a slot was deleted, or a new game took it over.
+ * Drop the loader's own leftovers for that name as well. A rollback (.mcsm-prev)
+ * left by an earlier failed cleanup is put back by the next boot's repair pass
+ * whenever the live file is missing, which would bring the deleted save back,
+ * possibly only some of its files and from different points in time. The
+ * scratch .mcsm-copy is left to the boot pass: a copy may still be writing it. */
+static void savedata_forget_leftovers(const char *rp) {
+    static const char *const k_sfx[] = { ".mcsm-prev", ".mcsm-empty" };
+    char side[REMAP_CAP + 16];
+    for (unsigned i = 0; i < sizeof(k_sfx) / sizeof(k_sfx[0]); ++i) {
+        if ((size_t)snprintf(side, sizeof(side), "%s%s", rp, k_sfx[i]) >= sizeof(side)) continue;
+        if (remove(side) == 0) l_info("SAVEIO: removed %s with the deleted save", side);
+    }
+}
+
 int unlink_soloader(const char *path) {
     char mapped[REMAP_CAP];
     const char *rp = remap_android_path(path, mapped);
@@ -1238,6 +1253,10 @@ int unlink_soloader(const char *path) {
     int r = unlink(rp);
     if (r != 0) {
         l_debug("unlink(%s) errno=%d", rp, errno);
+    } else if (path_is_savedata_bundle(rp)) {
+        const int err = errno;
+        savedata_forget_leftovers(rp);
+        errno = err;
     }
     return r;
 }
@@ -1249,6 +1268,10 @@ int remove_soloader(const char *path) {
     int r = remove(rp);
     if (r != 0) {
         l_debug("remove(%s) errno=%d", rp, errno);
+    } else if (path_is_savedata_bundle(rp)) {
+        const int err = errno;
+        savedata_forget_leftovers(rp);
+        errno = err;
     }
     return r;
 }
@@ -1523,18 +1546,56 @@ static void fill_bionic_dirent(dirent64_bionic *out, const struct dirent *in) {
     out->d_type = SCE_S_ISDIR(in->d_stat.st_mode) ? DT_DIR : DT_REG;
 }
 
-struct dirent64_bionic * readdir_soloader(DIR * dir) {
-    static struct dirent64_bionic dirent_tmp;
+/* bionic's readdir hands back an entry stored in its own DIR, so two threads
+ * listing two directories never share one. This wrapper used a single static
+ * entry for the whole process: a listing of the save folder that overlapped any
+ * other directory scan could have its d_name overwritten mid-read, skipping a
+ * save or reporting it under another name. Each open DIR now gets its own entry,
+ * released in closedir. If the engine ever holds more than DIRENT_SLOTS listings
+ * open at once, the extra ones share the old static entry, as before. */
+#define DIRENT_SLOTS 16
+static struct { DIR *dir; dirent64_bionic ent; } g_dirent_slots[DIRENT_SLOTS];
+static dirent64_bionic g_dirent_spare;
+static atomic_flag g_dirent_lock = ATOMIC_FLAG_INIT;
 
+static void dirent_lock(void) {
+    while (atomic_flag_test_and_set_explicit(&g_dirent_lock, memory_order_acquire)) {
+        sceKernelDelayThread(50);
+    }
+}
+
+static void dirent_unlock(void) {
+    atomic_flag_clear_explicit(&g_dirent_lock, memory_order_release);
+}
+
+struct dirent64_bionic * readdir_soloader(DIR * dir) {
     struct dirent* ret = readdir(dir);
     l_debug("readdir(%p): %p", dir, ret);
 
-    if (ret) {
-        fill_bionic_dirent(&dirent_tmp, ret);
-        return &dirent_tmp;
+    if (!ret) {
+        return NULL;
     }
 
-    return NULL;
+    dirent_lock();
+    dirent64_bionic *out = &g_dirent_spare;
+    int free_slot = -1;
+    for (int i = 0; i < DIRENT_SLOTS; ++i) {
+        if (g_dirent_slots[i].dir == dir) {
+            out = &g_dirent_slots[i].ent;
+            free_slot = -2;
+            break;
+        }
+        if (free_slot == -1 && !g_dirent_slots[i].dir) {
+            free_slot = i;
+        }
+    }
+    if (free_slot >= 0) {
+        g_dirent_slots[free_slot].dir = dir;
+        out = &g_dirent_slots[free_slot].ent;
+    }
+    fill_bionic_dirent(out, ret);
+    dirent_unlock();
+    return out;
 }
 
 int readdir_r_soloader(DIR * dirp, dirent64_bionic * entry,
@@ -1555,6 +1616,14 @@ int readdir_r_soloader(DIR * dirp, dirent64_bionic * entry,
 }
 
 int closedir_soloader(DIR * dir) {
+    dirent_lock();
+    for (int i = 0; i < DIRENT_SLOTS; ++i) {
+        if (g_dirent_slots[i].dir == dir) {
+            g_dirent_slots[i].dir = NULL;
+            break;
+        }
+    }
+    dirent_unlock();
     int ret = closedir(dir);
     l_debug("closedir(%p): %i", dir, ret);
     return ret;

@@ -1278,6 +1278,10 @@ static unsigned g_present_next_vc = 0;
 static uint64_t g_present_target_us = 0;
 static int g_present_rem_acc = 0;
 static uint64_t g_present_last_us = 0;
+/* The vblank the previous frame was presented on, for the hard floor in gl_swap.
+ * File scope so the suspend/resume reset below can drop it with the rest. */
+static unsigned g_present_last_vc = 0;
+static int g_present_have_last_vc = 0;
 
 /* Last present-to-present interval (us), written every frame by gl_swap. Read
  * (racy but benign — a heuristic on an aligned 32-bit word) by the clock
@@ -1296,6 +1300,7 @@ static void mcsm_present_timing_apply_reset(void) {
     g_present_target_us = 0;
     g_present_rem_acc = 0;
     g_present_last_us = 0;
+    g_present_have_last_vc = 0;
     g_mcsm_present_dt_us = 0;
 }
 
@@ -1663,18 +1668,27 @@ void gl_swap() {
          * Debt still cannot accumulate: the floor is measured from the last present,
          * not from an ideal timeline, so a late frame resets the reference instead of
          * owing anything back. */
-        static unsigned s_last_present_vc = 0;
-        static int      s_have_last_present = 0;
-
         int wait = (remaining > 1) ? (remaining - 1) : 0;
-        if (s_have_last_present) {
+        if (g_present_have_last_vc) {
             /* Vblanks elapsed since the previous present, signed so wraparound is safe. */
-            const int since = (int)(vc - s_last_present_vc);
-            /* The swap itself consumes one vblank, so presenting now lands at vc+1. */
-            const int floor_wait = vb - since - 1;
-            if (floor_wait > wait) {
-                wait = floor_wait;
+            const int since = (int)(vc - g_present_last_vc);
+            /* The swap itself consumes one vblank, so presenting now lands at vc+1.
+             * ☠ Only for a sane `since`. After a suspend the counter can restart
+             * below the last present; `since` is then hugely negative and an
+             * unclamped floor asked WaitVblankStartMulti for millions of vblanks,
+             * freezing the render thread -- the very case the `remaining` clamp
+             * above exists for, undone here. A small negative `since` is real:
+             * vglSwapBuffers can return before its flip lands when the display
+             * queue runs ahead, so allow the same tolerance as `remaining`. */
+            if (since > -(vb * 2 + 2) && since < vb) {
+                const int floor_wait = vb - since - 1;
+                if (floor_wait > wait) {
+                    wait = floor_wait;
+                }
             }
+        }
+        if (wait > vb * 2 + 1) {
+            wait = vb * 2 + 1;   /* the most `remaining` allows, whatever the counters say */
         }
         if (wait > 0) {
             sceDisplayWaitVblankStartMulti((unsigned int)wait);
@@ -1682,12 +1696,12 @@ void gl_swap() {
 
         /* Where this frame actually lands: the vblanks we waited, plus the one the
          * swap consumes. Recorded as the reference for the next frame's floor. */
-        s_last_present_vc = vc + (unsigned)wait + 1u;
-        s_have_last_present = 1;
+        g_present_last_vc = vc + (unsigned)wait + 1u;
+        g_present_have_last_vc = 1;
 
         /* Schedule the next slot from the real present, so the target and the floor
          * agree instead of drifting apart. */
-        g_present_next_vc = s_last_present_vc + (unsigned)g_present_vb_whole;
+        g_present_next_vc = g_present_last_vc + (unsigned)g_present_vb_whole;
     } else if (g_present_period_us > 0) {
         /* FRACTIONAL cap (24, 40, ...): no single vblank count expresses it, so keep the
          * exact microsecond timeline with its remainder carry. Reachable only by hand

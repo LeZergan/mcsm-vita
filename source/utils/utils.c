@@ -134,8 +134,12 @@ int file_commit_staged(const char *staged, const char *path) {
     }
     /* A rollback left by an earlier failed cleanup or restore would block
      * every later commit to this name for the rest of the session. Retire
-     * it under the boot pass's rule: only while the live file is intact. */
-    if (file_exists(prev) && (dst.st_size < minimum || remove(prev) != 0)) {
+     * it under the boot pass's rule: while the live file is intact, or when
+     * the rollback is itself short and so no better than the live file. Only
+     * a complete rollback beside a short live file is kept for the boot pass. */
+    if (file_exists(prev) &&
+        ((dst.st_size < minimum && file_size(prev) >= (long long)minimum) ||
+         remove(prev) != 0)) {
         errno = EBUSY;
         goto done;
     }

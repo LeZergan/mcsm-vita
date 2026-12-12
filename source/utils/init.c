@@ -334,9 +334,15 @@ static int name_has_suffix(const char *name, size_t n, const char *suffix, size_
 static void scan_save_repairs(const char *dir, int migrate) {
     const char suffix[] = ".mcsm-prev";
     /* utils.c stage_copy's scratch file. It is only ever published by rename, so
-     * one left behind is a mirror/backup copy cut off by a crash or power loss:
-     * never the only copy of anything, and safe to drop before the game starts. */
+     * one left behind is a mirror/backup copy cut off by a crash or power loss and
+     * safe to drop before the game starts. When the cut-off copy was a restore,
+     * the file it was replacing is in .mcsm-prev, which the code below puts back
+     * whatever its size so the backup pass can run the restore again. */
     const char scratch[] = ".mcsm-copy";
+    /* The short live file the repair below moves aside while it swaps a rollback
+     * in. One left behind means that repair was cut off: it was never a complete
+     * copy, so it is put back only when nothing else holds the name. */
+    const char aside[] = ".mcsm-empty";
     DIR *d = opendir(dir);
     if (!d) return;
     struct Pending { struct Pending *next; char name[]; } *list = NULL;
@@ -346,7 +352,8 @@ static void scan_save_repairs(const char *dir, int migrate) {
         if (migrate) {
             if (!save_name_is_backed_up(e->d_name)) continue;
         } else if (!name_has_suffix(e->d_name, n, suffix, sizeof(suffix) - 1) &&
-                   !name_has_suffix(e->d_name, n, scratch, sizeof(scratch) - 1)) continue;
+                   !name_has_suffix(e->d_name, n, scratch, sizeof(scratch) - 1) &&
+                   !name_has_suffix(e->d_name, n, aside, sizeof(aside) - 1)) continue;
         struct Pending *item = malloc(sizeof(*item) + n + 1);
         if (!item) { l_warn("SAVEGUARD: incomplete scan of %s", dir); break; }
         memcpy(item->name, e->d_name, n + 1);
@@ -380,6 +387,25 @@ static void scan_save_repairs(const char *dir, int migrate) {
             else l_info("SAVEGUARD: removed interrupted copy %s", prev);
             continue;
         }
+        if (name_has_suffix(name, (size_t)len_name, aside, sizeof(aside) - 1)) {
+            /* `prev` holds the .mcsm-empty path here. */
+            size_t alen = strlen(prev) - (sizeof(aside) - 1);
+            memcpy(live, prev, alen);
+            live[alen] = 0;
+            struct stat ast;
+            if (stat(live, &ast) == 0) {
+                if (remove(prev)) l_warn("SAVEGUARD: cannot remove stale %s", prev);
+            } else if (errno == ENOENT) {
+                /* A rollback for the name, if any, is handled on its own entry and
+                 * replaces this. If there is none, a short live file is still worth
+                 * more than a missing one: the backup pass restores a short file. */
+                char rb[544];
+                snprintf(rb, sizeof(rb), "%s%s", live, suffix);
+                if (!file_exists(rb) && rename(prev, live) != 0)
+                    l_warn("SAVEGUARD: could not put back %s", prev);
+            }
+            continue;
+        }
         size_t len = strlen(prev) - (sizeof(suffix) - 1);
         memcpy(live, prev, len);
         live[len] = 0;
@@ -388,18 +414,34 @@ static void scan_save_repairs(const char *dir, int migrate) {
         long long minimum = save_min_size(base);
         struct stat st;
         if (!stat(live, &st)) {
-            if (S_ISREG(st.st_mode) && st.st_size >= minimum) {
+            if (!S_ISREG(st.st_mode)) {
+                continue;
+            }
+            if (st.st_size >= minimum) {
                 if (remove(prev)) l_warn("SAVEGUARD: cannot retire %s", prev);
-            } else if (S_ISREG(st.st_mode) && file_size(prev) >= minimum) {
-                /* Preserve both if the live entry cannot safely be moved. */
+            } else if (file_size(prev) >= minimum) {
+                /* Preserve both if the live entry cannot safely be moved. A
+                 * leftover .mcsm-empty from an earlier cut-off repair is only ever
+                 * a short file, so it must not block this one. */
                 char empty[544];
-                snprintf(empty, sizeof(empty), "%s.mcsm-empty", live);
+                snprintf(empty, sizeof(empty), "%s%s", live, aside);
+                if (file_exists(empty)) remove(empty);
                 if (!file_exists(empty) && !rename(live, empty)) {
                     if (rename(prev, live)) rename(empty, live);
                     else remove(empty);
                 }
+            } else if (remove(prev)) {
+                /* Neither copy is complete, so the rollback is worth no more than
+                 * the live file. Left in place it would make every later replace
+                 * of this name fail, the restore from backup below included. */
+                l_warn("SAVEGUARD: cannot retire %s", prev);
             }
-        } else if (errno == ENOENT && file_size(prev) >= minimum && rename(prev, live) != 0) {
+        } else if (errno == ENOENT && rename(prev, live) != 0) {
+            /* The live file was moved aside and never replaced. Put it back WHATEVER
+             * ITS SIZE: the backup pass restores a short live file but never a
+             * missing one, so a short rollback left here would lose the slot even
+             * with a good backup (a boot-time restore cut off between its two
+             * renames leaves exactly that). */
             l_warn("SAVEGUARD: could not recover %s, kept %s", live, prev);
         }
     }

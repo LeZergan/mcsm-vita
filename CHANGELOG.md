@@ -42,6 +42,23 @@ release says otherwise.
   been restored the day both the save and its backup broke, bringing back choices
   from whenever it was written. It is now removed once the save and its backup
   are both known to be good.
+- **A restore cut off at boot no longer loses the slot.** When the boot check
+  restores a broken save from its backup, it first moves the broken file aside.
+  If the game was closed between that step and the next, the next boot left the
+  save missing, deleted the finished copy, and never used the good backup: the
+  slot opened with no choices. Now the moved-aside file is put back whatever its
+  size, so the next boot runs the restore again. A moved-aside file that is as
+  broken as the live one is deleted, because it made every later save and restore
+  of that file fail. A leftover from an earlier cut-off repair no longer blocks
+  the next one.
+- **A deleted save stays deleted.** The rollback copy kept while a save is
+  replaced is normally removed straight away. If that failed and you later
+  deleted the slot or started a new game in it, the next boot put the old save
+  back. Deleting a save file now removes its rollback copy too.
+- **Listing save slots is safe while another folder is being read.** Every
+  directory listing in the game shared one entry buffer, so two listings at once
+  could overwrite each other's file names and skip or rename a save in the list.
+  Each open listing now has its own.
 - From the review branch: saves are staged and read back in fixed-size chunks;
   an undersized replacement never overwrites an intact bundle or choice log;
   interrupted replacements are recovered before the boot seeding step; every save
@@ -206,6 +223,12 @@ release says otherwise.
   error the game could take as "cannot save".
 - The preference registration on its separate Lua thread now runs as a
   protected call. A Lua error there is logged instead of aborting the game.
+- **No freeze after waking the Vita.** Some firmware paths restart the display's
+  refresh counter on resume. The 30 fps limiter already ignored its stale target
+  in that case, but its minimum-gap check did not. It could then ask to wait for
+  millions of refreshes, which froze the picture. That check now ignores a
+  counter that went backwards by more than a couple of frames, the resume reset
+  clears it, and no wait is ever longer than about two frames.
 
 ### Checking 1.12 on hardware
 
