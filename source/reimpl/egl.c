@@ -627,6 +627,54 @@ int32_t eglSwapInterval(void *display, int32_t interval) {
     return EGL_TRUE;
 }
 
+#if defined(DEBUG_SOLOADER) && !defined(USE_PVR_PSP2)
+/* Correlate slow frames with animated mesh traffic. These counters measure
+ * ring attempts, not characters. 'outside' includes game work and GL draws,
+ * 'swap' includes pacing, scaling, presentation and deferred frees. Neither
+ * is a pure CPU or GPU timer. No timer or logging inside a mesh upload. */
+extern uint32_t mcsm_vb_ring_stats(uint32_t *, uint32_t *, uint32_t *, uint32_t *);
+typedef struct {
+    uint32_t frames, outside_us, swap_us, max_us, over40, over100, misses;
+} MeshFrames;
+
+static void report_mesh_frames(uint64_t enter, uint64_t leave) {
+    static MeshFrames samples[2];
+    static uint64_t previous;
+    static uint32_t last_hits, last_busy, last_full;
+    uint32_t busy, full, spares, kb;
+    uint32_t hits = mcsm_vb_ring_stats(&busy, &full, &spares, &kb);
+    const uint32_t misses = (busy - last_busy) + (full - last_full);
+    const uint32_t attempts = hits - last_hits + misses;
+    const uint64_t start = previous;
+    previous = leave;
+    last_hits = hits;
+    last_busy = busy;
+    last_full = full;
+    /* Exclude initial setup, clock resets and gaps classified as loads by
+     * the animation clock. A half second * 240 fits in a 32-bit sum. */
+    if (!start || enter < start || leave < enter || leave - start > 500000u) return;
+    const uint32_t elapsed = (uint32_t)(leave - start);
+    MeshFrames *s = &samples[attempts >= 128u];
+    s->frames++;
+    s->outside_us += (uint32_t)(enter - start);
+    s->swap_us += (uint32_t)(leave - enter);
+    if (elapsed > s->max_us) s->max_us = elapsed;
+    s->over40 += elapsed > 40000u;
+    s->over100 += elapsed > 100000u;
+    s->misses += misses;
+    if (samples[0].frames + samples[1].frames < 240u) return;
+    for (unsigned i = 0; i < 2; ++i) {
+        s = &samples[i];
+        if (!s->frames) continue;
+        l_info("MESHFRAME ring_attempts=%s n=%u mean_outside_us=%u mean_swap_us=%u "
+               "max_us=%u over40ms=%u over100ms=%u ring_fallbacks=%u",
+               i ? "128+" : "0-127", s->frames, s->outside_us / s->frames,
+               s->swap_us / s->frames, s->max_us, s->over40, s->over100, s->misses);
+        *s = (MeshFrames){0};
+    }
+}
+#endif
+
 int32_t eglSwapBuffers(void *display, void *surface) {
 #ifdef DEBUG_SOLOADER
     static unsigned int s_swap_counter = 0;
@@ -634,7 +682,13 @@ int32_t eglSwapBuffers(void *display, void *surface) {
     (void)display;
     (void)surface;
 
+#if defined(DEBUG_SOLOADER) && !defined(USE_PVR_PSP2)
+    const uint64_t enter_us = sceKernelGetSystemTimeWide();
+#endif
     gl_swap();
+#if defined(DEBUG_SOLOADER) && !defined(USE_PVR_PSP2)
+    report_mesh_frames(enter_us, sceKernelGetSystemTimeWide());
+#endif
 
 #ifdef DEBUG_SOLOADER
     s_swap_counter++;
