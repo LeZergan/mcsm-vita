@@ -1758,6 +1758,7 @@ void gl_swap() {
       const int dlg = mcsm_ime_needs_compositing() || mcsm_trophies_setup_active();
       vglSwapBuffers(dlg ? GL_TRUE : GL_FALSE); }
     launch_state_mark_gl_phase(0);   /* present returned */
+    { extern void mcsm_vb_ring_frame(void); mcsm_vb_ring_frame(); }
     if (g_rs_active) {
         glBindFramebuffer(GL_FRAMEBUFFER, g_rs_fbo); /* next frame renders into the FBO again */
     }
@@ -1921,6 +1922,24 @@ void glDeleteBuffers_soloader(GLsizei n, const GLuint *buffers) {
         for (GLsizei i = 0; i < n; i++) mcsm_vb_forget_gl_buffer((unsigned int)buffers[i]);
     }
     glDeleteBuffers(n, buffers);
+}
+
+/* glBufferData gives the bound buffer new storage, possibly at a new size. The
+ * loader's upload tables (patch.c) record a size per buffer name and may hold
+ * spare storage of that size for it, and the engine also calls glBufferData
+ * itself, outside the unlock hooks. Without this, a buffer the engine
+ * respecified smaller kept its old size in the table, and the next unlock of the
+ * old size copied that many bytes into the smaller storage. Forgetting the name
+ * sends the next upload through the allocating path, which records it again. */
+void glBufferData_soloader(GLenum target, GLsizei size, const GLvoid *data, GLenum usage) {
+    extern void mcsm_vb_forget_gl_buffer(unsigned int name);
+    if (target == GL_ARRAY_BUFFER || target == GL_ELEMENT_ARRAY_BUFFER) {
+        GLint bound = 0;
+        glGetIntegerv(target == GL_ARRAY_BUFFER ? GL_ARRAY_BUFFER_BINDING
+                                                : GL_ELEMENT_ARRAY_BUFFER_BINDING, &bound);
+        if (bound) mcsm_vb_forget_gl_buffer((unsigned int)bound);
+    }
+    glBufferData(target, size, data, usage);
 }
 
 void glBindVertexArrayOES_soloader(GLuint array) {

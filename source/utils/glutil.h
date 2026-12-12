@@ -52,6 +52,7 @@ void glDeleteTextures_soloader(GLsizei n, const GLuint *textures);
 /* Wraps glDeleteBuffers ONLY to invalidate the loader's per-buffer size cache before
  * the name is recycled by GL. See mcsm_vb_forget_gl_buffer() in patch.c. */
 void glDeleteBuffers_soloader(GLsizei n, const GLuint *buffers);
+void glBufferData_soloader(GLenum target, GLsizei size, const GLvoid *data, GLenum usage);
 void glCompileShader_soloader(GLuint shader);
 void glLinkProgram_soloader(GLuint program);
 

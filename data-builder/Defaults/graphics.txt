@@ -102,6 +102,13 @@ gl_flush = keep
 
 anim_dt_snap = off
 
+# vb_ring = on      gives each animated character spare graphics memory, so new
+#                   poses are never written over memory the GPU may still be
+#                   drawing from. Set it to off if characters look broken; that
+#                   writes over the old memory as 1.11 did.
+
+vb_ring = on
+
 # ============================================================================
 #   RESET
 # ============================================================================

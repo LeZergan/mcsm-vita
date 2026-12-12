@@ -245,6 +245,11 @@ typedef struct {
                                * difference into the next frame so no time is lost.
                                * Needs anim_dt_repair, vsync and a whole-refresh
                                * fps cap (60/30/20/15). See anim_snap_frame().     */
+    int  vb_ring;             /* DEFAULT 1, untested. 1 = an animated mesh's new
+                               * vertices go into a spare GPU buffer the GPU is done
+                               * with, and the mesh is switched to it. 0 = rewrite
+                               * the buffer in place, which the GPU may still be
+                               * reading for an earlier frame. See vbr_upload().   */
     int  prefs_path_patch;    /* ☠ DISPROVED, DEFAULT 0. Rewrites the filename literal
                                * GameEngine::SavePrefs builds. It applies, and settings
                                * still do not persist: the save bails at

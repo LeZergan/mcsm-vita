@@ -2099,6 +2099,17 @@ void mcsm_skin_report(void) {
            (double)(skin_f * 1000.0f), skin_bits,
            (dkb * 2u / dframes) / 1000u, ((dkb * 2u / dframes) / 10u) % 100u,
            locks, respec, kb, mallocs);
+    /* Spare-storage uploads (vbr_upload). busy = in-place copies because no spare
+     * was free yet or the budget was used; nofit = the ring table window was full.
+     * Both should stay near zero once a scene is warm. */
+    {
+        extern uint32_t mcsm_vb_ring_stats(uint32_t *busy, uint32_t *nofit,
+                                           uint32_t *spares, uint32_t *kb_out);
+        uint32_t busy = 0, nofit = 0, spares = 0, rkb = 0;
+        const uint32_t hits = mcsm_vb_ring_stats(&busy, &nofit, &spares, &rkb);
+        l_info("VBRING: hits=%u busy=%u nofit=%u spares=%u (%u KB)",
+               hits, busy, nofit, spares, rkb);
+    }
     /* Separate line so the upload probe above stays readable. shadow[] finally
      * puts a measured cost on the shadows lever; gc= exposes Lua GC hitches. */
     const uint32_t caps = g_render_caps_ptr ? *g_render_caps_ptr : 0u;
@@ -3472,8 +3483,10 @@ static VbCpuSlot *vb_cpu_slot(void *key) {
  * Forgetting the name forces that first upload back through the allocating path.
  * (g_vb_cpu is NOT touched here: it is keyed on the T3VertexBuffer object, not the GL
  * name, so a deleted GL buffer says nothing about it.) */
+static void vbr_forget(unsigned int name);
 void mcsm_vb_forget_gl_buffer(unsigned int name) {
     if (!name) return;
+    vbr_forget(name);   /* its spare storage, if it had any */
     uint32_t h = name; h ^= h >> 16; h *= 0x7feb352du; h ^= h >> 15;
     /* Clears EVERY match in the window, not just the first. vb_size_slot can no
      * longer create a duplicate, but this is the guard that stands between a
@@ -3609,6 +3622,264 @@ static int vb_thread_claim(void) {
     return 0;
 }
 
+/* ★ SPARE STORAGE FOR ANIMATED MESHES (2026-12-12). graphics.txt `vb_ring`.
+ *
+ * THE BUG. The size-unchanged path below used to rewrite a mesh's vertex storage in
+ * place with glBufferSubData, which in the shipped vitaGL (BUFFERS_SPEEDHACK) is a
+ * bare memcpy into the storage. The GPU reads that storage asynchronously: sceGxm
+ * only starts a frame's vertex work at its EndScene, and then only once the
+ * parameter buffer is free, i.e. after the PREVIOUS frame's fragment work. The
+ * render thread meanwhile starts the next frame as soon as vglSwapBuffers returns
+ * and re-skins every character into the same storage. Any mesh the GPU had not yet
+ * reached is drawn with the NEXT frame's pose, or with a half-written one, while
+ * the meshes it had already processed keep the old pose. A head drawn after its
+ * body can then sit one frame off the neck -- "heads disconnect sometimes", worst
+ * in busy scenes where the GPU runs late. Before 2026-07-30 every upload went
+ * through glBufferData, which hands back fresh storage and lets vitaGL free the old
+ * one later; that was correct but cost a GPU free and allocation per mesh per frame.
+ *
+ * THE FIX keeps the cost of the fast path and the safety of the slow one. Each
+ * animated buffer gets up to VBR_DEPTH spare GL buffers of the same size, created
+ * once. An upload copies the new vertices into a spare the GPU is finished with
+ * and swaps the two buffers' storage pointers, so the engine's buffer name now
+ * points at the fresh data and the spare holds the storage the GPU may still be
+ * reading. A spare is reused only VBR_SAFE_FRAMES presents after it was swapped
+ * out -- vitaGL's own garbage collector frees retired storage after
+ * FRAME_PURGE_FREQ (4) frames on the same reasoning. No allocation after warm-up,
+ * one copy per upload, no glBindBuffer and no glBufferSubData.
+ *
+ * WHY SWAPPING THE POINTER IS SOUND. In vitaGL a buffer name IS the address of its
+ * `vbo` record, whose first word is the storage pointer; the shipped
+ * glNamedBufferSubData was disassembled to `ldr r0,[r0,#0] ; add r0,r1` (see the
+ * comment in upload_cpu_buffer). Draws resolve that pointer when they are issued,
+ * not when attributes are set up: the glBufferData path this replaced moved the
+ * pointer on every upload for months on hardware. Both storages come from vitaGL's
+ * own allocator at GL_STREAM_DRAW, so whichever record ends up holding one frees it
+ * correctly.
+ *
+ * WHEN IT STANDS ASIDE (the in-place copy then runs as before): setting off, not the
+ * owner thread, buffer larger than VBR_MAX_BYTES, table window full, spares or
+ * memory budget used up, or no spare old enough yet. Spares are deleted only
+ * through the `grave` queue, VBR_SAFE_FRAMES presents after their last use, because
+ * vitaGL frees a never-drawn buffer's storage at once. */
+#define VBR_SLOTS        512u
+#define VBR_PROBE        8u
+#define VBR_DEPTH        6u
+#define VBR_SAFE_FRAMES  5u
+#define VBR_IDLE_FRAMES  600u
+#define VBR_MAX_BYTES    (256u * 1024u)
+#define VBR_BUDGET_BYTES (4u * 1024u * 1024u)
+#define VBR_MAX_SPARES   2048u
+
+typedef struct {
+    unsigned int name;                 /* engine GL buffer; 0 = free slot         */
+    uint32_t size;                     /* byte size of every storage in the ring  */
+    uint32_t last_use;                 /* g_vbr_frame of the last upload          */
+    uint32_t count;                    /* spares created                          */
+    unsigned int spare[VBR_DEPTH];     /* hidden GL buffers, never bound or drawn */
+    uint32_t detached[VBR_DEPTH];      /* frame its storage last left `name`      */
+} VbRing;
+static VbRing g_vbr[VBR_SLOTS];
+
+typedef struct { unsigned int name; uint32_t size; uint32_t stamp; } VbrGrave;
+static VbrGrave g_vbr_grave[VBR_MAX_SPARES];
+static uint32_t g_vbr_grave_head = 0u, g_vbr_grave_len = 0u;
+
+static uint32_t g_vbr_frame = 0u;     /* presents, counted by mcsm_vb_ring_frame */
+static uint32_t g_vbr_spares = 0u;    /* spares alive, graves included           */
+static uint32_t g_vbr_bytes = 0u;     /* their storage                           */
+static uint32_t g_vbr_grow_blocked_until = 0u;
+static uint32_t g_vbr_age_cursor = 0u;
+static int g_vbr_on = -1;
+#ifdef DEBUG_SOLOADER
+static uint32_t g_vbr_hits = 0u, g_vbr_busy = 0u, g_vbr_nofit = 0u;
+#endif
+
+static int vbr_enabled(void) {
+    if (g_vbr_on < 0) {
+        g_vbr_on = mcsm_cfg()->vb_ring ? 1 : 0;
+        l_info("VBRING: %s", g_vbr_on
+               ? "on: animated meshes get spare storage instead of in-place rewrites"
+               : "off (graphics.txt vb_ring = off): animated meshes are rewritten in place");
+    }
+    return g_vbr_on;
+}
+
+/* The storage pointer of a vitaGL buffer name (first word of its vbo record). */
+static inline void **vbr_record(unsigned int name) {
+    return (void **)(uintptr_t)name;
+}
+
+static uint32_t vbr_hash(unsigned int name) {
+    uint32_t h = name; h ^= h >> 16; h *= 0x7feb352du; h ^= h >> 15;
+    return h;
+}
+
+/* Queue a spare for deletion once the GPU is done with whatever storage it holds.
+ * Never full: every grave is a live spare, and spares are capped at its size. */
+static void vbr_bury(unsigned int spare, uint32_t size) {
+    VbrGrave *g = &g_vbr_grave[(g_vbr_grave_head + g_vbr_grave_len) % VBR_MAX_SPARES];
+    g->name = spare;
+    g->size = size;
+    g->stamp = g_vbr_frame;
+    g_vbr_grave_len++;
+}
+
+static void vbr_release(VbRing *r) {
+    for (uint32_t i = 0; i < r->count; ++i) vbr_bury(r->spare[i], r->size);
+    r->name = 0u;
+    r->size = 0u;
+    r->count = 0u;
+    r->last_use = 0u;
+}
+
+/* Scans the whole window, like vb_size_slot, so a cleared slot ahead of the
+ * entry cannot hide it. */
+static VbRing *vbr_find(unsigned int name) {
+    const uint32_t h = vbr_hash(name);
+    for (uint32_t i = 0; i < VBR_PROBE; ++i) {
+        VbRing *r = &g_vbr[(h + i) & (VBR_SLOTS - 1u)];
+        if (r->name == name) return r;
+    }
+    return NULL;
+}
+
+static VbRing *vbr_slot(unsigned int name) {
+    const uint32_t h = vbr_hash(name);
+    VbRing *freeslot = NULL;
+    for (uint32_t i = 0; i < VBR_PROBE; ++i) {
+        VbRing *r = &g_vbr[(h + i) & (VBR_SLOTS - 1u)];
+        if (r->name == name) return r;
+        if (!r->name && !freeslot) freeslot = r;
+    }
+    if (freeslot) {
+        freeslot->name = name;
+        freeslot->size = 0u;
+        freeslot->count = 0u;
+        freeslot->last_use = g_vbr_frame;
+    }
+    return freeslot;   /* NULL: window full, the caller copies in place */
+}
+
+/* The engine buffer `name` was deleted or given new storage: its spares go. Only
+ * the owner thread touches the ring; a call from elsewhere is caught by the
+ * respecify that any later upload of the name must pass through first. */
+static void vbr_forget(unsigned int name) {
+    if (!name || g_vbr_on <= 0) return;
+    VbRing *r = vbr_find(name);   /* most names have no ring: no syscall for them */
+    if (r && vb_thread_is_owner()) vbr_release(r);
+}
+
+/* Once per present, from gl_swap. */
+void mcsm_vb_ring_frame(void) {
+    g_vbr_frame++;
+    if (g_vbr_on <= 0 || !vb_thread_is_owner()) return;
+    while (g_vbr_grave_len) {
+        VbrGrave *g = &g_vbr_grave[g_vbr_grave_head];
+        if (g_vbr_frame - g->stamp < VBR_SAFE_FRAMES) break;   /* FIFO: rest are newer */
+        GLuint n = (GLuint)g->name;
+        glDeleteBuffers(1, &n);
+        g_vbr_spares--;
+        g_vbr_bytes -= g->size;
+        g_vbr_grave_head = (g_vbr_grave_head + 1u) % VBR_MAX_SPARES;
+        g_vbr_grave_len--;
+    }
+    /* A mesh that stopped animating (a character left the scene) gives its
+     * spares back; a few slots are checked per frame. */
+    for (uint32_t i = 0; i < 4u; ++i) {
+        VbRing *r = &g_vbr[(g_vbr_age_cursor++) & (VBR_SLOTS - 1u)];
+        if (r->name && g_vbr_frame - r->last_use > VBR_IDLE_FRAMES) vbr_release(r);
+    }
+}
+
+/* Create one more spare of `size` bytes for `r`. Returns its index or -1. */
+static int vbr_grow(VbRing *r, uint32_t size) {
+    if (r->count >= VBR_DEPTH) return -1;
+    if (g_vbr_spares >= VBR_MAX_SPARES || g_vbr_bytes + size > VBR_BUDGET_BYTES) return -1;
+    if ((int32_t)(g_vbr_grow_blocked_until - g_vbr_frame) > 0) return -1;
+
+    GLuint name = 0;
+    glGenBuffers(1, &name);
+    if (!name) return -1;
+    /* GL_ARRAY_BUFFER for every spare: its binding is global, whereas the
+     * element-array binding belongs to the bound vertex array object. */
+    GLint prev = 0;
+    glGetIntegerv(GL_ARRAY_BUFFER_BINDING, &prev);
+    glBindBuffer(GL_ARRAY_BUFFER, name);
+    glBufferData(GL_ARRAY_BUFFER, (GLsizeiptr)size, NULL, GL_STREAM_DRAW);
+    glBindBuffer(GL_ARRAY_BUFFER, (GLuint)prev);
+    /* vitaGL is built without error reporting, so an out-of-memory allocation
+     * shows only as a NULL storage pointer. */
+    if (!*vbr_record(name)) {
+        glDeleteBuffers(1, &name);   /* never drawn: freeing at once is safe */
+        g_vbr_grow_blocked_until = g_vbr_frame + 120u;
+        static unsigned s_warned = 0;
+        if (s_warned++ < 4U)
+            l_warn("VBRING: no memory for a %u-byte spare (%u spares, %u KB); in-place "
+                   "copies for 120 frames", (unsigned)size, (unsigned)g_vbr_spares,
+                   (unsigned)(g_vbr_bytes / 1024u));
+        return -1;
+    }
+    const uint32_t k = r->count++;
+    r->spare[k] = name;
+    r->detached[k] = g_vbr_frame - VBR_SAFE_FRAMES;   /* fresh storage: usable now */
+    g_vbr_spares++;
+    g_vbr_bytes += size;
+    return (int)k;
+}
+
+#ifdef DEBUG_SOLOADER
+uint32_t mcsm_vb_ring_stats(uint32_t *busy, uint32_t *nofit, uint32_t *spares, uint32_t *kb_out) {
+    *busy = g_vbr_busy;
+    *nofit = g_vbr_nofit;
+    *spares = g_vbr_spares;
+    *kb_out = g_vbr_bytes / 1024u;
+    return g_vbr_hits;
+}
+#endif
+
+/* Upload `size` bytes into engine buffer `name` through a spare. Returns 1 when
+ * done, 0 when the caller must copy in place. Owner thread only. */
+static int vbr_upload(unsigned int name, uint32_t size, const void *data) {
+    if (!vbr_enabled() || size > VBR_MAX_BYTES) return 0;
+    /* A name that is not a word-aligned address is not a vitaGL vbo record:
+     * some other GL library is linked, and the swap below would be wrong. */
+    if (name < 0x01000000u || (name & 3u)) {
+        l_warn("VBRING: buffer name %u is not a vitaGL record; spare storage disabled",
+               (unsigned)name);
+        g_vbr_on = 0;
+        return 0;
+    }
+    void **live = vbr_record(name);
+    if (!*live) return 0;
+    VbRing *r = vbr_slot(name);
+    if (!r) { MCSM_VB_DIAG(g_vbr_nofit++); return 0; }
+    if (r->size != size) {
+        /* Spares of another size are useless; the respecify path normally
+         * releases them before this point. */
+        vbr_release(r);
+        r->name = name;
+        r->size = size;
+    }
+    r->last_use = g_vbr_frame;
+
+    int k = -1;
+    for (uint32_t i = 0; i < r->count; ++i) {
+        if (g_vbr_frame - r->detached[i] >= VBR_SAFE_FRAMES) { k = (int)i; break; }
+    }
+    if (k < 0) k = vbr_grow(r, size);
+    if (k < 0) { MCSM_VB_DIAG(g_vbr_busy++); return 0; }
+
+    void **spare = vbr_record(r->spare[k]);
+    void *fresh = *spare;
+    sceClibMemcpy(fresh, data, size);
+    *spare = *live;          /* the spare keeps what the GPU may still read */
+    *live = fresh;           /* the engine's buffer now draws the new data  */
+    r->detached[k] = g_vbr_frame;
+    MCSM_VB_DIAG(g_vbr_hits++);
+    return 1;
+}
+
 static int upload_cpu_buffer(unsigned int buffer,
                              unsigned int target,
                              size_t size,
@@ -3675,6 +3946,12 @@ static int upload_cpu_buffer(unsigned int buffer,
     VbSizeSlot *ss = ((target == GL_ARRAY_BUFFER || target == GL_ELEMENT_ARRAY_BUFFER)
                       && vb_thread_is_owner()) ? vb_size_slot(buffer) : NULL;
     if (ss && ss->size == (uint32_t)size && size > 0) {
+        /* Vertex data goes into a spare the GPU is done with, then is swapped in
+         * (vbr_upload). Index data stays in place: a skinned mesh re-uploads the
+         * same indices every frame, so the GPU reads the same bytes whichever
+         * frame wrote them, and spares would only cost memory. The in-place copy
+         * below is also the fallback when no spare is available. */
+        if (target == GL_ARRAY_BUFFER && vbr_upload(buffer, (uint32_t)size, data)) return 1;
         glBindBuffer(target, buffer);
         glBufferSubData(target, 0, (GLsizeiptr)size, data);
         MCSM_VB_DIAG(g_vb_subdata++);
@@ -3700,7 +3977,11 @@ static int upload_cpu_buffer(unsigned int buffer,
      * bounds check); the whole point of this record is that it is only ever set from
      * an allocation we watched succeed. Being wrong in the conservative direction just
      * costs one extra respecify. */
-    if (ss && ret && err == GL_NO_ERROR) ss->size = (uint32_t)size;
+    /* The buffer has new storage, so spares sized for the old one go. The
+     * glBufferData wrapper forgets the name on the way through AllocateGLBuffer,
+     * which clears this slot too: claim it again along with the size. */
+    vbr_forget(buffer);
+    if (ss && ret && err == GL_NO_ERROR) { ss->name = buffer; ss->size = (uint32_t)size; }
 #ifdef DEBUG_SOLOADER
     if (s_upload_count <= 32U || err != GL_NO_ERROR || pre_err != GL_NO_ERROR) {
         l_info("Patch: %s AllocateGLBuffer #%u buffer=%u target=0x%X size=%u data=%p ret=%d pre=0x%X err=0x%X",
@@ -3970,6 +4251,11 @@ static void vb_ensure_gl_storage(uint32_t name, GLenum target, size_t bytes) {
     if (name < VB_ALLOC_NAME_CAP && g_vb_alloc_size[name] == (uint32_t)bytes) {
         return;
     }
+    /* Put the previous binding back afterwards rather than binding 0: the
+     * element-array binding belongs to the bound vertex array object. */
+    GLint prev = 0;
+    glGetIntegerv(target == GL_ELEMENT_ARRAY_BUFFER ? GL_ELEMENT_ARRAY_BUFFER_BINDING
+                                                    : GL_ARRAY_BUFFER_BINDING, &prev);
     glBindBuffer(target, name);
     glBufferData(target, (GLsizeiptr)bytes, NULL, GL_DYNAMIC_DRAW);
     const GLenum err = glGetError();
@@ -3984,7 +4270,7 @@ static void vb_ensure_gl_storage(uint32_t name, GLenum target, size_t bytes) {
         l_warn("MAPBUF: glBufferData(name=%u, %u bytes) failed err=0x%04X",
                (unsigned)name, (unsigned)bytes, (unsigned)err);
     }
-    glBindBuffer(target, 0);
+    glBindBuffer(target, (GLuint)prev);
 }
 
 static so_hook g_hook_vb_prealloc_lock;

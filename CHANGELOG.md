@@ -151,6 +151,20 @@ release says otherwise.
   that gives each depth texture its depth buffer never freed an entry. A new
   texture that got a deleted one's number used the old buffer, and after 32 depth
   textures new ones got none, so their passes drew without depth testing.
+- **Animated characters no longer show a pose from the wrong frame.** Each
+  frame the game works out every character's new pose on the CPU and copies it
+  into graphics memory. Since July that copy went straight over the old pose,
+  but the Vita GPU draws a frame some time after the CPU has moved on. In a busy
+  scene it could still be drawing the last frame when the next pose arrived, so
+  a mesh it had not reached yet was drawn with the next pose, or a half-copied
+  one, while the rest kept the old pose. A head drawn after its body could then
+  sit off the neck for a frame. Each animated mesh now has up to six spare
+  buffers. The new pose goes into one the GPU finished with at least five frames
+  ago, and the mesh switches to it, as the loader did before July, but without
+  allocating memory every frame. This uses up to 4 MB, normally about 1.5 MB. If no spare
+  is free, the old in-place copy is used. `vb_ring = off` in `graphics.txt`
+  turns this off. The loader now also notices when the game gives a mesh new
+  storage itself, so a later copy cannot write past a smaller buffer.
 - **The render-scale upscale is never cropped.** If a frame ended with the
   game's clipping rectangle on, the upscale to the screen was cut to that
   rectangle for the frame. Clipping is now turned off for the upscale and back on
@@ -343,6 +357,12 @@ whether the change did what it should.
    opening should match your earlier choices (Petra, not Gabriel, at the start
    of Episode 3 if you saved Petra). The log should show `PREFSCREATE: created
    ... on a scratch coroutine (caller stack of N preserved)` once after boot.
+11. **Character meshes.** Walk through a busy scene with several characters and
+   turn the camera quickly. Heads, hands and props should stay attached. The log
+   shows `VBRING: on` once and, every few seconds, `VBRING: hits=... busy=...
+   nofit=... spares=...`. Hits should climb with every frame; busy and nofit
+   should stay near 0 once the scene has loaded. If characters look broken, set
+   `vb_ring = off` and say whether that fixes it.
 
 ## 1.11 — 2026-08-12
 
