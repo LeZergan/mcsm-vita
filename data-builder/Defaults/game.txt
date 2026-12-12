@@ -45,9 +45,28 @@ chapter7 = auto    # Access Denied
 chapter8 = auto    # A Journey's End?
 
 # ============================================================================
+#   SHOULDER BUTTONS                                   OPTIONAL / ADVANCED
+# ============================================================================
+#
+#   The Vita has one pair of shoulder buttons; the game was made for pads
+#   with two (L1/R1 bumpers and L2/R2 triggers).
+#
+#   both       L/R press bumper AND trigger at once (recommended). Works on
+#              every screen that reads only one of them, fight QTEs included.
+#   bumpers    L/R are L1/R1 only.
+#   triggers   L/R are L2/R2 only.
+#
+#   If a prompt asks for R but pressing it does something else (for example
+#   it opens the recipe list instead of crafting), try `bumpers`, then
+#   `triggers`, and switch back to `both` afterwards.
+
+shoulders = both
+
+# ============================================================================
 #   RESET
 # ============================================================================
 #
-#   Restore `language = en`, `chapters = auto`, and every chapter to auto.
+#   Restore `language = en`, `chapters = auto`, every chapter to auto,
+#   and `shoulders = both`.
 #
 # ============================================================================

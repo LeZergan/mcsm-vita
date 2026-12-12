@@ -669,6 +669,7 @@ static void load_game(void) {
     g_game.audio_gain   = 125;  /* audio_gain.txt default was 125% */
     g_game.fmod_probe   = 0;
     g_game.trophy_commid[0] = '\0';
+    g_game.shoulders    = MCSM_SHOULDERS_BOTH;
     g_trophy_map_count  = 0;
 
     char lang[16] = "", chap[64] = "";
@@ -693,6 +694,14 @@ static void load_game(void) {
             else if (!strcmp(k, "trophy_commid"))
                 cfg_set(g_game.trophy_commid, sizeof(g_game.trophy_commid), v);
             else if (!strcmp(k, "trophy_map"))    trophy_map_add(v);
+            else if (!strcmp(k, "shoulders")) {
+                if (!strcmp(v, "bumpers") || !strcmp(v, "l1r1") || !strcmp(v, "buttons"))
+                    g_game.shoulders = MCSM_SHOULDERS_BUMPERS;
+                else if (!strcmp(v, "triggers") || !strcmp(v, "l2r2"))
+                    g_game.shoulders = MCSM_SHOULDERS_TRIGGERS;
+                else
+                    g_game.shoulders = MCSM_SHOULDERS_BOTH;
+            }
             else if (strlen(k) == 8 && !strncmp(k, "chapter", 7) && k[7] >= '1' && k[7] <= '8')
                 cfg_set(chov[k[7] - '1'], sizeof(chov[0]), v);   /* chapterN = on/off/auto */
         }
@@ -722,9 +731,11 @@ static void load_game(void) {
     }
 
     atomic_store_explicit(&g_game_loaded, 1, memory_order_release);
-    l_info("CONFIG(game): logging=%d log_sync=%d legacy_touch=%d audio_gain=%d fmod_probe=%d commid=\"%s\" trophy_map=%d",
+    l_info("CONFIG(game): logging=%d log_sync=%d legacy_touch=%d audio_gain=%d fmod_probe=%d commid=\"%s\" trophy_map=%d shoulders=%s",
            g_game.logging, g_game.log_sync, g_game.legacy_touch, g_game.audio_gain,
-           g_game.fmod_probe, g_game.trophy_commid, g_trophy_map_count);
+           g_game.fmod_probe, g_game.trophy_commid, g_trophy_map_count,
+           g_game.shoulders == MCSM_SHOULDERS_BUMPERS  ? "bumpers" :
+           g_game.shoulders == MCSM_SHOULDERS_TRIGGERS ? "triggers" : "both");
     l_info("CONFIG(game): language=\"%s\" chapters=%s -> [1:%d 2:%d 3:%d 4:%d 5:%d 6:%d 7:%d 8:%d] (1=show 0=hide -1=auto)",
            g_game.language, chap[0] ? chap : "auto",
            g_game.chapters[0], g_game.chapters[1], g_game.chapters[2], g_game.chapters[3],

@@ -333,7 +333,21 @@ typedef struct {
                                * (was fmod_native_probe.txt).                       */
     char trophy_commid[16];   /* NP communication id override, "" = use the id the
                                * build packaged (was trophy_commid.txt).            */
+    int  shoulders;           /* what one physical L/R press reports to the game:
+                               * MCSM_SHOULDERS_BOTH (default) = bumper L1/R1 AND
+                               * trigger L2/R2 together, which covers every screen
+                               * that reads only one of them (fight QTEs read the
+                               * trigger axes). A screen that binds DIFFERENT
+                               * actions to L1 and L2 (e.g. craft vs. recipe book)
+                               * sees both at once; "bumpers" / "triggers" send
+                               * just one identity for players stuck there.        */
 } McsmGame;
+
+enum {
+    MCSM_SHOULDERS_BOTH     = 0,
+    MCSM_SHOULDERS_BUMPERS  = 1,
+    MCSM_SHOULDERS_TRIGGERS = 2,
+};
 
 /* game.txt is also where the optional achievement-name -> trophy-id map lives,
  * as repeated `trophy_map = <name>:<id>` lines. It used to be its own

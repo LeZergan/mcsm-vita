@@ -2032,7 +2032,16 @@ void controls_handler_key(int32_t keycode, ControlsAction action) {
         g_shoulder_down[side] = next;
     }
 
-    sdl_pad_sent = controls_emit_sdl_pad_button(keycode, action);
+    /* game.txt `shoulders`: which of the two console identities a physical
+     * L/R press reports. Read per event (an acquire load once parsed). */
+    const int shoulder_mode = is_shoulder_remap ? mcsm_game()->shoulders
+                                                : MCSM_SHOULDERS_BOTH;
+    const int send_bumper  = shoulder_mode != MCSM_SHOULDERS_TRIGGERS;
+    const int send_trigger = shoulder_mode != MCSM_SHOULDERS_BUMPERS;
+
+    if (!is_shoulder_remap || send_bumper) {
+        sdl_pad_sent = controls_emit_sdl_pad_button(keycode, action);
+    }
 
     if (is_shoulder_remap) {
         /* SHOULDER FIX (2026-07-23): "L and R are very inconsistent". MCSM binds
@@ -2048,20 +2057,30 @@ void controls_handler_key(int32_t keycode, ControlsAction action) {
          * it has no L2/R2 codes (MCSM_INPUT_BUTTON_6/7 are aliased to BACK/START,
          * so emitting them would fire back/start), and it duplicates the same
          * shoulder identity SDL already delivers. */
-        controls_emit_sdl_trigger(keycode, action);
+        /* Issue #13: a screen that binds different actions to L1 and L2 (Ep4's
+         * diamond-tool crafting: "press R" to craft opened the recipe list)
+         * receives both at once in the default mode; `shoulders = bumpers` or
+         * `= triggers` in game.txt sends only one identity on every route. */
         const int is_left = (keycode == AKEYCODE_BUTTON_L1);
-        controls_queue_engine_input(g_platform_input_queue,
-                                    "platform-shoulder-1",
-                                    is_left ? MCSM_VITA_L1 : MCSM_VITA_R1,
-                                    action,
-                                    0.0f,
-                                    0.0f);
-        controls_queue_engine_input(g_platform_input_queue,
-                                    "platform-shoulder-2",
-                                    is_left ? MCSM_VITA_L2 : MCSM_VITA_R2,
-                                    action,
-                                    0.0f,
-                                    0.0f);
+        if (send_trigger) {
+            controls_emit_sdl_trigger(keycode, action);
+        }
+        if (send_bumper) {
+            controls_queue_engine_input(g_platform_input_queue,
+                                        "platform-shoulder-1",
+                                        is_left ? MCSM_VITA_L1 : MCSM_VITA_R1,
+                                        action,
+                                        0.0f,
+                                        0.0f);
+        }
+        if (send_trigger) {
+            controls_queue_engine_input(g_platform_input_queue,
+                                        "platform-shoulder-2",
+                                        is_left ? MCSM_VITA_L2 : MCSM_VITA_R2,
+                                        action,
+                                        0.0f,
+                                        0.0f);
+        }
     }
     /* Stick clicks (rear touchpad). Same reasoning as the shoulders: SDL takes the
      * pad event, which would otherwise skip Telltale's native queue entirely and
