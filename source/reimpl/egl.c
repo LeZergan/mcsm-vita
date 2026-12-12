@@ -36,7 +36,18 @@ enum {
     EGL_HANDLE_SURFACE = 0x53555246,
 };
 
-static int32_t g_egl_last_error = EGL_SUCCESS;
+#ifndef EGL_BAD_ATTRIBUTE
+#define EGL_BAD_ATTRIBUTE 0x3004
+#endif
+#ifndef EGL_BAD_ALLOC
+#define EGL_BAD_ALLOC 0x3003
+#endif
+
+/* Errors belong to their calling thread until eglGetError consumes them.
+ * Keep pending errors separate so a failed query does not reserve a context
+ * slot and a successful present needs no kernel call or state lock. */
+static struct { SceUID tid; int32_t code; } egl_errors[64];
+static atomic_uint egl_error_count = ATOMIC_VAR_INIT(0);
 
 typedef struct EglThreadState {
     SceUID tid;
@@ -44,7 +55,6 @@ typedef struct EglThreadState {
     EGLContext context;
     EGLSurface draw_surface;
     EGLSurface read_surface;
-    int32_t last_error;
     uint8_t saw_make_current;
     uint8_t logged_null_display;
     uint8_t logged_null_context;
@@ -58,8 +68,8 @@ static EglThreadState g_egl_thread_states[EGL_THREAD_STATE_CAP];
 static void egl_state_lock(void) {
     /* ☠ This was a bare spin. The Vita scheduler is strict priority: if a lower-
      * priority thread holding this lock (any eglGetCurrentContext/eglGetError
-     * caller) is preempted on the same core by a higher one that then spins here
-     * -- eglSwapBuffers on the game thread every frame -- the holder never runs
+     * caller) is preempted on the same core by a higher one that then spins here,
+     * the holder never runs
      * again until something else on that core blocks. Spin briefly, then sleep so
      * the holder gets the core. The critical sections are a few compares. */
     unsigned spins = 0;
@@ -96,49 +106,50 @@ static EglThreadState *get_thread_state_locked(SceUID tid, int create) {
 
     memset(free_slot, 0, sizeof(*free_slot));
     free_slot->tid = tid;
-    free_slot->last_error = EGL_SUCCESS;
     return free_slot;
 }
 
 static void set_egl_last_error(int32_t error) {
-    SceUID tid = egl_current_tid();
-
+    const SceUID tid = egl_current_tid();
     egl_state_lock();
-    EglThreadState *state = get_thread_state_locked(tid, 1);
-    if (state) {
-        state->last_error = error;
-    } else {
-        g_egl_last_error = error;
+    unsigned n = atomic_load_explicit(&egl_error_count, memory_order_relaxed);
+    for (unsigned i = 0; i < n; i++) {
+        if (egl_errors[i].tid == tid) {
+            egl_errors[i].code = error;
+            egl_state_unlock();
+            return;
+        }
+    }
+    if (n < sizeof(egl_errors) / sizeof(egl_errors[0])) {
+        egl_errors[n].tid = tid;
+        egl_errors[n].code = error;
+        atomic_store_explicit(&egl_error_count, n + 1, memory_order_release);
     }
     egl_state_unlock();
 }
 
 static int32_t take_egl_last_error(void) {
+    if (!atomic_load_explicit(&egl_error_count, memory_order_acquire)) return EGL_SUCCESS;
+    const SceUID tid = egl_current_tid();
     int32_t error = EGL_SUCCESS;
-    SceUID tid = egl_current_tid();
-
     egl_state_lock();
-    EglThreadState *state = get_thread_state_locked(tid, 0);
-    if (state) {
-        error = state->last_error;
-        state->last_error = EGL_SUCCESS;
-    } else {
-        error = g_egl_last_error;
-        g_egl_last_error = EGL_SUCCESS;
+    unsigned n = atomic_load_explicit(&egl_error_count, memory_order_relaxed);
+    for (unsigned i = 0; i < n; i++) {
+        if (egl_errors[i].tid == tid) {
+            error = egl_errors[i].code;
+            egl_errors[i] = egl_errors[--n];
+            atomic_store_explicit(&egl_error_count, n, memory_order_release);
+            break;
+        }
     }
     egl_state_unlock();
-
     return error;
 }
 
 static void clear_destroyed_context_locked(EGLContext ctx) {
     for (size_t i = 0; i < EGL_THREAD_STATE_CAP; ++i) {
         if (g_egl_thread_states[i].tid != 0 && g_egl_thread_states[i].context == ctx) {
-            g_egl_thread_states[i].context = NULL;
-            g_egl_thread_states[i].display = NULL;
-            g_egl_thread_states[i].draw_surface = NULL;
-            g_egl_thread_states[i].read_surface = NULL;
-            g_egl_thread_states[i].saw_make_current = 0;
+            g_egl_thread_states[i] = (EglThreadState){0};
         }
     }
 }
@@ -160,11 +171,7 @@ static void clear_destroyed_surface_locked(EGLSurface surface) {
 static void clear_terminated_display_locked(EGLDisplay dpy) {
     for (size_t i = 0; i < EGL_THREAD_STATE_CAP; ++i) {
         if (g_egl_thread_states[i].tid != 0 && g_egl_thread_states[i].display == dpy) {
-            g_egl_thread_states[i].display = NULL;
-            g_egl_thread_states[i].context = NULL;
-            g_egl_thread_states[i].draw_surface = NULL;
-            g_egl_thread_states[i].read_surface = NULL;
-            g_egl_thread_states[i].saw_make_current = 0;
+            g_egl_thread_states[i] = (EglThreadState){0};
         }
     }
 }
@@ -177,9 +184,12 @@ static void maybe_log_missing_current(const char *api, int want_context) {
     int should_log = 0;
 
     egl_state_lock();
-    EglThreadState *state = get_thread_state_locked(current_tid, 1);
-    if (state) {
-        uint8_t *flag = want_context ? &state->logged_null_context : &state->logged_null_display;
+    EglThreadState *state = get_thread_state_locked(current_tid, 0);
+    static SceUID warned[2];
+    if (state || warned[!!want_context] != current_tid) {
+        uint8_t missing = 0;
+        uint8_t *flag = state ? (want_context ? &state->logged_null_context :
+                                &state->logged_null_display) : &missing;
         if (!*flag) {
             for (size_t i = 0; i < EGL_THREAD_STATE_CAP; ++i) {
                 if (g_egl_thread_states[i].tid == 0 || g_egl_thread_states[i].tid == current_tid) {
@@ -188,6 +198,7 @@ static void maybe_log_missing_current(const char *api, int want_context) {
                 if (g_egl_thread_states[i].display || g_egl_thread_states[i].context) {
                     should_log = 1;
                     *flag = 1;
+                    if (!state) warned[!!want_context] = current_tid;
                     owner_tid = g_egl_thread_states[i].tid;
                     owner_display = g_egl_thread_states[i].display;
                     owner_context = g_egl_thread_states[i].context;
@@ -247,6 +258,7 @@ void mcsm_egl_get_current_state(EGLDisplay *dpy, EGLContext *ctx,
 static void *alloc_egl_handle(uint32_t tag) {
     EglHandle *handle = (EglHandle *)calloc(1, sizeof(EglHandle));
     if (!handle) {
+        set_egl_last_error(EGL_BAD_ALLOC);
         return NULL;
     }
     handle->tag = tag;
@@ -255,13 +267,11 @@ static void *alloc_egl_handle(uint32_t tag) {
 
 int32_t eglBindAPI(uint32_t api) {
     (void)api;
-    set_egl_last_error(EGL_SUCCESS);
     return EGL_TRUE;
 }
 
 void *eglGetDisplay(void *native_display) {
     (void)native_display;
-    set_egl_last_error(EGL_SUCCESS);
     return (void *)0x1;
 }
 
@@ -276,7 +286,6 @@ void (*eglGetProcAddress(char const *procname))(void) {
     }
 
     void *proc = lookup_symbol_soloader_quiet(procname);
-    set_egl_last_error(EGL_SUCCESS);
     if (!proc) {
         l_debug("eglGetProcAddress(%s): unresolved", procname);
     }
@@ -291,12 +300,15 @@ EGLBoolean eglInitialize(EGLDisplay dpy, EGLint *major, EGLint *minor) {
     if (major) *major = 2;
     if (minor) *minor = 2;
 
-    set_egl_last_error(EGL_SUCCESS);
     return EGL_TRUE;
 }
 
 EGLBoolean eglQueryContext(EGLDisplay dpy, EGLContext ctx, EGLint attribute,
                            EGLint *value) {
+    if (!value) {
+        set_egl_last_error(EGL_BAD_PARAMETER);
+        return EGL_FALSE;
+    }
     EGLBoolean ret = EGL_TRUE;
     switch (attribute) {
         case EGL_CONFIG_ID:
@@ -312,6 +324,7 @@ EGLBoolean eglQueryContext(EGLDisplay dpy, EGLContext ctx, EGLint attribute,
             *value = EGL_BACK_BUFFER;
             break;
         default:
+            set_egl_last_error(EGL_BAD_ATTRIBUTE);
             l_error("eglQueryContext / EGL_BAD_ATTRIBUTE: 0x%x", attribute);
             ret = EGL_FALSE;
             break;
@@ -323,6 +336,10 @@ EGLBoolean eglQueryContext(EGLDisplay dpy, EGLContext ctx, EGLint attribute,
 
 EGLBoolean eglQuerySurface(EGLDisplay dpy, EGLSurface eglSurface,
                            EGLint attribute, EGLint *value) {
+    if (!value) {
+        set_egl_last_error(EGL_BAD_PARAMETER);
+        return EGL_FALSE;
+    }
     EGLBoolean ret = EGL_TRUE;
     switch (attribute) {
         case EGL_CONFIG_ID:
@@ -359,8 +376,7 @@ EGLBoolean eglQuerySurface(EGLDisplay dpy, EGLSurface eglSurface,
             *value = 220 * EGL_DISPLAY_SCALING; // VITA DPI is 220
             break;
         case EGL_PIXEL_ASPECT_RATIO:
-            // Please don't ask why * EGL_DISPLAY_SCALING, the document says it
-            *value = mcsm_get_framebuffer_width() / mcsm_get_framebuffer_height() * EGL_DISPLAY_SCALING;
+            *value = EGL_DISPLAY_SCALING; /* square pixels */
             break;
         case EGL_RENDER_BUFFER:
             *value = EGL_BACK_BUFFER;
@@ -377,6 +393,7 @@ EGLBoolean eglQuerySurface(EGLDisplay dpy, EGLSurface eglSurface,
             *value = EGL_FALSE;
             break;
         default:
+            set_egl_last_error(EGL_BAD_ATTRIBUTE);
             l_error("eglQuerySurface / EGL_BAD_ATTRIBUTE: 0x%x", attribute);
             ret = EGL_FALSE;
             break;
@@ -388,6 +405,10 @@ EGLBoolean eglQuerySurface(EGLDisplay dpy, EGLSurface eglSurface,
 
 EGLBoolean eglGetConfigAttrib(EGLDisplay display, EGLConfig config,
                               EGLint attribute, EGLint * value) {
+    if (!value) {
+        set_egl_last_error(EGL_BAD_PARAMETER);
+        return EGL_FALSE;
+    }
     switch (attribute) {
         case EGL_ALPHA_SIZE: {
             *value = 8;
@@ -518,6 +539,7 @@ EGLBoolean eglGetConfigAttrib(EGLDisplay display, EGLConfig config,
             break;
         }
         default:
+            set_egl_last_error(EGL_BAD_ATTRIBUTE);
             l_error("eglGetConfigAttrib / EGL_BAD_ATTRIBUTE: 0x%x", attribute);
             return EGL_FALSE;
     }
@@ -527,21 +549,15 @@ EGLBoolean eglGetConfigAttrib(EGLDisplay display, EGLConfig config,
 EGLBoolean eglChooseConfig(EGLDisplay dpy, const EGLint *attrib_list,
                            EGLConfig *configs, EGLint config_size,
                            EGLint *num_config) {
-    if (!num_config) {
+    /* The single configuration is an opaque EGL handle, owned by this
+     * implementation for its lifetime. A zero-length array gets no writes. */
+    static int config;
+    if (!num_config || (configs && config_size < 0)) {
         set_egl_last_error(EGL_BAD_PARAMETER);
         return EGL_FALSE;
     }
-
-    if (!configs) {
-        *num_config = 1;
-        set_egl_last_error(EGL_SUCCESS);
-        return EGL_TRUE;
-    }
-
-    *configs = strdup("conf");
-    *num_config = 1;
-    set_egl_last_error(EGL_SUCCESS);
-
+    *num_config = !configs || config_size > 0 ? 1 : 0;
+    if (configs && config_size > 0) *configs = (EGLConfig)&config;
     return EGL_TRUE;
 }
 
@@ -570,8 +586,11 @@ EGLBoolean eglMakeCurrent(EGLDisplay dpy, EGLSurface draw, EGLSurface read,
     int should_log = 0;
 
     egl_state_lock();
-    EglThreadState *state = get_thread_state_locked(tid, 1);
-    if (state) {
+    const int release = !ctx && !draw && !read;
+    EglThreadState *state = get_thread_state_locked(tid, !release);
+    if (release) {
+        if (state) *state = (EglThreadState){0};
+    } else if (state) {
         should_log = !state->saw_make_current ||
                      state->display != dpy ||
                      state->draw_surface != draw ||
@@ -581,12 +600,13 @@ EGLBoolean eglMakeCurrent(EGLDisplay dpy, EGLSurface draw, EGLSurface read,
         state->draw_surface = draw;
         state->read_surface = read;
         state->context = ctx;
-        state->last_error = EGL_SUCCESS;
-        state->saw_make_current = (dpy || draw || read || ctx) ? 1 : 0;
+        state->saw_make_current = 1;
         state->logged_null_display = 0;
         state->logged_null_context = 0;
     } else {
-        g_egl_last_error = EGL_SUCCESS;
+        egl_state_unlock();
+        set_egl_last_error(EGL_BAD_ALLOC);
+        return EGL_FALSE;
     }
     egl_state_unlock();
 
@@ -604,7 +624,6 @@ EGLBoolean eglMakeCurrent(EGLDisplay dpy, EGLSurface draw, EGLSurface read,
 int32_t eglSwapInterval(void *display, int32_t interval) {
     (void)display;
     (void)interval;
-    set_egl_last_error(EGL_SUCCESS);
     return EGL_TRUE;
 }
 
@@ -624,18 +643,15 @@ int32_t eglSwapBuffers(void *display, void *surface) {
     }
 #endif
 
-    set_egl_last_error(EGL_SUCCESS);
     return EGL_TRUE;
 }
 
 EGLBoolean eglWaitNative(EGLint engine) {
     (void)engine;
-    set_egl_last_error(EGL_SUCCESS);
     return EGL_TRUE;
 }
 
 EGLBoolean eglWaitGL(void) {
-    set_egl_last_error(EGL_SUCCESS);
     return EGL_TRUE;
 }
 
@@ -645,7 +661,6 @@ EGLBoolean eglDestroyContext (EGLDisplay dpy, EGLContext ctx) {
     clear_destroyed_context_locked(ctx);
     egl_state_unlock();
     free(ctx);
-    set_egl_last_error(EGL_SUCCESS);
     return EGL_TRUE;
 }
 
@@ -655,7 +670,6 @@ EGLBoolean eglDestroySurface (EGLDisplay dpy, EGLSurface surface) {
     clear_destroyed_surface_locked(surface);
     egl_state_unlock();
     free(surface);
-    set_egl_last_error(EGL_SUCCESS);
     return EGL_TRUE;
 }
 
@@ -663,7 +677,6 @@ EGLBoolean eglTerminate(EGLDisplay dpy) {
     egl_state_lock();
     clear_terminated_display_locked(dpy);
     egl_state_unlock();
-    set_egl_last_error(EGL_SUCCESS);
     return EGL_TRUE;
 }
 
@@ -704,24 +717,14 @@ char const * eglQueryString(EGLDisplay display, EGLint name) {
                "EGL_NV_system_time "
                "EGL_ANDROID_image_native_buffer ";
     default:
+        set_egl_last_error(EGL_BAD_PARAMETER);
         return NULL;
     }
 }
 
 EGLBoolean eglGetConfigs(EGLDisplay display, EGLConfig * configs,
                          EGLint config_size, EGLint * num_config) {
-    if (!num_config) {
-        l_error("eglGetConfigs / EGL_BAD_PARAMETER");
-        return EGL_FALSE;
-    }
-
-    if (configs && config_size > 0) {
-        *configs = strdup("conf");
-    }
-
-    *num_config = 1;
-
-    return EGL_TRUE;
+    return eglChooseConfig(display, NULL, configs, config_size, num_config);
 }
 
 void *ANativeWindow_fromSurface(void *env, void *surface) {
