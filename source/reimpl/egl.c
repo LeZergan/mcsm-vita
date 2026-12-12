@@ -56,7 +56,17 @@ static atomic_flag g_egl_state_lock = ATOMIC_FLAG_INIT;
 static EglThreadState g_egl_thread_states[EGL_THREAD_STATE_CAP];
 
 static void egl_state_lock(void) {
+    /* ☠ This was a bare spin. The Vita scheduler is strict priority: if a lower-
+     * priority thread holding this lock (any eglGetCurrentContext/eglGetError
+     * caller) is preempted on the same core by a higher one that then spins here
+     * -- eglSwapBuffers on the game thread every frame -- the holder never runs
+     * again until something else on that core blocks. Spin briefly, then sleep so
+     * the holder gets the core. The critical sections are a few compares. */
+    unsigned spins = 0;
     while (atomic_flag_test_and_set_explicit(&g_egl_state_lock, memory_order_acquire)) {
+        if (++spins >= 64u) {
+            sceKernelDelayThread(20);
+        }
     }
 }
 

@@ -43,6 +43,9 @@ typedef struct {
 
 // pthread_t is same size on bionic and newlib
 int pthread_create_soloader(pthread_t *thread, const pthread_attr_t_bionic *attr, void *(*start)(void *), void *param);
+/* Call at the top of any thread that waits on pthread condition variables: their
+ * waits then block instead of polling every 500us (see pthr.c). */
+void mcsm_thread_block_waits(void);
 int pthread_kill_soloader(pthread_t thread, int sig);
 int pthread_join_soloader(pthread_t thread, void **value_ptr);
 int pthread_detach_soloader(pthread_t thread);

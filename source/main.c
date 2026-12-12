@@ -810,6 +810,9 @@ static void *run_game(void *arg) {
     telemetry_log("BOOT", "run_game thread started");
     /* Engine setpriority() calls must never push the game thread below its workers. */
     { extern volatile int g_mcsm_game_tid; g_mcsm_game_tid = sceKernelGetThreadId(); }
+    /* Created by the loader, not through pthread_create_soloader, so it does not pass
+     * the wrapper that turns off pte's polling condition waits. Do it here. */
+    { extern void mcsm_thread_block_waits(void); mcsm_thread_block_waits(); }
 
     // FMOD keeps a JavaVM pointer in JNI_OnLoad; without this it can crash in audio bring-up.
     { extern void mcsm_fmod_native_probe(void); mcsm_fmod_native_probe(); }

@@ -24,6 +24,24 @@
 #include "utils/utils.h"
 #include "utils/logger.h"
 #include "utils/config.h"   /* gc_core3 */
+#include "reimpl/bits/_errno_bionic.h"
+
+/* pthread functions return an error number instead of setting errno, so the
+ * errno translation in errno.c never sees these. pte returns newlib numbers and
+ * the game was built against bionic's, and three of the codes a pthread call can
+ * return differ: ETIMEDOUT is 116 in newlib but 110 in bionic (110 is newlib's
+ * ESHUTDOWN), EDEADLK 45 vs 35, ENOTSUP 134 vs 95. A timed wait that ran out
+ * reported 116, which SDL_CondWaitTimeout turns into an error instead of a
+ * timeout and a hand-written `rc == ETIMEDOUT` loop never recognises. */
+static inline int pthr_bionic_rc(int rc) {
+    switch (rc) {
+    case 0:         return 0;
+    case ETIMEDOUT: return ETIMEDOUT_BIONIC;
+    case EDEADLK:   return EDEADLK_BIONIC;
+    case ENOTSUP:   return ENOTSUP_BIONIC;
+    default:        return rc;
+    }
+}
 
 #define PTHR_MAX_OBJECTS 1024
 
@@ -280,12 +298,26 @@ int mcsm_gc_core_mask(void) {
     return (mask & 0x00080000) ? 0x00080000 : 0x00070000;
 }
 
+/* ★ MAKE CONDITION WAITS BLOCK INSTEAD OF POLL. pte leaves cancellation enabled on
+ * every thread, and on the Vita a cancellable wait cannot block: pte's
+ * pte_osSemaphoreCancellablePend polls the semaphore in 500us slices so it can
+ * check for a cancel request in between. Every thread parked on a condition
+ * variable (the engine keeps a dozen or more idle workers) woke about 2000 times a
+ * second for nothing, each wake a kernel round trip and a context switch that the
+ * game thread pays for on a shared core. Android has no pthread_cancel, so the game
+ * can never cancel a thread and turning cancellation off changes nothing it can
+ * observe; with it off, pte waits in a single blocking sceKernelWaitSema. */
+void mcsm_thread_block_waits(void) {
+    (void)pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, NULL);
+}
+
 typedef struct { void *(*start)(void *); void *param; } mcsm_thr_wrap;
 static void *mcsm_thr_entry(void *arg) {
     mcsm_thr_wrap *w = (mcsm_thr_wrap *)arg;
     void *(*start)(void *) = w->start;
     void *param = w->param;
     free(w);
+    mcsm_thread_block_waits();
     SceUID self = sceKernelGetThreadId();
     int mask = mcsm_resolve_core_mask();
     int rc = sceKernelChangeThreadCpuAffinityMask(self, mask);
@@ -308,6 +340,13 @@ int pthread_create_soloader(pthread_t *thread, const pthread_attr_t_bionic *attr
     int ret;
     const size_t default_stack = 128 * 1024;
     const size_t min_stack = 64 * 1024;
+    /* ☠ A request above 128 KB used to be cut down to 128 KB. bionic's default is
+     * 1 MB, so a thread that asked for more stack asked for a reason, and patch.c
+     * records an engine thread found with its stack pointer AT THE GUARD PAGE after
+     * the project's Lua loads. Larger requests are now honoured up to 512 KB. Stack
+     * memory comes out of the same free pool vitaGL sizes its texture memory from,
+     * so it is not unlimited; a failed create retries at 128 KB, then 64 KB. */
+    const size_t max_stack = 512 * 1024;
     size_t requested_stack = 0;
     size_t stack_to_use = default_stack;
     pthread_attr_t local_attr;
@@ -331,8 +370,8 @@ int pthread_create_soloader(pthread_t *thread, const pthread_attr_t_bionic *attr
         requested_stack = 0;
     }
 
-    if (requested_stack >= min_stack && requested_stack <= default_stack) {
-        stack_to_use = requested_stack;
+    if (requested_stack >= min_stack) {
+        stack_to_use = requested_stack > max_stack ? max_stack : requested_stack;
     }
 
     if (real_attr) {
@@ -352,6 +391,12 @@ int pthread_create_soloader(pthread_t *thread, const pthread_attr_t_bionic *attr
     }
 
     ret = pthread_create(thread, real_attr, entry, entry_arg);
+    if (ret != 0 && real_attr && stack_to_use > default_stack) {
+        pthread_attr_setstacksize(real_attr, default_stack);
+        stack_to_use = default_stack;
+        ret = pthread_create(thread, real_attr, entry, entry_arg);
+        l_warn("pthread_create retry with %u KB stack -> ret=%d", (unsigned)(default_stack / 1024), ret);
+    }
     if (ret != 0 && real_attr && stack_to_use > min_stack) {
         pthread_attr_setstacksize(real_attr, min_stack);
         stack_to_use = min_stack;
@@ -378,8 +423,9 @@ int pthread_create_soloader(pthread_t *thread, const pthread_attr_t_bionic *attr
     }
 
     if (ret == 0) {
-        l_info("pthread_create(start=%p, stack=%u KB) ok thread=%p",
-               start, (unsigned)(stack_to_use / 1024), (void *)*thread);
+        l_info("pthread_create(start=%p, stack=%u KB, asked %u KB) ok thread=%p",
+               start, (unsigned)(stack_to_use / 1024), (unsigned)(requested_stack / 1024),
+               (void *)*thread);
     } else {
         l_warn("pthread_create(start=%p, stack=%u KB) failed ret=%d",
                start, (unsigned)(stack_to_use / 1024), ret);
@@ -425,6 +471,10 @@ int pthread_mutex_destroy_soloader(pthread_mutex_t_bionic *mutex)
     int index = object_index(mutex);
     if (index < 0) { PTHR_UNLOCK return 0; }
     pthread_mutex_t *real = mutex->real_ptr;
+    /* A stale entry for storage that was freed without a destroy and reused: the
+     * new object here was never initialised (real_ptr is 0 or a bionic static
+     * initialiser), so there is nothing to destroy, and pte would dereference it. */
+    if (!registered_live(mutex, real)) { PTHR_UNLOCK return 0; }
     int ret = pthread_mutex_destroy(real);
     /* Always detach: libc++/SDL free the storage even after EBUSY, and a
      * stale entry would make a new object at this address skip init.
@@ -446,20 +496,20 @@ int pthread_mutex_lock_soloader(pthread_mutex_t_bionic *mutex)
      * fast-path onto a half-initialized mutex, and skips the global init lock +
      * 1024-entry scan for the common inited case. */
     pthread_mutex_t *rp = __atomic_load_n(&mutex->real_ptr, __ATOMIC_ACQUIRE);
-    if ((uintptr_t)rp > 0x10000u) return pthread_mutex_lock(rp);
+    if ((uintptr_t)rp > 0x10000u) return pthr_bionic_rc(pthread_mutex_lock(rp));
     int rc = _mutex_t_static_init(mutex, NULL);
     if (rc) return rc;
-    return pthread_mutex_lock(mutex->real_ptr);
+    return pthr_bionic_rc(pthread_mutex_lock(mutex->real_ptr));
 }
 
 int pthread_mutex_trylock_soloader(pthread_mutex_t_bionic *mutex)
 {
     if (!mutex) return EINVAL;
     pthread_mutex_t *rp = __atomic_load_n(&mutex->real_ptr, __ATOMIC_ACQUIRE);
-    if ((uintptr_t)rp > 0x10000u) return pthread_mutex_trylock(rp);
+    if ((uintptr_t)rp > 0x10000u) return pthr_bionic_rc(pthread_mutex_trylock(rp));
     int rc = _mutex_t_static_init(mutex, NULL);
     if (rc) return rc;
-    return pthread_mutex_trylock(mutex->real_ptr);
+    return pthr_bionic_rc(pthread_mutex_trylock(mutex->real_ptr));
 }
 
 int pthread_mutex_unlock_soloader(pthread_mutex_t_bionic *mutex)
@@ -472,7 +522,7 @@ int pthread_mutex_unlock_soloader(pthread_mutex_t_bionic *mutex)
 
 int pthread_join_soloader(pthread_t thread, void **value_ptr)
 {
-    return pthread_join(thread, value_ptr);
+    return pthr_bionic_rc(pthread_join(thread, value_ptr));
 }
 
 int pthread_cond_init_soloader(pthread_cond_t_bionic *cond,
@@ -483,6 +533,27 @@ int pthread_cond_init_soloader(pthread_cond_t_bionic *cond,
     return _cond_t_static_init(cond, attr);
 }
 
+/* ☠ pte's pthread_cond_destroy takes its global condition-variable list lock and
+ * then has two early returns that never release it: a failed sem_wait, and the
+ * EBUSY from trylock(mtxUnblockLock) when another thread is still inside a signal
+ * or broadcast on this condition variable. The second is an ordinary pattern
+ * ("lock; done = 1; unlock; signal" while the owner sees `done` and destroys).
+ * The lock is a plain kernel mutex, so it then stays held for good, and the next
+ * pthread_cond_init anywhere blocks for ever, under our registry lock, which
+ * hangs every later first use of any mutex or condition variable: the whole game.
+ *
+ * After a failed destroy, release it if this thread still holds it. A kernel
+ * mutex can only be unlocked by its owner, so when the destroy did release it
+ * (the normal EBUSY-with-waiters path), or another thread holds it, the call
+ * fails and changes nothing. Weak, so a pthread library without the symbol
+ * still links; the release is then skipped. */
+extern SceUID pte_cond_list_lock __attribute__((weak));
+static void pte_cond_destroy_release_list_lock(void) {
+    if (&pte_cond_list_lock) {
+        (void)sceKernelUnlockMutex(pte_cond_list_lock, 1);
+    }
+}
+
 int pthread_cond_destroy_soloader(pthread_cond_t_bionic *cond)
 {
     if (!cond) return 0;
@@ -490,7 +561,9 @@ int pthread_cond_destroy_soloader(pthread_cond_t_bionic *cond)
     int index = object_index(cond);
     if (index < 0) { PTHR_UNLOCK return 0; }
     pthread_cond_t *real = cond->real_ptr;
+    if (!registered_live(cond, real)) { PTHR_UNLOCK return 0; }   /* see mutex destroy */
     int ret = pthread_cond_destroy(real);
+    if (ret) pte_cond_destroy_release_list_lock();
     /* Always detach (see pthread_mutex_destroy_soloader). */
     remove_object((unsigned)index);
     __atomic_store_n(&cond->real_ptr, NULL, __ATOMIC_RELEASE);
@@ -526,7 +599,21 @@ static inline int wait_condition(pthread_cond_t_bionic *cond, pthread_mutex_t_bi
     pthread_cond_t *real;
     int rc = resolve_condition(cond, &real);
     if (rc) return rc;
-    return deadline ? pthread_cond_timedwait(real, lock, deadline) : pthread_cond_wait(real, lock);
+    if (!deadline) return pthr_bionic_rc(pthread_cond_wait(real, lock));
+    /* pte turns the deadline into 32-bit milliseconds and then into 32-bit
+     * microseconds, which wraps past about 71 minutes: a long or "forever"
+     * deadline (libc++ clamps to INT32_MAX seconds) timed out after a
+     * pseudo-random 0-71 minutes. Wait at most an hour at a time and report a
+     * capped wait as a wakeup, which a condition variable may always have. */
+    struct timeval now;
+    if (gettimeofday(&now, NULL) == 0 && deadline->tv_sec - now.tv_sec > 3600) {
+        struct timespec capped;
+        capped.tv_sec = now.tv_sec + 3600;
+        capped.tv_nsec = 0;
+        rc = pthread_cond_timedwait(real, lock, &capped);
+        return rc == ETIMEDOUT ? 0 : pthr_bionic_rc(rc);
+    }
+    return pthr_bionic_rc(pthread_cond_timedwait(real, lock, deadline));
 }
 
 int pthread_cond_timedwait_soloader(pthread_cond_t_bionic *cond, pthread_mutex_t_bionic *mutex,
@@ -585,7 +672,24 @@ int pthread_attr_setstacksize_soloader(pthread_attr_t_bionic *attr, size_t stack
 int pthread_setschedparam_soloader(pthread_t thread, int policy,
                                    const struct sched_param *param)
 {
-   return pthread_setschedparam(thread, policy, param);
+    /* ☠ Passed straight to pte, this was a back door around setpriority_soloader's
+     * rule that nothing may run above the game thread. On Android a normal app's
+     * SCHED_OTHER priority range is 0..0, so SDL_SetThreadPriority (which computes
+     * a priority from sched_get_priority_min/max and calls this) changes nothing
+     * there. pte's SCHED_OTHER range is real: HIGH became Vita priority ~145 and
+     * TIME_CRITICAL 128, both above the game thread at 159. Do what Android does:
+     * accept SCHED_OTHER and change nothing; refuse real-time policies, which an
+     * unprivileged Android app is refused too. Thread priorities go through
+     * setpriority, where the loader's policy lives. */
+    (void)thread;
+    (void)param;
+    static int s_logged = 0;
+    if (!s_logged) {
+        s_logged = 1;
+        l_info("THREADPRIO: pthread_setschedparam(policy=%d, prio=%d) ignored, as on Android",
+               policy, param ? param->sched_priority : -1);
+    }
+    return policy == 0 /* SCHED_OTHER */ ? 0 : 1 /* EPERM, same number in bionic */;
 }
 
 int pthread_getschedparam_soloader(pthread_t thread, int *policy,
@@ -683,15 +787,19 @@ int sem_init_soloader (int * uid, int pshared, unsigned int value) {
     if (!uid) { errno = EINVAL; return -1; }
     if (value > 0x7fffffffu) { errno = EINVAL; return -1; }
     *uid = sceKernelCreateSema("sema", 0, (int) value, 0x7fffffff, NULL);
-    if (*uid < 0)
+    if (*uid < 0) {
+        errno = ENOSPC;   /* out of kernel objects; errno was left unset */
         return -1;
+    }
     return 0;
 }
 
 int sem_post_soloader (int * uid) {
     if (!uid) { errno = EINVAL; return -1; }
-    if (sceKernelSignalSema(*uid, 1) < 0)
+    if (sceKernelSignalSema(*uid, 1) < 0) {
+        errno = EINVAL;
         return -1;
+    }
     return 0;
 }
 
@@ -727,7 +835,10 @@ int sem_timedwait_soloader(int *uid, const struct timespec *abstime) {
         int rc = sceKernelWaitSema(*uid, 1, &timeout);
         if (rc >= 0) return 0;
         if (rc != (int)SCE_KERNEL_ERROR_WAIT_TIMEOUT) {
-            errno = rc == (int)SCE_KERNEL_ERROR_WAIT_DELETE ? EINVAL : EINTR;
+            /* Not EINTR: nothing here ever cancels a kernel wait, so any other
+             * error is a deleted or invalid semaphore, and a caller that retries
+             * on EINTR would spin on it for ever without sleeping. */
+            errno = EINVAL;
             return -1;
         }
         if (us <= UINT32_MAX) { errno = ETIMEDOUT; return -1; }
@@ -741,7 +852,7 @@ int sem_wait_soloader (int * uid) {
     }
 
     if (sceKernelWaitSema(*uid, 1, NULL) < 0) {
-        errno = EINTR;
+        errno = EINVAL;   /* see sem_timedwait_soloader: never EINTR */
         return -1;
     }
 

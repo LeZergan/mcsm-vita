@@ -180,6 +180,14 @@ release says otherwise.
   lower a thread are now applied, within a small range below normal. Requests to
   raise a thread are still ignored, as is any request for the game thread itself
   or a thread the loader gave its own priority (audio output, GPU workers).
+- **Idle threads sleep instead of checking 2,000 times a second.** The Vita's
+  thread library leaves thread cancellation on, and while it is on, a thread
+  waiting on a condition variable cannot simply sleep: it wakes every 0.5 ms to
+  check for a cancel request. The game keeps a dozen or more worker threads
+  parked like that, which added up to tens of thousands of useless wake-ups a
+  second on the same cores as the game. Android has no way to cancel a thread,
+  so the loader turns cancellation off on every game thread and those waits
+  now block until they are woken.
 - **Streaming BGRA texture updates reuse one buffer.** Every `glTexSubImage2D`
   in BGRA order (video frames, dynamic UI) allocated and freed a buffer the size
   of the update, up to 2 MB for a full frame, to swap red and blue. Updates up to
@@ -223,6 +231,32 @@ release says otherwise.
   error the game could take as "cannot save".
 - The preference registration on its separate Lua thread now runs as a
   protected call. A Lua error there is logged instead of aborting the game.
+- **Timed waits report a timeout the game understands.** The Vita's thread
+  library returns its own error numbers, and "timed out" is 116 there but 110 on
+  Android, where 110 means something else. Each wait that ran out of time looked
+  like a failure to the game, or like no timeout at all to code that waits again
+  until it sees one. Deadlock and "not supported" codes had the same problem.
+  Waits longer than an hour no longer end early at a random point.
+- **A possible permanent hang is gone.** Destroying a condition variable while
+  another thread was still signalling it could leave a lock inside the thread
+  library held for good. The next new mutex or condition variable then blocked
+  for ever, and the whole game with it. The loader now releases that lock when
+  the destroy fails. Destroying a mutex or condition variable that was never set
+  up (its memory was reused) is no longer passed on, because that could crash.
+- **Bigger thread stacks when the game asks for them.** Requests over 128 KB were
+  cut to 128 KB. The loader's own notes record an engine thread found at the very
+  end of its stack. Requests are now honoured up to 512 KB. If a thread cannot be
+  created at that size, the loader tries again at 128 KB, then 64 KB.
+- **Other engine threads can no longer be raised above the game thread.** Raising
+  a thread's priority through `pthread_setschedparam` did nothing on Android but
+  real changes on the Vita, which could put a thread above the game thread. It
+  now does nothing, as on Android.
+- **A broken semaphore no longer makes a thread spin.** Errors from a deleted or
+  invalid semaphore were reported as "interrupted", which tells the caller to
+  try again at once.
+- **The graphics-context lock no longer spins without sleeping.** It is taken
+  every frame. A higher-priority thread waiting for it could keep the thread
+  holding it from ever running.
 - **No freeze after waking the Vita.** Some firmware paths restart the display's
   refresh counter on resume. The 30 fps limiter already ignored its stale target
   in that case, but its minimum-gap check did not. It could then ask to wait for
