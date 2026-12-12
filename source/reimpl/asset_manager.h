@@ -31,7 +31,6 @@ AAssetDir* AAssetManager_openDir(AAssetManager* mgr, const char* dirName);
 AAsset* AAssetManager_open(AAssetManager* mgr, const char* filename, int mode);
 
 const char* AAssetDir_getNextFileName(AAssetDir* assetDir);
-void AAssetDir_rewind(AAssetDir* assetDir);
 void AAssetDir_close(AAssetDir* assetDir);
 void AAsset_close(AAsset* asset);
 
