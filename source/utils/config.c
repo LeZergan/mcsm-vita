@@ -140,7 +140,9 @@ static void apply_profile(McsmCfg *c, int prof) {
                                  * anim_repair_frame_deltas() in patch.c.
                                  * `anim_dt_repair = off` in graphics.txt restores the
                                  * engine's untouched clocks. */
-    c->anim_dt_snap   = 0;      /* opt-in until a device log shows the jitter */
+    /* Auto smooths small scheduling variations in the performance preset.
+     * Keep explicit choices, throttled animation and unsynced modes separate. */
+    c->anim_dt_snap   = 0;
     c->vb_ring        = 1;      /* spare storage instead of in-place rewrites */
     c->prefs_path_patch = 0;    /* disproved on device, see config.h */
     c->resloc_repair    = 0;    /* unverified; did not fix saving   */
@@ -557,7 +559,12 @@ static void load_cfg(void) {
         if (anonskel[0]) g_cfg.anim_nonskel  = parse_bool(anonskel, g_cfg.anim_nonskel);
         if (arate_hz[0]) { int a = atoi(arate_hz); if (a >= 8000 && a <= 48000) g_cfg.audio_rate = a; }
         if (adtrep[0])   g_cfg.anim_dt_repair = parse_bool(adtrep, g_cfg.anim_dt_repair);
-        if (adtsnap[0])  g_cfg.anim_dt_snap   = parse_bool(adtsnap, g_cfg.anim_dt_snap);
+        const int auto_snap = p == PROF_PERFORMANCE && g_cfg.anim_rate == 1 &&
+            g_cfg.anim_dt_repair && g_cfg.vsync &&
+            (g_cfg.fps_cap == 30 || g_cfg.fps_cap == 60 ||
+             g_cfg.fps_cap == 20 || g_cfg.fps_cap == 15);
+        if (!adtsnap[0] || !strcmp(adtsnap, "auto")) g_cfg.anim_dt_snap = auto_snap;
+        else g_cfg.anim_dt_snap = parse_bool(adtsnap, 0);
         if (vbring[0])   g_cfg.vb_ring        = parse_bool(vbring, g_cfg.vb_ring);
         if (prefpp[0])   g_cfg.prefs_path_patch = parse_bool(prefpp, g_cfg.prefs_path_patch);
         if (reslocr[0])  g_cfg.resloc_repair    = parse_bool(reslocr, g_cfg.resloc_repair);
