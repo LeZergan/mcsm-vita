@@ -115,7 +115,8 @@ release says otherwise.
 - **Repeated JNI warnings no longer write to the card each time.** Warnings and
   errors from the Java emulation are kept in release builds, and each one was
   written to the card at once. A warning the game triggers over and over now
-  logs its first 8 occurrences and then 1 in 1024.
+  logs its first 8 occurrences and then 1 in 1024. Different warnings are
+  counted separately, so a new problem still shows up in the log.
 - **A thread yield no longer sleeps for a millisecond.** The Vita pthread library
   implements `sched_yield` as a 1 ms sleep. On Android a yield costs microseconds,
   so every engine, FMOD or SDL wait loop built on it lost a full millisecond per

@@ -156,7 +156,8 @@ typedef struct program_uniform_cache {
     GLuint program;
     int valid;
     int uniform_count;
-    unsigned stamp; /* LRU age: bumped on create/refresh, oldest is evicted */
+    unsigned stamp; /* LRU age: bumped on create, rebuild and split-resolver use */
+    int link_failed; /* last rebuild found the program unlinked: do not retry it */
     program_uniform_entry uniforms[PROGRAM_UNIFORM_CAP];
 } program_uniform_cache;
 
@@ -832,7 +833,13 @@ static int parse_telltale_register_name(const char *name, int *bank_out, int *in
  * uniforms to the wrong slots: wrong-looking shading, no error, nothing logged. */
 static void uniform_split_memo_forget(GLuint program);
 
-static void program_cache_refresh(GLuint program) {
+/* (Re)build `program`'s name table from GL. Does NOT touch the split memo, so it is
+ * safe for the split resolver to call when only the table was evicted: the layout
+ * has not changed, and forgetting the program's other memoised triples there made
+ * every one of them miss again, rebuild, and forget the rest -- with more than 32
+ * programs in use that cycle never settled. A relink goes through
+ * program_cache_refresh(), which forgets first. */
+static void program_cache_populate(GLuint program) {
     GLint link_status = GL_FALSE;
     GLint active_uniforms = 0;
     GLint max_name_len = 0;
@@ -842,20 +849,19 @@ static void program_cache_refresh(GLuint program) {
     GLint size = 0;
     GLenum type = 0;
 
-    /* Invalidate BEFORE repopulating: the memo describes the OLD layout. */
-    uniform_split_memo_forget(program);
-
     program_uniform_cache *cache = program_cache_get(program, 1);
     if (!cache) {
         return;
     }
 
     cache->valid = 0;
+    cache->link_failed = 0;
     cache->uniform_count = 0;
     cache->stamp = ++g_program_cache_clock;
 
     glGetProgramiv(program, GL_LINK_STATUS, &link_status);
     if (link_status != GL_TRUE) {
+        cache->link_failed = 1;
         return;
     }
 
@@ -892,13 +898,20 @@ static void program_cache_refresh(GLuint program) {
 #ifdef DEBUG_SOLOADER
     static unsigned s_logged = 0;
     if (s_logged++ < 64U || program == 19U) {
-        l_info("glLinkProgram(%u): cached %d active uniforms (reported=%d maxName=%d)",
+        l_info("program %u: cached %d active uniforms (reported=%d maxName=%d)",
                program,
                cache->uniform_count,
                active_uniforms,
                max_name_len);
     }
 #endif
+}
+
+/* Link-time entry: the layout is new, so the memo built on the old one goes first. */
+static void program_cache_refresh(GLuint program) {
+    /* Invalidate BEFORE repopulating: the memo describes the OLD layout. */
+    uniform_split_memo_forget(program);
+    program_cache_populate(program);
 }
 
 GLint glGetUniformLocation_soloader(GLuint program, const GLchar *name) {
@@ -985,12 +998,15 @@ static int gl_uniform4fv_split_resolve(GLuint program, GLint location, GLsizei c
      * was memoised as NO-SPLIT for good, and a register array declared as separate
      * U<bank>_<n> uniforms was then uploaded whole to its first element's location,
      * so elements 1..n-1 never received their values. Rebuild the table from GL
-     * first. refresh() only forgets this program's memo entries, and this triple
-     * has none yet (that is why we are here). */
+     * first -- populate only: the program was not relinked, so its other memoised
+     * triples are still right and must survive. A program whose link failed is
+     * not rebuilt again on every new triple. */
     {
-        const program_uniform_cache *pc = program_cache_get(program, 0);
-        if (!pc || !pc->valid) {
-            program_cache_refresh(program);
+        program_uniform_cache *pc = program_cache_get(program, 0);
+        if (!pc || (!pc->valid && !pc->link_failed)) {
+            program_cache_populate(program);
+        } else {
+            pc->stamp = ++g_program_cache_clock;   /* in use: evict others first */
         }
     }
     const char *base_name = program_cache_name_for_location(program, location);
