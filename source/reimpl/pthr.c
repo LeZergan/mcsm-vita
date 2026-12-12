@@ -15,6 +15,9 @@
 #include <stdio.h>
 #include <errno.h>
 #include <psp2/kernel/clib.h>
+#include <psp2/kernel/error.h>
+#include <sys/time.h>
+#include <stdint.h>
 #include <psp2/kernel/threadmgr.h>
 #include <stdatomic.h>
 
@@ -464,50 +467,49 @@ int pthread_cond_destroy_soloader(pthread_cond_t_bionic *cond)
     return ret;
 }
 
-int pthread_cond_signal_soloader(pthread_cond_t_bionic *cond)
-{
+/* Acquire the published object once. Only first use enters the registry. */
+static inline int resolve_condition(pthread_cond_t_bionic *cond, pthread_cond_t **out) {
     if (!cond) return EINVAL;
-    pthread_cond_t *rc = __atomic_load_n(&cond->real_ptr, __ATOMIC_ACQUIRE);
-    if ((uintptr_t)rc > 0x10000u) return pthread_cond_signal(rc);
-    int rc = _cond_t_static_init(cond, NULL);
-    if (rc) return rc;
-    return pthread_cond_signal(cond->real_ptr);
-}
-
-int pthread_cond_timedwait_soloader(pthread_cond_t_bionic *cond, pthread_mutex_t_bionic *mutex, struct timespec *abstime)
-{
-    if (!cond || !mutex) return EINVAL;
-    if (!abstime) return EINVAL;
-    if ((uintptr_t)__atomic_load_n(&mutex->real_ptr, __ATOMIC_ACQUIRE) <= 0x10000u)
-        return EINVAL; /* wait requires an already locked mutex */
-    if ((uintptr_t)__atomic_load_n(&cond->real_ptr, __ATOMIC_ACQUIRE) <= 0x10000u) {
+    pthread_cond_t *real = __atomic_load_n(&cond->real_ptr, __ATOMIC_ACQUIRE);
+    if ((uintptr_t)real <= 0x10000u) {
         int rc = _cond_t_static_init(cond, NULL);
         if (rc) return rc;
+        real = cond->real_ptr;
     }
-    return pthread_cond_timedwait(cond->real_ptr, mutex->real_ptr, abstime);
+    *out = real;
+    return 0;
 }
 
-
-int pthread_cond_wait_soloader(pthread_cond_t_bionic *cond, pthread_mutex_t_bionic *mutex)
-{
-    if (!cond || !mutex) return EINVAL;
-    if ((uintptr_t)__atomic_load_n(&mutex->real_ptr, __ATOMIC_ACQUIRE) <= 0x10000u)
-        return EINVAL; /* wait requires an already locked mutex */
-    if ((uintptr_t)__atomic_load_n(&cond->real_ptr, __ATOMIC_ACQUIRE) <= 0x10000u) {
-        int rc = _cond_t_static_init(cond, NULL);
-        if (rc) return rc;
-    }
-    return pthread_cond_wait(cond->real_ptr, mutex->real_ptr);
+int pthread_cond_signal_soloader(pthread_cond_t_bionic *cond) {
+    pthread_cond_t *real;
+    int rc = resolve_condition(cond, &real);
+    return rc ? rc : pthread_cond_signal(real);
 }
 
-int pthread_cond_broadcast_soloader(pthread_cond_t_bionic *cond)
-{
-    if (!cond) return EINVAL;
-    pthread_cond_t *rc = __atomic_load_n(&cond->real_ptr, __ATOMIC_ACQUIRE);
-    if ((uintptr_t)rc > 0x10000u) return pthread_cond_broadcast(rc);
-    int rc = _cond_t_static_init(cond, NULL);
+static inline int wait_condition(pthread_cond_t_bionic *cond, pthread_mutex_t_bionic *mutex,
+                                 const struct timespec *deadline) {
+    if (!mutex) return EINVAL;
+    pthread_mutex_t *lock = __atomic_load_n(&mutex->real_ptr, __ATOMIC_ACQUIRE);
+    if ((uintptr_t)lock <= 0x10000u) return EINVAL; /* Must already be held. */
+    pthread_cond_t *real;
+    int rc = resolve_condition(cond, &real);
     if (rc) return rc;
-    return pthread_cond_broadcast(cond->real_ptr);
+    return deadline ? pthread_cond_timedwait(real, lock, deadline) : pthread_cond_wait(real, lock);
+}
+
+int pthread_cond_timedwait_soloader(pthread_cond_t_bionic *cond, pthread_mutex_t_bionic *mutex,
+                                   struct timespec *abstime) {
+    return abstime ? wait_condition(cond, mutex, abstime) : EINVAL;
+}
+
+int pthread_cond_wait_soloader(pthread_cond_t_bionic *cond, pthread_mutex_t_bionic *mutex) {
+    return wait_condition(cond, mutex, NULL);
+}
+
+int pthread_cond_broadcast_soloader(pthread_cond_t_bionic *cond) {
+    pthread_cond_t *real;
+    int rc = resolve_condition(cond, &real);
+    return rc ? rc : pthread_cond_broadcast(real);
 }
 
 int pthread_attr_init_soloader(pthread_attr_t_bionic *attr)
@@ -654,50 +656,43 @@ int sem_post_soloader (int * uid) {
     return 0;
 }
 
-int sem_timedwait_soloader (int * uid, const struct timespec * abstime) {
-    if (!uid) {
-        errno = EINVAL;
-        return -1;
-    }
-
-    uint timeout = 1000;
-    if (sceKernelWaitSema(*uid, 1, &timeout) >= 0)
-        return 0;
-    if (!abstime) {
-        errno = EINVAL;
-        return -1;
-    }
-
-    long long now = (long long) current_timestamp_ms() * 1000; // us
-    long long _timeout = (long long)abstime->tv_sec * 1000000LL + abstime->tv_nsec / 1000; // us
-    long long remaining = _timeout - now;
-    if (remaining <= 0) {
-        errno = ETIMEDOUT;
-        return -1;
-    }
-
-    uint timeout_real = (remaining > 0xFFFFFFFFLL) ? 0xFFFFFFFFu : (uint) remaining;
-    if (sceKernelWaitSema(*uid, 1, &timeout_real) < 0) {
-        errno = ETIMEDOUT;
-        return -1;
-    }
-
-    return 0;
+int sem_trywait_soloader(int *uid) {
+    if (!uid) { errno = EINVAL; return -1; }
+    int rc = sceKernelPollSema(*uid, 1);
+    if (rc >= 0) return 0;
+    errno = (rc == (int)SCE_KERNEL_ERROR_SEMA_ZERO ||
+             rc == (int)SCE_KERNEL_ERROR_WAIT_TIMEOUT) ? EAGAIN : EINVAL;
+    return -1;
 }
 
-int sem_trywait_soloader (int * uid) {
-    if (!uid) {
+int sem_timedwait_soloader(int *uid, const struct timespec *abstime) {
+    /* An immediately available token requires neither a timer nor a
+     * preliminary sleep, even for a deadline that has just passed. */
+    if (sem_trywait_soloader(uid) == 0) return 0;
+    if (errno != EAGAIN) return -1;
+    if (!abstime || abstime->tv_nsec < 0 || abstime->tv_nsec >= 1000000000L) {
         errno = EINVAL;
         return -1;
     }
-
-    uint timeout = 0;
-    if (sceKernelWaitSema(*uid, 1, &timeout) < 0) {
-        errno = EAGAIN;
-        return -1;
+    for (;;) {
+        struct timeval now;
+        if (gettimeofday(&now, NULL)) return -1;
+        if (abstime->tv_sec < now.tv_sec) { errno = ETIMEDOUT; return -1; }
+        uint64_t seconds = (uint64_t)abstime->tv_sec - (uint64_t)now.tv_sec;
+        /* Cap before multiplying. The kernel timeout is in 32-bit
+         * microseconds and is updated in place by the wait. */
+        int64_t us = seconds > 4295 ? (int64_t)UINT32_MAX + 1 :
+            (int64_t)seconds * 1000000 + (abstime->tv_nsec + 999L) / 1000 - now.tv_usec;
+        if (us <= 0) { errno = ETIMEDOUT; return -1; }
+        SceUInt timeout = us > UINT32_MAX ? UINT32_MAX : (SceUInt)us;
+        int rc = sceKernelWaitSema(*uid, 1, &timeout);
+        if (rc >= 0) return 0;
+        if (rc != (int)SCE_KERNEL_ERROR_WAIT_TIMEOUT) {
+            errno = rc == (int)SCE_KERNEL_ERROR_WAIT_DELETE ? EINVAL : EINTR;
+            return -1;
+        }
+        if (us <= UINT32_MAX) { errno = ETIMEDOUT; return -1; }
     }
-
-    return 0;
 }
 
 int sem_wait_soloader (int * uid) {
