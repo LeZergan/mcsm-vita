@@ -41,21 +41,23 @@ static float clamp_float(float value, float min_value, float max_value) {
 }
 
 void coord_normalize(float * x, float * y, float deadzone) {
-    float magnitude = sqrtf((*x * *x) + (*y * *y));
+    const float squared = *x * *x + *y * *y;
     if (deadzone < 0.0f) {
         deadzone = 0.0f;
     } else if (deadzone >= 1.0f) {
         deadzone = 0.999f;
     }
 
-    if (!(magnitude > deadzone)) {
+    if (!(squared > deadzone * deadzone)) {
         *x = 0;
         *y = 0;
         return;
     }
 
-    const float nx = *x / magnitude;
-    const float ny = *y / magnitude;
+    float magnitude = sqrtf(squared);
+    const float inv = 1.0f / magnitude;
+    const float nx = *x * inv;
+    const float ny = *y * inv;
 
     if (magnitude > 1.0f) {
         magnitude = 1.0f;
@@ -67,8 +69,8 @@ void coord_normalize(float * x, float * y, float deadzone) {
 }
 
 static void analog_suppress_center_noise(float *x, float *y) {
-    const float magnitude = sqrtf((*x * *x) + (*y * *y));
-    if (magnitude < ANALOG_ACTIVE_EPSILON) {
+    const float squared = *x * *x + *y * *y;
+    if (squared < ANALOG_ACTIVE_EPSILON * ANALOG_ACTIVE_EPSILON) {
         *x = 0.0f;
         *y = 0.0f;
     }
@@ -150,7 +152,11 @@ static void back_click_update(BackClickState *s, int contact, int32_t keycode) {
 
 void poll_touch_back() {
     SceTouchData back;
-    if (sceTouchPeek(SCE_TOUCH_PORT_BACK, &back, 1) < 0) {
+    if (sceTouchPeek(SCE_TOUCH_PORT_BACK, &back, 1) <= 0 ||
+        back.reportNum > sizeof(back.report) / sizeof(back.report[0])) {
+        /* Finish a pending pulse without inventing a fresh contact edge. */
+        back_click_update(&g_back_l3, g_back_l3.contact_prev, AKEYCODE_BUTTON_THUMBL);
+        back_click_update(&g_back_r3, g_back_r3.contact_prev, AKEYCODE_BUTTON_THUMBR);
         return;
     }
 
@@ -165,68 +171,50 @@ void poll_touch_back() {
     back_click_update(&g_back_r3, contact_r, AKEYCODE_BUTTON_THUMBR);
 }
 
-SceTouchData touch;
-SceTouchData touch_old;
-
-void poll_touch() {
-    /* A failed peek leaves `touch` holding the PREVIOUS poll's contents, which
-     * this function would then diff against touch_old as if it were fresh --
-     * re-reporting stale fingers, or (worse) never producing the UP that frees a
-     * slot in the engine-facing table. Bail instead: skipping a poll is harmless,
-     * inventing input is not. */
-    if (sceTouchPeek(SCE_TOUCH_PORT_FRONT, &touch, 1) < 0) {
-        return;
-    }
-
-    for (int i = 0; i < touch.reportNum; i++) {
-        float x = (float) touch.report[i].x * 960.f / 1920.0f;
-        float y = (float) touch.report[i].y * 544.f / 1088.0f;
-
-        // Check if the finger was down before to distinguish between the Move and Down events
-        int old_index = -1;
-
-        if (touch_old.reportNum > 0) {
-            for (int j = 0; j < touch_old.reportNum; j++) {
-                if (touch.report[i].id == touch_old.report[j].id) {
-                    old_index = j;
-                    break;
-                }
-            }
-        }
-
-        if (old_index < 0) {
-            controls_handler_touch(touch.report[i].id, x, y, CONTROLS_ACTION_DOWN);
-        } else {
-            const float old_x = (float) touch_old.report[old_index].x * 960.f / 1920.0f;
-            const float old_y = (float) touch_old.report[old_index].y * 544.f / 1088.0f;
-            if (fabsf(x - old_x) >= 1.0f || fabsf(y - old_y) >= 1.0f) {
-                controls_handler_touch(touch.report[i].id, x, y, CONTROLS_ACTION_MOVE);
-            }
-        }
-    }
-
-    for (int i = 0; i < touch_old.reportNum; i++) {
-        int finger_up = 1;
-
-        for (int j = 0; j < touch.reportNum; j++) {
-            if (touch.report[j].id == touch_old.report[i].id ) {
-                finger_up = 0;
-                break;
-            }
-        }
-
-        if (finger_up == 1) {
-            float x = (float) touch_old.report[i].x * 960.f / 1920.0f;
-            float y = (float) touch_old.report[i].y * 544.f / 1088.0f;
-
-            controls_handler_touch(touch_old.report[i].id, x, y, CONTROLS_ACTION_UP);
-        }
-    }
-
-    sceClibMemcpy(&touch_old, &touch, sizeof(touch));
+static int find_contact(const SceTouchData *data, int id) {
+    for (unsigned i = 0; i < data->reportNum; ++i)
+        if (data->report[i].id == id) return (int)i;
+    return -1;
 }
 
-static ButtonMapping mapping[] = {
+void poll_touch(void) {
+    static SceTouchData previous;
+    SceTouchData current;
+    if (sceTouchPeek(SCE_TOUCH_PORT_FRONT, &current, 1) <= 0 ||
+        current.reportNum > sizeof(current.report) / sizeof(current.report[0])) return;
+    if (!current.reportNum && !previous.reportNum) return;
+
+    /* Release missing fingers before assigning slots to new ones. A lift
+     * and retap in one poll must leave the new mouse button pressed. */
+    for (unsigned i = 0; i < previous.reportNum; ++i) {
+        const SceTouchReport *old = &previous.report[i];
+        if (find_contact(&current, old->id) < 0)
+            controls_handler_touch(old->id, old->x * 0.5f, old->y * 0.5f, CONTROLS_ACTION_UP);
+    }
+
+    for (unsigned i = 0; i < current.reportNum; ++i) {
+        SceTouchReport *now = &current.report[i];
+        int index = find_contact(&previous, now->id);
+        if (index >= 0) {
+            const SceTouchReport *old = &previous.report[index];
+            int dx = (int)now->x - old->x, dy = (int)now->y - old->y;
+            if (dx > -2 && dx < 2 && dy > -2 && dy < 2) {
+                /* Compare the next sample to the last delivered position.
+                 * Half-pixel steps must eventually become a full drag. */
+                now->x = old->x;
+                now->y = old->y;
+                continue;
+            }
+        }
+        controls_handler_touch(now->id, now->x * 0.5f, now->y * 0.5f,
+                               index < 0 ? CONTROLS_ACTION_DOWN : CONTROLS_ACTION_MOVE);
+    }
+    previous.reportNum = current.reportNum;
+    if (current.reportNum)
+        sceClibMemcpy(previous.report, current.report, current.reportNum * sizeof(current.report[0]));
+}
+
+static const ButtonMapping mapping[] = {
         { SCE_CTRL_UP,        AKEYCODE_DPAD_UP },
         { SCE_CTRL_DOWN,      AKEYCODE_DPAD_DOWN },
         { SCE_CTRL_LEFT,      AKEYCODE_DPAD_LEFT },
@@ -235,25 +223,8 @@ static ButtonMapping mapping[] = {
         { SCE_CTRL_CIRCLE,    AKEYCODE_BUTTON_B },
         { SCE_CTRL_SQUARE,    AKEYCODE_BUTTON_X },
         { SCE_CTRL_TRIANGLE,  AKEYCODE_BUTTON_Y },
-        /* ★ 2026-08-06 — ACCEPT BOTH SHOULDER ENCODINGS.
-         *
-         * psp2/ctrl.h defines TWO distinct bits per shoulder:
-         *     SCE_CTRL_LTRIGGER = SCE_CTRL_L2 = 0x0100   SCE_CTRL_L1 = 0x0400
-         *     SCE_CTRL_RTRIGGER = SCE_CTRL_R2 = 0x0200   SCE_CTRL_R1 = 0x0800
-         * Which one a press sets depends on the pad and the sampling mode: the
-         * handheld's own shoulders report as the TRIGGER bits, while an external
-         * DualShock (PS TV) and some extended-mode paths report L1/R1. This table
-         * only listed L1/R1, so on any path that reports the trigger bit the
-         * shoulder produced no event at all -- "L is kinda fucked" while the other
-         * side happens to work.
-         *
-         * Listing both bits per side means the press is seen either way. A pad that
-         * sets BOTH at once would deliver two edges, which is exactly what the
-         * per-side latch in controls_handler_key() collapses. */
-        { SCE_CTRL_LTRIGGER,  AKEYCODE_BUTTON_L1 },
-        { SCE_CTRL_RTRIGGER,  AKEYCODE_BUTTON_R1 },
-        { SCE_CTRL_L1,        AKEYCODE_BUTTON_L1 },
-        { SCE_CTRL_R1,        AKEYCODE_BUTTON_R1 },
+        /* Shoulders are handled once per side by controls_shoulder_level_sync.
+         * A change of encoding while held must never synthesize a release. */
         { SCE_CTRL_START,     AKEYCODE_BUTTON_START },
         { SCE_CTRL_SELECT,    AKEYCODE_BUTTON_SELECT },
 };
@@ -320,7 +291,7 @@ void poll_pad() {
      * poll_touch() twenty lines below already got this right, and its comment states
      * the rule this path was missing: skipping a poll is harmless, inventing input is
      * not. Same rule, same fix. */
-    if (sceCtrlPeekBufferPositiveExt2(0, &pad, 1) < 0) {
+    if (sceCtrlPeekBufferPositiveExt2(0, &pad, 1) <= 0) {
         return;
     }
 
@@ -331,14 +302,14 @@ void poll_pad() {
     released_buttons = ~current_buttons & old_buttons;
 
     /* Reconcile the shoulder latch in main.c against the REAL button levels every
-     * poll. Either encoding counts as pressed (see the mapping table). Without
+     * poll. Either encoding counts as pressed. Without
      * this a single missed edge -- failed peek, suspend, background gate -- leaves
      * one side latched and silently eats every later press of that shoulder. */
     controls_shoulder_level_sync(
         (current_buttons & (SCE_CTRL_LTRIGGER | SCE_CTRL_L1)) != 0,
         (current_buttons & (SCE_CTRL_RTRIGGER | SCE_CTRL_R1)) != 0);
 
-    for (int i = 0; i < sizeof(mapping) / sizeof(ButtonMapping); i++) {
+    for (unsigned i = 0; (pressed_buttons | released_buttons) && i < sizeof(mapping) / sizeof(mapping[0]); ++i) {
         if (pressed_buttons & mapping[i].sce_button) {
             controls_handler_key(mapping[i].android_button, CONTROLS_ACTION_DOWN);
         }
