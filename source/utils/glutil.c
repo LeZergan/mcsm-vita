@@ -2859,6 +2859,22 @@ static int mcsm_unpack_needs_repack(GLenum fmt, GLenum type, GLsizei w, GLint al
  * a full 960x544 frame with room to spare. Bigger uploads allocate per call. */
 #define TEXSUB_SCRATCH_MAX ((size_t)1024u * 640u * 4u)
 
+/* One GL thread. The driver consumes sub-image data before returning.
+ * Size the scratch for the actual output, including half-resolution tiles. */
+static uint8_t *texture_upload_scratch(size_t bytes) {
+    static uint8_t *scratch;
+    static size_t capacity;
+    if (!bytes || bytes > TEXSUB_SCRATCH_MAX) return NULL;
+    if (capacity < bytes) {
+        size_t next = (bytes + 0xffffu) & ~(size_t)0xffffu;
+        if (next > TEXSUB_SCRATCH_MAX) next = TEXSUB_SCRATCH_MAX;
+        free(scratch);
+        scratch = malloc(next);
+        capacity = scratch ? next : 0;
+    }
+    return scratch;
+}
+
 static void bgra_swizzle_to_rgba(uint8_t *dst, const uint8_t *src, size_t pixel_count) {
     size_t i = 0;
 #ifdef __ARM_NEON
@@ -3292,17 +3308,20 @@ void glCompressedTexSubImage2D_soloader(GLenum target, GLint level, GLint xoffse
     }
 }
 
-/* Box-downsample an RGBA8888 image by 2x. Returns a malloc'd buffer (caller
- * frees) or NULL on failure. Used to shrink the menu's large 1024² RGBA art:
- * those are the dominant GPU consumer (~32MB of the ~47MB texture load) and the
- * engine samples with normalized UVs, so a half-res copy renders identically. */
-static uint8_t *downsample_rgba8888_2x(const uint8_t *src, int w, int h, uint8_t *owned) {
+/* A channel permutation commutes with the 2x2 integer average. Convert
+ * BGRA after averaging so a half-size upload never needs a full-size
+ * RGBA intermediate. The output is always in the driver's RGBA order. */
+static uint8_t *downsample_rgba8888_2x(const uint8_t *src, int w, int h,
+                                      uint8_t *owned, int src_bgra) {
     size_t bytes;
     if (!src || !rgba8888_byte_count(w, h, &bytes)) return NULL;
     int dw = w >> 1, dh = h >> 1;
     if (dw < 1 || dh < 1) return NULL;
-    /* A forward 2x2 reduction writes behind its input. Reuse only our
-     * conversion buffer, never the game's source memory. */
+    /* Scratch storage or an in-place reduction of our own PVR conversion.
+     * Never write to the game's source memory. */
+#ifdef __ARM_NEON
+    const uint8x8_t swap_rb = { 2, 1, 0, 3, 6, 5, 4, 7 };
+#endif
     uint8_t *dst = owned ? owned : (uint8_t *)malloc((size_t)dw * (size_t)dh * 4u);
     if (!dst) return NULL;
     for (int y = 0; y < dh; y++) {
@@ -3320,7 +3339,9 @@ static uint8_t *downsample_rgba8888_2x(const uint8_t *src, int w, int h, uint8_t
             uint16x8_t sums = vaddq_u16(
                 vcombine_u16(vget_low_u16(left), vget_low_u16(right)),
                 vcombine_u16(vget_high_u16(left), vget_high_u16(right)));
-            vst1_u8(d, vshrn_n_u16(sums, 2));
+            uint8x8_t pair = vshrn_n_u16(sums, 2);
+            if (src_bgra) pair = vtbl1_u8(pair, swap_rb);
+            vst1_u8(d, pair);
         }
 #endif
         for (; x < dw; x++) {
@@ -3328,9 +3349,11 @@ static uint8_t *downsample_rgba8888_2x(const uint8_t *src, int w, int h, uint8_t
             const uint8_t *b = a + 4;
             const uint8_t *c = r1 + (size_t)(x * 2) * 4;
             const uint8_t *e = c + 4;
-            d[0] = (uint8_t)(((int)a[0] + b[0] + c[0] + e[0]) >> 2);
+            const uint8_t first = (uint8_t)(((int)a[0] + b[0] + c[0] + e[0]) >> 2);
+            const uint8_t third = (uint8_t)(((int)a[2] + b[2] + c[2] + e[2]) >> 2);
+            d[0] = src_bgra ? third : first;
             d[1] = (uint8_t)(((int)a[1] + b[1] + c[1] + e[1]) >> 2);
-            d[2] = (uint8_t)(((int)a[2] + b[2] + c[2] + e[2]) >> 2);
+            d[2] = src_bgra ? first : third;
             d[3] = (uint8_t)(((int)a[3] + b[3] + c[3] + e[3]) >> 2);
             d += 4;
         }
@@ -3605,19 +3628,11 @@ void glTexImage2D_soloader(GLenum target, GLint level, GLint internalformat,
      * so an out-of-memory texture would have surfaced as "some textures look wrong",
      * with nothing in the log to connect it to an allocation. Report it loudly and
      * take the deterministic-but-swapped result. */
-    if (format == GL_BGRA_EXT && type == GL_UNSIGNED_BYTE) {
+    const int src_bgra = format == GL_BGRA_EXT && type == GL_UNSIGNED_BYTE;
+    if (src_bgra) {
         upload_internalformat = GL_RGBA;
         upload_format = GL_RGBA;
-        if (pixels) {
-            converted = convert_bgra_to_rgba((const uint8_t *)pixels, width, height);
-            if (converted) {
-                upload_pixels = converted;
-            } else {
-                l_error("glTexImage2D: BGRA->RGBA conversion could not allocate for "
-                        "%dx%d — uploading the original pointer as GL_RGBA, so THIS "
-                        "TEXTURE WILL HAVE RED AND BLUE SWAPPED", width, height);
-            }
-        }
+        /* Defer conversion until the storage dimensions are known. */
     }
 #ifdef USE_PVR_PSP2
     /* PVR-only: 16-bit 565/4444 must be promoted to RGBA8888. vitaGL/GXM accept
@@ -3781,7 +3796,7 @@ void glTexImage2D_soloader(GLenum target, GLint level, GLint internalformat,
      * full size corrupts CDRAM (black menu / GPUCRASH). Requiring upload_pixels
      * makes the 512 threshold SAFE. */
     if (can_halve && width >= dsamp_min_dim_effective && height >= dsamp_min_dim_effective) {
-        downsampled = downsample_rgba8888_2x(upload_pixels, width, height, converted);
+        downsampled = downsample_rgba8888_2x(upload_pixels, width, height, converted, src_bgra);
         if (downsampled) {
             upload_pixels = downsampled;
             dsamp_mark((GLuint)s_texlru_bound);
@@ -3793,6 +3808,15 @@ void glTexImage2D_soloader(GLenum target, GLint level, GLint internalformat,
             }
             width >>= 1;
             height >>= 1;
+        }
+    }
+    if (src_bgra && pixels && !downsampled) {
+        converted = convert_bgra_to_rgba((const uint8_t *)pixels, width, height);
+        if (converted) {
+            upload_pixels = converted;
+        } else {
+            l_error("glTexImage2D: cannot convert %dx%d BGRA, red and blue will be swapped",
+                    width, height);
         }
     }
     if (target == GL_TEXTURE_2D && level == 0 && !downsampled) {
@@ -3944,48 +3968,23 @@ void glTexSubImage2D_soloader(GLenum target, GLint level, GLint xoffset,
     uint8_t *converted = NULL;      /* converted pixels, possibly the scratch below */
     uint8_t *converted_heap = NULL; /* what this call must free: never the scratch */
 
-    /* Same conversion, same reasoning, and the same "do not remove it again" note as
-     * glTexImage2D_soloader above -- including why the failure path shouts. This is
-     * the STREAMING path (video frames, dynamic UI), so it recurs during play rather
-     * than only at load, which makes a silent wrong-channel upload here even harder
-     * to trace back to an allocation failure.
-     *
-     * Streaming uploads reuse one grow-only scratch buffer instead of a malloc and
-     * free of up to a full frame (2 MB at 960x544) per call. vitaGL copies the
-     * pixels into the texture before glTexSubImage2D returns and GL runs on one
-     * thread, so the buffer is free again by the next call. Larger uploads, or a
-     * failed grow, take the per-call allocation as before. */
-    if (format == GL_BGRA_EXT && type == GL_UNSIGNED_BYTE) {
+    const int into_halved = target == GL_TEXTURE_2D && level == 0 && dsamp_is(s_texlru_bound);
+    const int src_bgra = format == GL_BGRA_EXT && type == GL_UNSIGNED_BYTE;
+    if (src_bgra) {
         upload_format = GL_RGBA;
-        static uint8_t *s_texsub_scratch;
-        static size_t s_texsub_scratch_cap;
-        size_t bytes = 0;
-        if (pixels && rgba8888_byte_count(width, height, &bytes) &&
-            bytes <= TEXSUB_SCRATCH_MAX) {
-            if (s_texsub_scratch_cap < bytes) {
-                /* Round up to 64 KB so a run of slightly growing tiles does not
-                 * reallocate on each one. */
-                size_t cap = (bytes + 0xFFFFu) & ~(size_t)0xFFFFu;
-                if (cap > TEXSUB_SCRATCH_MAX) cap = TEXSUB_SCRATCH_MAX;
-                free(s_texsub_scratch);
-                s_texsub_scratch = (uint8_t *)malloc(cap);
-                s_texsub_scratch_cap = s_texsub_scratch ? cap : 0;
+        if (!into_halved && pixels) {
+            size_t bytes = 0;
+            if (!rgba8888_byte_count(width, height, &bytes)) return;
+            converted = texture_upload_scratch(bytes);
+            if (converted) {
+                bgra_swizzle_to_rgba(converted, (const uint8_t *)pixels, bytes / 4u);
+            } else {
+                converted = convert_bgra_to_rgba((const uint8_t *)pixels, width, height);
+                converted_heap = converted;
             }
-            if (s_texsub_scratch) {
-                bgra_swizzle_to_rgba(s_texsub_scratch, (const uint8_t *)pixels, bytes / 4U);
-                converted = s_texsub_scratch;
-            }
-        }
-        if (!converted) {
-            converted = convert_bgra_to_rgba((const uint8_t *)pixels, width, height);
-            converted_heap = converted;
-        }
-        if (converted) {
-            upload_pixels = converted;
-        } else if (pixels) {
-            l_error("glTexSubImage2D: BGRA->RGBA conversion could not allocate for "
-                    "%dx%d — uploading the original pointer as GL_RGBA, so THIS "
-                    "TEXTURE WILL HAVE RED AND BLUE SWAPPED", width, height);
+            if (converted) upload_pixels = converted;
+            else l_error("glTexSubImage2D: cannot convert %dx%d BGRA, red and blue will be swapped",
+                         width, height);
         }
     }
 #ifdef USE_PVR_PSP2
@@ -4019,7 +4018,6 @@ void glTexSubImage2D_soloader(GLenum target, GLint level, GLint xoffset,
     /* If glTexImage2D halved this texture's storage, downsample the sub-image
      * data and halve its region so it matches the 512² allocation. */
     uint8_t *sub_ds = NULL;
-    const int into_halved = level == 0 && dsamp_is((GLuint)s_texlru_bound);
     if (into_halved &&
         !(upload_type == GL_UNSIGNED_BYTE && upload_format == GL_RGBA &&
           upload_pixels && width >= 2 && height >= 2)) {
@@ -4039,15 +4037,18 @@ void glTexSubImage2D_soloader(GLenum target, GLint level, GLint xoffset,
         return;
     }
     if (into_halved) {
-        sub_ds = downsample_rgba8888_2x(upload_pixels, width, height, converted);
-        if (!sub_ds) { free(converted_heap); return; }
-        if (sub_ds) {
-            upload_pixels = sub_ds;
-            xoffset >>= 1;
-            yoffset >>= 1;
-            width  >>= 1;
-            height >>= 1;
+        if (!converted) {
+            size_t bytes = 0;
+            if (!rgba8888_byte_count(width >> 1, height >> 1, &bytes)) return;
+            converted = texture_upload_scratch(bytes);
         }
+        sub_ds = downsample_rgba8888_2x(upload_pixels, width, height, converted, src_bgra);
+        if (!sub_ds) { free(converted_heap); return; }
+        upload_pixels = sub_ds;
+        xoffset >>= 1;
+        yoffset >>= 1;
+        width >>= 1;
+        height >>= 1;
     }
 
     GLenum pre_err = drain_gl_errors_limited();
