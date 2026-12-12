@@ -73,6 +73,40 @@ const unsigned int __page_size = PAGE_SIZE;
  * strlen is the single highest-frequency libc string call in the C++ engine. */
 static size_t strlen_sce(const char *s) { return sceClibStrnlen(s, 0x7FFFFFFF); }
 
+/* The game imports libm through function pointers. Normalizing vectors and
+ * quaternions must not turn into a software square-root loop. Request scalar
+ * VFP sqrt for normal positive arguments, with reciprocal estimates disabled.
+ * A real library call for negatives, signed zeros, subnormals, infinities
+ * and NaNs retains the original domain and special-value behavior. */
+#if defined(__GNUC__) && !defined(__clang__) && defined(__ARM_FP) && (__ARM_FP & 4)
+__attribute__((optimize("no-fast-math","no-math-errno")))
+static float mcsm_sqrtf(float x) {
+    uint32_t bits;
+    __builtin_memcpy(&bits, &x, sizeof(bits));
+    if (bits >= 0x00800000u && bits < 0x7f800000u)
+        return __builtin_sqrtf(x);
+    static float (*volatile fallback)(float) = sqrtf;
+    return fallback(x);
+}
+#else
+#define mcsm_sqrtf sqrtf
+#endif
+
+#if defined(__GNUC__) && !defined(__clang__) && defined(__ARM_FP) && (__ARM_FP & 8)
+__attribute__((optimize("no-fast-math","no-math-errno")))
+static double mcsm_sqrt(double x) {
+    uint64_t bits;
+    __builtin_memcpy(&bits, &x, sizeof(bits));
+    const uint32_t hi = (uint32_t)(bits >> 32);
+    if (hi >= 0x00100000u && hi < 0x7ff00000u)
+        return __builtin_sqrt(x);
+    static double (*volatile fallback)(double) = sqrt;
+    return fallback(x);
+}
+#else
+#define mcsm_sqrt sqrt
+#endif
+
 extern void * _ZNSt9exceptionD2Ev;
 extern void * _ZSt17__throw_bad_allocv;
 extern void * _ZSt9terminatev;
@@ -449,8 +483,8 @@ so_default_dynlib default_dynlib[] = {
         { "sinf", (uintptr_t)&sinf },
         { "sinh", (uintptr_t)&sinh },
         { "sinhf", (uintptr_t)&sinhf },
-        { "sqrt", (uintptr_t)&sqrt },
-        { "sqrtf", (uintptr_t)&sqrtf },
+        { "sqrt", (uintptr_t)&mcsm_sqrt },
+        { "sqrtf", (uintptr_t)&mcsm_sqrtf },
         { "tan", (uintptr_t)&tan },
         { "tanf", (uintptr_t)&tanf },
         { "tanh", (uintptr_t)&tanh },
