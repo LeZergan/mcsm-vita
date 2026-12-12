@@ -227,6 +227,7 @@ extern "C"
 
         bit_buf = num_bits = dist = counter = num_extra = r->m_zhdr0 = r->m_zhdr1 = 0;
         r->m_z_adler32 = r->m_check_adler32 = 1;
+        r->m_window_filled = 0;
         if (decomp_flags & TINFL_FLAG_PARSE_ZLIB_HEADER)
         {
             TINFL_GET_BYTE(1, r->m_zhdr0);
@@ -533,14 +534,19 @@ extern "C"
                     }
 
                     dist_from_out_buf_start = pOut_buf_cur - pOut_buf_start;
-                    if ((dist == 0 || dist > dist_from_out_buf_start || dist_from_out_buf_start == 0) && (decomp_flags & TINFL_FLAG_USING_NON_WRAPPING_OUTPUT_BUF))
+                    /* Reserved length/distance codes have zero base. A wrapping
+                     * buffer is not valid history until it has actually filled.
+                     * Never read unwritten bytes from a previous stream. */
+                    if (!counter || !dist ||
+                        (dist > dist_from_out_buf_start &&
+                         ((decomp_flags & TINFL_FLAG_USING_NON_WRAPPING_OUTPUT_BUF) || !r->m_window_filled)))
                     {
                         TINFL_CR_RETURN_FOREVER(37, TINFL_STATUS_FAILED);
                     }
 
                     pSrc = pOut_buf_start + ((dist_from_out_buf_start - dist) & out_buf_size_mask);
 
-                    if ((MZ_MAX(pOut_buf_cur, pSrc) + counter) > pOut_buf_end)
+                    if (counter > (size_t)(pOut_buf_end - MZ_MAX(pOut_buf_cur, pSrc)))
                     {
                         while (counter--)
                         {
@@ -552,8 +558,18 @@ extern "C"
                         }
                         continue;
                     }
+                    else if (dist == 1 && counter >= 16)
+                    {
+                        TINFL_MEMSET(pOut_buf_cur, *pSrc, counter);
+                        pOut_buf_cur += counter;
+                        continue;
+                    }
 #if MINIZ_USE_UNALIGNED_LOADS_AND_STORES
-                    else if ((counter >= 9) && (counter <= dist))
+                    /* A repeating match can overlap as a whole. Each sequential
+                     * eight-byte copy must be disjoint, including across a ring
+                     * wrap where the source can be ahead by less than eight. */
+                    else if ((counter >= 8) && dist >= 8 &&
+                             (pSrc < pOut_buf_cur || (size_t)(pSrc - pOut_buf_cur) >= 8))
                     {
                         const mz_uint8 *pSrc_end = pSrc + (counter & ~7);
                         do
@@ -646,8 +662,14 @@ extern "C"
         r->m_dist_from_out_buf_start = dist_from_out_buf_start;
         *pIn_buf_size = pIn_buf_cur - pIn_buf_next;
         *pOut_buf_size = pOut_buf_cur - pOut_buf_next;
+        if (!(decomp_flags & TINFL_FLAG_USING_NON_WRAPPING_OUTPUT_BUF) &&
+            pOut_buf_cur == pOut_buf_end && pOut_buf_end != pOut_buf_start)
+            r->m_window_filled = 1;
         if ((decomp_flags & (TINFL_FLAG_PARSE_ZLIB_HEADER | TINFL_FLAG_COMPUTE_ADLER32)) && (status >= 0))
         {
+#ifdef MCSM_ADLER32
+            r->m_check_adler32 = MCSM_ADLER32(r->m_check_adler32, pOut_buf_next, *pOut_buf_size);
+#else
             const mz_uint8 *ptr = pOut_buf_next;
             size_t buf_len = *pOut_buf_size;
             mz_uint32 i, s1 = r->m_check_adler32 & 0xffff, s2 = r->m_check_adler32 >> 16;
@@ -672,6 +694,7 @@ extern "C"
                 block_len = 5552;
             }
             r->m_check_adler32 = (s2 << 16) + s1;
+#endif
             if ((status == TINFL_STATUS_DONE) && (decomp_flags & TINFL_FLAG_PARSE_ZLIB_HEADER) && (r->m_check_adler32 != r->m_z_adler32))
                 status = TINFL_STATUS_ADLER32_MISMATCH;
         }
