@@ -45,10 +45,10 @@ enum {
 
 #define PTHR_INLINE static inline __attribute__((always_inline))
 
-void * initializedObjects[PTHR_MAX_OBJECTS] = {0};
+static void **initializedObjects;
 static SceKernelLwMutexWork pthr_mutex;
 static atomic_int pthr_state = ATOMIC_VAR_INIT(0);
-static unsigned object_count;
+static unsigned object_count, object_capacity;
 
 /* Publish the work area only after the kernel has initialized it. */
 static int registry_lock(void) {
@@ -79,6 +79,18 @@ static int object_index(const void *object) {
 static void remove_object(unsigned index) {
     initializedObjects[index] = initializedObjects[--object_count];
     initializedObjects[object_count] = NULL;
+}
+
+/* Grow rather than fail: a full fixed table used to only lose dedup, but
+ * refusing here would make every later lock/wait on a new object fail. */
+static int reserve_object(void) {
+    if (object_count < object_capacity) return 0;
+    unsigned capacity = object_capacity ? object_capacity * 2 : PTHR_MAX_OBJECTS;
+    void **grown = realloc(initializedObjects, capacity * sizeof(*grown));
+    if (!grown) return ENOMEM;
+    initializedObjects = grown;
+    object_capacity = capacity;
+    return 0;
 }
 
 int forgetObject(const void *object) {
@@ -114,9 +126,10 @@ PTHR_INLINE int _mutex_t_static_init(pthread_mutex_t_bionic * mutex, const pthre
         PTHR_UNLOCK
         return 0;
     }
-    if (object_count >= PTHR_MAX_OBJECTS) {
+    ret = reserve_object();
+    if (ret) {
         PTHR_UNLOCK
-        return EAGAIN;
+        return ret;
     }
 
     if (attr) {
@@ -171,9 +184,10 @@ PTHR_INLINE int _cond_t_static_init(pthread_cond_t_bionic * cond, const pthread_
         PTHR_UNLOCK
         return 0;
     }
-    if (object_count >= PTHR_MAX_OBJECTS) {
+    ret = reserve_object();
+    if (ret) {
         PTHR_UNLOCK
-        return EAGAIN;
+        return ret;
     }
 
     pthread_cond_t *real = malloc(sizeof(pthread_cond_t));
@@ -394,11 +408,12 @@ int pthread_mutex_destroy_soloader(pthread_mutex_t_bionic *mutex)
     if (index < 0) { PTHR_UNLOCK return 0; }
     pthread_mutex_t *real = mutex->real_ptr;
     int ret = pthread_mutex_destroy(real);
-    if (!ret) {
-        remove_object((unsigned)index);
-        __atomic_store_n(&mutex->real_ptr, NULL, __ATOMIC_RELEASE);
-        free(real);
-    }
+    /* Always detach: libc++/SDL free the storage even after EBUSY, and a
+     * stale entry would make a new object at this address skip init.
+     * A busy object is leaked rather than freed under its users. */
+    remove_object((unsigned)index);
+    __atomic_store_n(&mutex->real_ptr, NULL, __ATOMIC_RELEASE);
+    if (!ret) free(real);
     PTHR_UNLOCK
     return ret;
 }
@@ -458,11 +473,10 @@ int pthread_cond_destroy_soloader(pthread_cond_t_bionic *cond)
     if (index < 0) { PTHR_UNLOCK return 0; }
     pthread_cond_t *real = cond->real_ptr;
     int ret = pthread_cond_destroy(real);
-    if (!ret) {
-        remove_object((unsigned)index);
-        __atomic_store_n(&cond->real_ptr, NULL, __ATOMIC_RELEASE);
-        free(real);
-    }
+    /* Always detach (see pthread_mutex_destroy_soloader). */
+    remove_object((unsigned)index);
+    __atomic_store_n(&cond->real_ptr, NULL, __ATOMIC_RELEASE);
+    if (!ret) free(real);
     PTHR_UNLOCK
     return ret;
 }
@@ -499,7 +513,8 @@ static inline int wait_condition(pthread_cond_t_bionic *cond, pthread_mutex_t_bi
 
 int pthread_cond_timedwait_soloader(pthread_cond_t_bionic *cond, pthread_mutex_t_bionic *mutex,
                                    struct timespec *abstime) {
-    return abstime ? wait_condition(cond, mutex, abstime) : EINVAL;
+    /* bionic treats a NULL deadline as an untimed wait. */
+    return wait_condition(cond, mutex, abstime);
 }
 
 int pthread_cond_wait_soloader(pthread_cond_t_bionic *cond, pthread_mutex_t_bionic *mutex) {

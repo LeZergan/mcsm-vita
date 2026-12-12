@@ -27,6 +27,7 @@
 #include <dirent.h>
 #include <time.h>
 #include <sys/stat.h>
+#include <stdatomic.h>
 
 #include "reimpl/mem.h"
 #include "utils/glutil.h"
@@ -54,7 +55,54 @@ extern void mcsm_register_virtual_controller(void);
 #define MCSM_DIAG_COUNTER(name) enum { name = 0 }
 #endif
 
+/* ★ HOOKS CALL THE ORIGINAL THROUGH A CAVE, NOT BY REWRITING LIVE CODE.
+ *
+ * so_util's SO_CONTINUE restores the stolen instructions, calls, and re-patches:
+ * four kernel calls (two kubridge memcpys, two cache flushes) on EVERY call of a
+ * hooked function, and for the duration of the call the function is unhooked. That
+ * is a CPU cost on hot hooks -- the per-frame GameEngine_Loop / Render / BeginFrame
+ * trio, and the Lua save/redirect hooks (luaLoad, luaPropertyGet/Set/Exists,
+ * luaResourceExists ...) that scripts can hit hundreds of times a frame -- and it is
+ * a race: a second thread entering the function mid-rewrite executes half-patched
+ * code, which is exactly the crash this file documents for Camera::SetFarClip.
+ *
+ * hook_symbol_checked() now gives every hook whose two stolen instructions are a
+ * plain stack-frame prologue a relocated trampoline (mcsm_auto_tramp below), and
+ * these macros call through it. Anything that does not qualify -- Thumb, a
+ * position-dependent instruction, or a prologue that is not unmistakably frame
+ * setup -- keeps the original rewrite path exactly as before. */
+static uintptr_t mcsm_tramp_for(uintptr_t addr);
+extern uintptr_t so_alloc_arena(so_module *so, uintptr_t range, uintptr_t dst, size_t sz);
+
+/* A hook stacked on an already-hooked address saved the first hook's LDR PC as its
+ * "original" bytes; it must keep chaining through the rewrite path into that first
+ * handler, never jump past it via the table's trampoline for the address. */
+#define MCSM_HOOK_TRAMP(h) \
+    ((h).orig_instr[0] != 0xE51FF004u ? mcsm_tramp_for((h).addr) : (uintptr_t)0)
+
+#undef SO_CONTINUE
+#define SO_CONTINUE(type, h, ...) ({ \
+    const uintptr_t tramp_ = MCSM_HOOK_TRAMP(h); \
+    type r_; \
+    if (tramp_) { \
+        r_ = ((type(*)())tramp_)(__VA_ARGS__); \
+    } else { \
+        kuKernelCpuUnrestrictedMemcpy((void *)(h).addr, (h).orig_instr, sizeof((h).orig_instr)); \
+        kuKernelFlushCaches((void *)(h).addr, sizeof((h).orig_instr)); \
+        r_ = (h).thumb_addr ? ((type(*)())(h).thumb_addr)(__VA_ARGS__) \
+                            : ((type(*)())(h).addr)(__VA_ARGS__); \
+        kuKernelCpuUnrestrictedMemcpy((void *)(h).addr, (h).patch_instr, sizeof((h).patch_instr)); \
+        kuKernelFlushCaches((void *)(h).addr, sizeof((h).patch_instr)); \
+    } \
+    r_; \
+})
+
 #define SO_CONTINUE_VOID(h, ...) do { \
+    const uintptr_t tramp_ = MCSM_HOOK_TRAMP(h); \
+    if (tramp_) { \
+        ((void(*)())tramp_)(__VA_ARGS__); \
+        break; \
+    } \
     kuKernelCpuUnrestrictedMemcpy((void *)(h).addr, (h).orig_instr, sizeof((h).orig_instr)); \
     kuKernelFlushCaches((void *)(h).addr, sizeof((h).orig_instr)); \
     if ((h).thumb_addr) { \
@@ -102,6 +150,7 @@ static so_hook g_hook_fmod_studio_initialize;
  * the same validated cave builder and retain SO_CONTINUE as a fail-safe fallback. */
 static uintptr_t mcsm_build_tramp(so_hook *h);
 static uintptr_t mcsm_build_metrics_new_frame_tramp(so_hook *h);
+static int mcsm_insn_is_relocatable(uint32_t insn);
 
 
 static uintptr_t g_renderframe_push_view_addr = 0;
@@ -289,6 +338,87 @@ static void resolve_fmod_audio_symbols(void) {
     }
 }
 
+/* hook address -> relocated-prologue trampoline. Filled while hooks are installed
+ * (boot, single-threaded in practice; inserts are still serialised and published
+ * tramp-before-addr), read lock-free by every SO_CONTINUE afterwards. */
+#define MCSM_TRAMP_SLOTS 512u
+static struct { uintptr_t addr; uintptr_t tramp; } g_tramp_tab[MCSM_TRAMP_SLOTS];
+static atomic_flag g_tramp_tab_lock = ATOMIC_FLAG_INIT;
+
+static unsigned mcsm_tramp_slot(uintptr_t addr) {
+    return (unsigned)(((uint32_t)(addr >> 2) * 2654435761u) >> 23) & (MCSM_TRAMP_SLOTS - 1u);
+}
+
+static uintptr_t mcsm_tramp_for(uintptr_t addr) {
+    if (!addr) return 0;
+    for (unsigned n = 0, i = mcsm_tramp_slot(addr); n < MCSM_TRAMP_SLOTS;
+         ++n, i = (i + 1u) & (MCSM_TRAMP_SLOTS - 1u)) {
+        const uintptr_t a = __atomic_load_n(&g_tramp_tab[i].addr, __ATOMIC_ACQUIRE);
+        if (a == addr) return g_tramp_tab[i].tramp;
+        if (!a) return 0;
+    }
+    return 0;
+}
+
+static void mcsm_tramp_register(uintptr_t addr, uintptr_t tramp) {
+    if (!addr || !tramp) return;
+    while (atomic_flag_test_and_set_explicit(&g_tramp_tab_lock, memory_order_acquire)) {}
+    for (unsigned n = 0, i = mcsm_tramp_slot(addr); n < MCSM_TRAMP_SLOTS;
+         ++n, i = (i + 1u) & (MCSM_TRAMP_SLOTS - 1u)) {
+        if (g_tramp_tab[i].addr == addr) break;          /* first registration wins */
+        if (!g_tramp_tab[i].addr) {
+            g_tramp_tab[i].tramp = tramp;
+            __atomic_store_n(&g_tramp_tab[i].addr, addr, __ATOMIC_RELEASE);
+            break;
+        }
+    }
+    atomic_flag_clear_explicit(&g_tramp_tab_lock, memory_order_release);
+}
+
+/* ARM, unconditional, and unmistakably frame setup -- so no instruction anywhere in
+ * the function can branch back to entry+4 (a loop head there would land in the
+ * middle of the hook's literal). That is the one hazard a permanent patch has that
+ * the old rewrite-per-call did not, and requiring a prologue rules it out: a
+ * function never loops back into its own stack-frame construction. */
+static int mcsm_prologue_is_frame_setup(uint32_t i0, uint32_t i1) {
+    if ((i0 >> 28) != 0xEu || (i1 >> 28) != 0xEu) return 0;
+    const int i0_push = (i0 & 0x0FFF0000u) == 0x092D0000u ||        /* push {list}   */
+                        (i0 & 0x0FFF0FFFu) == 0x052D0004u;          /* str rX,[sp,#-4]! */
+    if (!i0_push) return 0;
+    return (i1 & 0x0FFF0000u) == 0x028D0000u ||    /* add rX, sp, #imm (frame ptr) */
+           (i1 & 0x0FFFF000u) == 0x024DD000u ||    /* sub sp, sp, #imm             */
+           (i1 & 0x0FFF0000u) == 0x092D0000u ||    /* second push                  */
+           (i1 & 0x0FBF0E00u) == 0x0D2D0A00u ||    /* vpush                        */
+           (i1 & 0x0FFFFFFFu) == 0x01A0B00Du ||    /* mov fp, sp                   */
+           (i1 & 0x0FFFFFFFu) == 0x01A0700Du;      /* mov r7, sp                   */
+}
+
+static void mcsm_auto_tramp(const so_hook *h, const char *label) {
+    if (!h->addr || h->thumb_addr) return;
+    if (mcsm_tramp_for(h->addr)) return;
+    if (!mcsm_prologue_is_frame_setup(h->orig_instr[0], h->orig_instr[1]) ||
+        !mcsm_insn_is_relocatable(h->orig_instr[0]) ||
+        !mcsm_insn_is_relocatable(h->orig_instr[1])) {
+#ifdef DEBUG_SOLOADER
+        l_info("TRAMP: %s keeps the rewrite path (prologue %08X %08X)", label,
+               (unsigned)h->orig_instr[0], (unsigned)h->orig_instr[1]);
+#else
+        (void)label;
+#endif
+        return;
+    }
+    const uintptr_t t = so_alloc_arena(&so_mod_gameengine, 0, h->addr, 16);
+    if (!t) return;
+    uint32_t code[4];
+    code[0] = h->orig_instr[0];
+    code[1] = h->orig_instr[1];
+    code[2] = 0xE51FF004u;              /* LDR PC, [PC, #-4] */
+    code[3] = (uint32_t)(h->addr + 8);  /* resume just past the patched bytes */
+    kuKernelCpuUnrestrictedMemcpy((void *)t, code, sizeof(code));
+    kuKernelFlushCaches((void *)t, sizeof(code));
+    mcsm_tramp_register(h->addr, t);
+}
+
 static int hook_symbol_checked(so_module *mod,
                                const char *symbol,
                                const char *label,
@@ -310,7 +440,9 @@ static int hook_symbol_checked(so_module *mod,
     }
 
     *out = hook_addr(fn, dst);
-    l_info("Patch: hooked %s at %p.", label, (void *)fn);
+    mcsm_auto_tramp(out, label);
+    l_info("Patch: hooked %s at %p%s.", label, (void *)fn,
+           mcsm_tramp_for(fn) ? " (trampoline)" : "");
     return 1;
 }
 
@@ -7997,6 +8129,10 @@ static int mcsm_insn_is_relocatable(uint32_t insn) {
 
 static uintptr_t mcsm_build_tramp(so_hook *h) {
     if (!h || !h->addr) return 0;
+    {
+        const uintptr_t existing = MCSM_HOOK_TRAMP(*h);
+        if (existing) return existing;   /* hook_symbol_checked already built one */
+    }
     /* The cave sequence below copies two 32-bit ARM instructions. Thumb targets
      * need instruction-width decoding and a Thumb-state resume branch; fall back
      * to SO_CONTINUE instead of pretending this ARM-only builder can handle them. */
@@ -8027,6 +8163,7 @@ static uintptr_t mcsm_build_tramp(so_hook *h) {
     kuKernelFlushCaches((void *)t, sizeof(code));
     l_info("TRAMP: hook @0x%08X -> cave 0x%08X (no live-code rewriting)",
            (unsigned)h->addr, (unsigned)t);
+    mcsm_tramp_register(h->addr, t);
     return t;
 }
 

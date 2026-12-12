@@ -1857,7 +1857,10 @@ static void register_controller_exclusive(void) {
                                  SDL_JOYSTICK_AXES_VITA,
                                  SDL_JOYSTICK_HATS_VITA,
                                  0 /*nballs*/);
-    s_registered = rc >= 0;
+    /* Latch even on failure (-1 also means SDL already has this id). The
+     * 1Hz re-assert above re-adds the pad if SDL reports no joysticks;
+     * retrying here would re-add the mapping on every input event. */
+    s_registered = 1;
     l_info("INPUT: nativeAddJoystick(virtual Vita controller buttons=%d axes=%d hats=%d device=%d) -> %d",
            SDL_JOYSTICK_BUTTONS_VITA,
            SDL_JOYSTICK_AXES_VITA,
