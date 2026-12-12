@@ -152,9 +152,17 @@ There are exactly two settings files, both in `ux0:data/mcsm/settings/`:
 
 Anything not listed in a file keeps its default, so both files can be as short as one line. Older builds scattered these settings across roughly twenty single-purpose files such as `nolog.txt` and `mipmaps.txt`. Those are gone, and are ignored if present.
 
-Three settings are worth knowing about:
+For crowded scenes on the unreleased 1.12 branch, new setups use these settings in `graphics.txt`.
 
-- `outlines = off` in `graphics.txt` skips the per-mesh toon-outline pass. It is the largest single draw-count saving available, so it is the first thing to try if crowded scenes run badly.
+```ini
+profile = performance
+anim_dt_snap = auto
+```
+
+The preset targets 30 fps at 640×362 and keeps full-rate animation. It removes the outline and shadow passes and shortens the view distance. Existing settings files stay in place. Direct overrides such as `outlines = on` or `anim_rate = 2` take precedence over a preset.
+
+- `anim_dt_snap = auto` smooths small timing differences in performance mode when full-rate animation, vsync and frame repair are enabled. Use `off` to keep ordinary frame times untouched.
+- `profile = balanced` restores the previous 720×408 picture and outlines.
 - `logging = off` in `game.txt` disables the log, as described above.
 - `shoulders = both` in `game.txt` (1.12 and later) controls what L and R count as. The game was made for pads with both bumpers (L1/R1) and triggers (L2/R2), so by default one press is both. If a prompt asks for R and pressing it does something else, such as opening the recipe list while crafting in Episode 4, set `shoulders = bumpers` or `shoulders = triggers` for that scene, then set it back to `both`. You can also switch while playing: hold SELECT and press L for L1/R1 only, or R for L2/R2 only. The same combo again returns to the `game.txt` setting. The switch is not saved.
 
