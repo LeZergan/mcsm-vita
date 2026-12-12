@@ -2803,22 +2803,11 @@ static int mcsm_unpack_needs_repack(GLenum fmt, GLenum type, GLsizei w, GLint al
  * reachable on the PVR backend, but BGRA is converted on BOTH (see glTexImage2D_
  * soloader), so marking this one "possibly unused" would be a false note on a
  * function that is on the load path of every BGRA texture. */
-static uint8_t *convert_bgra_to_rgba(const uint8_t *src, GLsizei width, GLsizei height) {
-    if (!src || width <= 0 || height <= 0) {
-        return NULL;
-    }
+/* Largest BGRA sub-upload served from glTexSubImage2D's reusable scratch buffer:
+ * a full 960x544 frame with room to spare. Bigger uploads allocate per call. */
+#define TEXSUB_SCRATCH_MAX ((size_t)1024u * 640u * 4u)
 
-    if ((size_t)width > SIZE_MAX / (size_t)height) return NULL;
-    const size_t pixel_count = (size_t)width * (size_t)height;
-    if (pixel_count > (SIZE_MAX / 4U)) {
-        return NULL;
-    }
-
-    uint8_t *dst = malloc(pixel_count * 4U);
-    if (!dst) {
-        return NULL;
-    }
-
+static void bgra_swizzle_to_rgba(uint8_t *dst, const uint8_t *src, size_t pixel_count) {
     size_t i = 0;
 #ifdef __ARM_NEON
     for (; i + 8 <= pixel_count; i += 8) {
@@ -2836,7 +2825,25 @@ static uint8_t *convert_bgra_to_rgba(const uint8_t *src, GLsizei width, GLsizei 
         dst[o + 2] = src[o + 0];
         dst[o + 3] = src[o + 3];
     }
+}
 
+static uint8_t *convert_bgra_to_rgba(const uint8_t *src, GLsizei width, GLsizei height) {
+    if (!src || width <= 0 || height <= 0) {
+        return NULL;
+    }
+
+    if ((size_t)width > SIZE_MAX / (size_t)height) return NULL;
+    const size_t pixel_count = (size_t)width * (size_t)height;
+    if (pixel_count > (SIZE_MAX / 4U)) {
+        return NULL;
+    }
+
+    uint8_t *dst = malloc(pixel_count * 4U);
+    if (!dst) {
+        return NULL;
+    }
+
+    bgra_swizzle_to_rgba(dst, src, pixel_count);
     return dst;
 }
 
@@ -3836,16 +3843,45 @@ void glTexSubImage2D_soloader(GLenum target, GLint level, GLint xoffset,
     GLenum upload_format = format;
     GLenum upload_type = type;
     const void *upload_pixels = pixels;
-    uint8_t *converted = NULL;
+    uint8_t *converted = NULL;      /* converted pixels, possibly the scratch below */
+    uint8_t *converted_heap = NULL; /* what this call must free: never the scratch */
 
     /* Same conversion, same reasoning, and the same "do not remove it again" note as
      * glTexImage2D_soloader above -- including why the failure path shouts. This is
      * the STREAMING path (video frames, dynamic UI), so it recurs during play rather
      * than only at load, which makes a silent wrong-channel upload here even harder
-     * to trace back to an allocation failure. */
+     * to trace back to an allocation failure.
+     *
+     * Streaming uploads reuse one grow-only scratch buffer instead of a malloc and
+     * free of up to a full frame (2 MB at 960x544) per call. vitaGL copies the
+     * pixels into the texture before glTexSubImage2D returns and GL runs on one
+     * thread, so the buffer is free again by the next call. Larger uploads, or a
+     * failed grow, take the per-call allocation as before. */
     if (format == GL_BGRA_EXT && type == GL_UNSIGNED_BYTE) {
         upload_format = GL_RGBA;
-        converted = convert_bgra_to_rgba((const uint8_t *)pixels, width, height);
+        static uint8_t *s_texsub_scratch;
+        static size_t s_texsub_scratch_cap;
+        size_t bytes = 0;
+        if (pixels && rgba8888_byte_count(width, height, &bytes) &&
+            bytes <= TEXSUB_SCRATCH_MAX) {
+            if (s_texsub_scratch_cap < bytes) {
+                /* Round up to 64 KB so a run of slightly growing tiles does not
+                 * reallocate on each one. */
+                size_t cap = (bytes + 0xFFFFu) & ~(size_t)0xFFFFu;
+                if (cap > TEXSUB_SCRATCH_MAX) cap = TEXSUB_SCRATCH_MAX;
+                free(s_texsub_scratch);
+                s_texsub_scratch = (uint8_t *)malloc(cap);
+                s_texsub_scratch_cap = s_texsub_scratch ? cap : 0;
+            }
+            if (s_texsub_scratch) {
+                bgra_swizzle_to_rgba(s_texsub_scratch, (const uint8_t *)pixels, bytes / 4U);
+                converted = s_texsub_scratch;
+            }
+        }
+        if (!converted) {
+            converted = convert_bgra_to_rgba((const uint8_t *)pixels, width, height);
+            converted_heap = converted;
+        }
         if (converted) {
             upload_pixels = converted;
         } else if (pixels) {
@@ -3860,6 +3896,7 @@ void glTexSubImage2D_soloader(GLenum target, GLint level, GLint xoffset,
         upload_format = GL_RGBA;
         upload_type = GL_UNSIGNED_BYTE;
         converted = convert_rgb565_to_rgba8888((const uint16_t *)pixels, width, height);
+        converted_heap = converted;
         if (converted) {
             upload_pixels = converted;
         } else if (pixels) {
@@ -3871,6 +3908,7 @@ void glTexSubImage2D_soloader(GLenum target, GLint level, GLint xoffset,
         upload_format = GL_RGBA;
         upload_type = GL_UNSIGNED_BYTE;
         converted = convert_rgba4444_to_rgba8888((const uint16_t *)pixels, width, height);
+        converted_heap = converted;
         if (converted) {
             upload_pixels = converted;
         } else if (pixels) {
@@ -3886,7 +3924,7 @@ void glTexSubImage2D_soloader(GLenum target, GLint level, GLint xoffset,
     if (level == 0 && upload_type == GL_UNSIGNED_BYTE && upload_format == GL_RGBA &&
         upload_pixels && width >= 2 && height >= 2 && dsamp_is((GLuint)s_texlru_bound)) {
         sub_ds = downsample_rgba8888_2x(upload_pixels, width, height, converted);
-        if (!sub_ds) { free(converted); return; }
+        if (!sub_ds) { free(converted_heap); return; }
         if (sub_ds) {
             upload_pixels = sub_ds;
             xoffset >>= 1;
@@ -3936,7 +3974,7 @@ void glTexSubImage2D_soloader(GLenum target, GLint level, GLint xoffset,
                (unsigned)err);
     }
 
-    free(converted);
+    free(converted_heap);
 }
 
 static int uniform_scalar_should_skip(const char *name, GLint location) {

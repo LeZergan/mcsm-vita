@@ -127,6 +127,10 @@ release says otherwise.
   lower a thread are now applied, within a small range below normal. Requests to
   raise a thread are still ignored, as is any request for the game thread itself
   or a thread the loader gave its own priority (audio output, GPU workers).
+- **Streaming BGRA texture updates reuse one buffer.** Every `glTexSubImage2D`
+  in BGRA order (video frames, dynamic UI) allocated and freed a buffer the size
+  of the update, up to 2 MB for a full frame, to swap red and blue. Updates up to
+  1024x640 now share one buffer that grows as needed and is kept.
 - **Fallback audio gain uses the NEON path** that the FMOD output already used.
 - **Shader caches from 1.10 and 1.11 still load.** The cache key comes from the
   patched shader source and the shader optimisation level, and neither has
