@@ -773,27 +773,30 @@ static void *input_poll_thread(void *arg) {
     return NULL;
 }
 
+static int create_worker(pthread_t *thread, size_t stack_size,
+                         void *(*entry)(void *), void *arg) {
+    pthread_attr_t attr;
+    int rc = pthread_attr_init(&attr);
+    if (rc) return rc;
+    rc = pthread_attr_setstacksize(&attr, stack_size);
+    if (!rc) rc = pthread_create(thread, &attr, entry, arg);
+    pthread_attr_destroy(&attr);
+    return rc;
+}
+
 static void start_input_poll_thread(void) {
     pthread_t thread;
-    pthread_attr_t attr;
-    pthread_attr_init(&attr);
-    pthread_attr_setstacksize(&attr, 0x40000);
-
-    if (pthread_create(&thread, &attr, input_poll_thread, NULL) == 0) {
+    if (create_worker(&thread, 0x40000, input_poll_thread, NULL) == 0) {
         pthread_detach(thread);
         telemetry_log("INPUT", "background poll thread started");
     } else {
-        l_warn("failed to create input poll thread");
+        fatal_error("Could not start the input thread.");
     }
 }
 
 static void start_lifecycle_thread(void) {
     pthread_t thread;
-    pthread_attr_t attr;
-    pthread_attr_init(&attr);
-    pthread_attr_setstacksize(&attr, 0x40000);
-
-    if (pthread_create(&thread, &attr, lifecycle_thread, NULL) == 0) {
+    if (create_worker(&thread, 0x40000, lifecycle_thread, NULL) == 0) {
         pthread_detach(thread);
         telemetry_log("LIFE", "lifecycle worker started");
     } else {
@@ -862,7 +865,7 @@ static void *run_game(void *arg) {
     void (*native_init)(JNIEnv *env, jclass cls, jobjectArray args) =
             (void *)so_symbol(&so_mod_main, "Java_org_libsdl_app_SDLActivity_nativeInit");
     if (native_init) {
-        NativeInitPokeContext poke_ctx;
+        static NativeInitPokeContext poke_ctx;
         poke_ctx.on_native_resize = on_native_resize;
         poke_ctx.on_native_surface_changed = on_native_surface_changed;
         poke_ctx.native_resume = native_resume;
@@ -881,10 +884,7 @@ static void *run_game(void *arg) {
         int poke_thread_started = 0;
 
         if (on_native_resize || on_native_surface_changed || native_resume) {
-            pthread_attr_t poke_attr;
-            pthread_attr_init(&poke_attr);
-            pthread_attr_setstacksize(&poke_attr, 0x40000);
-            if (pthread_create(&poke_thread, &poke_attr, nativeinit_poke_thread, &poke_ctx) == 0) {
+            if (create_worker(&poke_thread, 0x40000, nativeinit_poke_thread, &poke_ctx) == 0) {
                 poke_thread_started = 1;
                 telemetry_log("BOOT", "started nativeInit lifecycle poke thread");
             } else {
@@ -962,19 +962,24 @@ int main(void) {
     start_input_poll_thread();
 
     pthread_t watchdog;
-    pthread_attr_t watchdog_attr;
-    pthread_attr_init(&watchdog_attr);
-    pthread_attr_setstacksize(&watchdog_attr, 0x100000);
-    pthread_create(&watchdog, &watchdog_attr, watchdog_thread, NULL);
+    if (create_worker(&watchdog, 0x100000, watchdog_thread, NULL) == 0)
+        pthread_detach(watchdog);
+    else
+        l_warn("Watchdog unavailable");
 
     pthread_t thread;
-    pthread_attr_t attr;
-    pthread_attr_init(&attr);
-    pthread_attr_setstacksize(&attr, 0xA00000);
     telemetry_log("BOOT", "creating run_game thread");
-    pthread_create(&thread, &attr, run_game, NULL);
+    int rc = create_worker(&thread, 0xA00000, run_game, NULL);
+    if (rc != 0) {
+        l_error("BOOT: run_game thread creation failed rc=%d", rc);
+        fatal_error("Could not start the game thread. Check available memory.");
+        return 1;
+    }
     telemetry_log("BOOT", "waiting for run_game thread");
-    pthread_join(thread, NULL);
+    if (pthread_join(thread, NULL) != 0) {
+        fatal_error("Could not join the game thread.");
+        return 1;
+    }
     telemetry_log("BOOT", "run_game thread joined");
 
     sceKernelExitDeleteThread(0);
@@ -1092,7 +1097,8 @@ static TouchSetLegacyPointerFn g_touch_set_legacy_pointer = NULL;
 static void *g_touch_screen_state = NULL;
 static EngineInputQueueFn g_platform_input_queue = NULL;
 static EngineInputQueueFn g_input_mapper_queue = NULL;
-static int g_sdl_input_symbols_resolved = 0;
+static atomic_bool g_sdl_input_symbols_resolved = ATOMIC_VAR_INIT(false);
+static pthread_mutex_t g_input_resolve_lock = PTHREAD_MUTEX_INITIALIZER;
 static int g_legacy_touch_pointer_enabled = -1;
 
 #define VITA_TOUCH_W 960.0f
@@ -1105,11 +1111,17 @@ static int g_legacy_touch_pointer_enabled = -1;
  * in-game buttons that register in the loader but miss their target. Scale pixel
  * coords to the render-scale resolution. Normalized finger coords (nx,ny) are
  * resolution-independent and need no change. At native res this is identity. */
+static int map_touch_pixel(float value, float panel_size, int size) {
+    if (size <= 1 || value <= 0.0f) return 0;
+    int pixel = (int)(value * (float)size / panel_size + 0.5f);
+    return pixel < size ? pixel : size - 1;
+}
+
 static int rs_map_px_x(float x960) {
-    return (int)(x960 * (float)mcsm_get_render_scale_width() / VITA_TOUCH_W + 0.5f);
+    return map_touch_pixel(x960, VITA_TOUCH_W, mcsm_get_render_scale_width());
 }
 static int rs_map_px_y(float y960) {
-    return (int)(y960 * (float)mcsm_get_render_scale_height() / VITA_TOUCH_H + 0.5f);
+    return map_touch_pixel(y960, VITA_TOUCH_H, mcsm_get_render_scale_height());
 }
 
 #define ANDROID_MOTION_ACTION_DOWN 0
@@ -1300,10 +1312,12 @@ static int android_motion_action_for_touch(int32_t id, ControlsAction action) {
 }
 
 static void resolve_sdl_input_symbols(void) {
-    if (g_sdl_input_symbols_resolved) {
+    if (atomic_load_explicit(&g_sdl_input_symbols_resolved, memory_order_acquire)) return;
+    pthread_mutex_lock(&g_input_resolve_lock);
+    if (atomic_load_explicit(&g_sdl_input_symbols_resolved, memory_order_relaxed)) {
+        pthread_mutex_unlock(&g_input_resolve_lock);
         return;
     }
-    g_sdl_input_symbols_resolved = 1;
 
     g_sdl_key_down = (SdlNativeKeyFn)so_symbol(&so_mod_sdl2, "Java_org_libsdl_app_SDLActivity_onNativeKeyDown");
     g_sdl_key_up = (SdlNativeKeyFn)so_symbol(&so_mod_sdl2, "Java_org_libsdl_app_SDLActivity_onNativeKeyUp");
@@ -1374,6 +1388,8 @@ static void resolve_sdl_input_symbols(void) {
            g_gamewindow_slot != NULL,
            g_touch_set_legacy_pointer != NULL,
            g_touch_screen_state);
+    atomic_store_explicit(&g_sdl_input_symbols_resolved, true, memory_order_release);
+    pthread_mutex_unlock(&g_input_resolve_lock);
 }
 
 static int controls_engine_event_type(ControlsAction action) {
@@ -1420,7 +1436,10 @@ static int controls_emit_engine_touch(int compact_id,
     int gw_rc __attribute__((unused)) = 0;
     int gw_sent = 0;
 
-    if (legacy_touch_pointer_enabled() && g_touch_set_legacy_pointer && g_touch_screen_state) {
+    /* Multi-touch goes to SDL fingers, but only the primary contact can
+     * drive the single legacy mouse or release another finger's drag. */
+    const int primary = compact_id == 0;
+    if (primary && legacy_touch_pointer_enabled() && g_touch_set_legacy_pointer && g_touch_screen_state) {
         int32_t pos[2] = {px, py};
         g_touch_set_legacy_pointer(g_touch_screen_state, pos);
         legacy_sent = 1;
@@ -1433,12 +1452,19 @@ static int controls_emit_engine_touch(int compact_id,
         finger_event.finger_id = (int64_t)compact_id;
         finger_event.x = nx;
         finger_event.y = ny;
-        finger_event.pressure = 1.0f;
+        static float previous_x[MAX_ACTIVE_TOUCH_IDS], previous_y[MAX_ACTIVE_TOUCH_IDS];
+        if (action == CONTROLS_ACTION_MOVE) {
+            finger_event.dx = nx - previous_x[compact_id];
+            finger_event.dy = ny - previous_y[compact_id];
+        }
+        previous_x[compact_id] = nx;
+        previous_y[compact_id] = ny;
+        finger_event.pressure = action == CONTROLS_ACTION_UP ? 0.0f : 1.0f;
         g_app_on_fingering(event_type, &finger_event);
         finger_sent = 1;
     }
 
-    if (g_app_on_mouse_event &&
+    if (primary && g_app_on_mouse_event &&
         (action == CONTROLS_ACTION_DOWN || action == CONTROLS_ACTION_UP)) {
         SdlMouseButtonEventBridge mouse_event = {0};
         mouse_event.type = (action == CONTROLS_ACTION_DOWN) ? SDL_MOUSEBUTTONDOWN : SDL_MOUSEBUTTONUP;
@@ -1452,7 +1478,7 @@ static int controls_emit_engine_touch(int compact_id,
         mouse_sent = 1;
     }
 
-    if (!mouse_sent && gamewindow_ready) {
+    if (primary && !mouse_sent && gamewindow_ready) {
         if (action == CONTROLS_ACTION_DOWN && g_gamewindow_mouse_down) {
             gw_rc = g_gamewindow_mouse_down(gamewindow, SDL_MOUSEBUTTONDOWN, SDL_BUTTON_LEFT, px, py);
             gw_sent = 1;
@@ -1462,7 +1488,7 @@ static int controls_emit_engine_touch(int compact_id,
         }
     }
 
-    if (action == CONTROLS_ACTION_MOVE && gamewindow_ready && g_gamewindow_mouse_move) {
+    if (primary && action == CONTROLS_ACTION_MOVE && gamewindow_ready && g_gamewindow_mouse_move) {
         gw_rc = g_gamewindow_mouse_move(gamewindow, SDL_MOUSEMOTION, 0, px, py);
         gw_sent = 1;
     }
@@ -1737,7 +1763,7 @@ static int is_android_sdl_pad_keycode(int32_t keycode) {
  * device id up and returns early if it is already present — so the steady-state cost
  * is one lookup. Rate-limited to ~1Hz because the sticks are polled at 60Hz and the
  * JNI strings are built once and reused rather than reallocated per call. */
-void mcsm_register_virtual_controller(void) {
+static void register_controller_exclusive(void) {
     static int s_registered = 0;
     static uint64_t s_last_assert_us = 0;
     static jobject s_name = NULL;
@@ -1801,12 +1827,13 @@ void mcsm_register_virtual_controller(void) {
     if (!g_sdl_add_joystick) {
         return;
     }
-    s_registered = 1;
     s_last_assert_us = sceKernelGetSystemTimeWide();
     /* Built ONCE and kept: the re-assert above reuses these every second, and
      * allocating a fresh pair per call would leak steadily for the whole session. */
-    jobject name = s_name = jni->NewStringUTF(&jni, "PS Vita Controller");
-    jobject desc = s_desc = jni->NewStringUTF(&jni, "0300000000000000564954410000fefe");
+    if (!s_name) s_name = jni->NewStringUTF(&jni, "PS Vita Controller");
+    if (!s_desc) s_desc = jni->NewStringUTF(&jni, "0300000000000000564954410000fefe");
+    if (!s_name || !s_desc) return;
+    jobject name = s_name, desc = s_desc;
     /* CONTROLLER FIX (2026-07-17): register a GameController mapping for this GUID
      * BEFORE adding the joystick, so SDL_GameControllerOpen succeeds and the engine
      * reads L2/R2 as trigger AXES (the ONLY input the fight ButtonMash QTE samples).
@@ -1830,12 +1857,22 @@ void mcsm_register_virtual_controller(void) {
                                  SDL_JOYSTICK_AXES_VITA,
                                  SDL_JOYSTICK_HATS_VITA,
                                  0 /*nballs*/);
+    s_registered = rc >= 0;
     l_info("INPUT: nativeAddJoystick(virtual Vita controller buttons=%d axes=%d hats=%d device=%d) -> %d",
            SDL_JOYSTICK_BUTTONS_VITA,
            SDL_JOYSTICK_AXES_VITA,
            SDL_JOYSTICK_HATS_VITA,
            SDL_JOYSTICK_ID_VITA,
            (int)rc);
+}
+
+void mcsm_register_virtual_controller(void) {
+    /* SDL may call back into device enumeration from nativeAddJoystick.
+     * A concurrent or recursive registration request can safely coalesce. */
+    static atomic_flag busy = ATOMIC_FLAG_INIT;
+    if (atomic_flag_test_and_set_explicit(&busy, memory_order_acquire)) return;
+    register_controller_exclusive();
+    atomic_flag_clear_explicit(&busy, memory_order_release);
 }
 
 static int controls_emit_sdl_pad_button(int32_t keycode, ControlsAction action) {
@@ -1922,18 +1959,8 @@ void controls_shoulder_level_sync(int left_down, int right_down) {
         if (g_shoulder_down[side] == (unsigned char)level[side]) {
             continue;
         }
-        if (level[side]) {
-            /* Hardware is down but we never saw the press: let the normal edge
-             * path deliver it, so every route (SDL button, trigger axis, native
-             * queue) stays consistent. */
-            g_shoulder_down[side] = 0;
-            controls_handler_key(side == 0 ? AKEYCODE_BUTTON_L1 : AKEYCODE_BUTTON_R1,
-                                 CONTROLS_ACTION_DOWN);
-        } else {
-            g_shoulder_down[side] = 1;
-            controls_handler_key(side == 0 ? AKEYCODE_BUTTON_L1 : AKEYCODE_BUTTON_R1,
-                                 CONTROLS_ACTION_UP);
-        }
+        controls_handler_key(side == 0 ? AKEYCODE_BUTTON_L1 : AKEYCODE_BUTTON_R1,
+                             level[side] ? CONTROLS_ACTION_DOWN : CONTROLS_ACTION_UP);
     }
 }
 
@@ -2128,12 +2155,16 @@ void controls_handler_touch(int32_t id, float x, float y, ControlsAction action)
     resolve_sdl_input_symbols();
 
     int compact_id = active_touch_find(id);
+    if (compact_id < 0) {
+        if (action == CONTROLS_ACTION_UP) return;
+        if (action == CONTROLS_ACTION_MOVE) action = CONTROLS_ACTION_DOWN;
+    }
     const int android_action = android_motion_action_for_touch(id, action);
     if (compact_id < 0) {
         compact_id = active_touch_find(id);
     }
     if (compact_id < 0 || compact_id >= MAX_ACTIVE_TOUCH_IDS) {
-        compact_id = 0;
+        return;
     }
 
     const float nx = clamp01(x / VITA_TOUCH_W);
