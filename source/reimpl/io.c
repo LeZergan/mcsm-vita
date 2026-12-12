@@ -36,20 +36,27 @@
 // the OBB entry reads succeed, fail, or return short (the "Couldn't read file"
 // boot failure). Throttled to avoid log spam.
 #ifdef DEBUG_SOLOADER
-static int g_obb_fds[8];
-static int g_obb_fd_count = 0;
+/* Store fd+1 so zero-initialized slots are empty. */
+static atomic_uint g_obb_fds[8];
 static void obb_track_fd(const char *path, int fd) {
-    if (fd < 0 || !path) return;
-    if (!strstr(path, ".obb")) return;
-    if (g_obb_fd_count < (int)(sizeof(g_obb_fds) / sizeof(g_obb_fds[0]))) {
-        g_obb_fds[g_obb_fd_count++] = fd;
-        l_info("[OBBIO] tracking OBB fd=%d (%s)", fd, path);
+    if (fd < 0 || !path || !strstr(path, ".obb")) return;
+    for (unsigned i = 0; i < sizeof(g_obb_fds) / sizeof(g_obb_fds[0]); ++i) {
+        unsigned empty = 0;
+        if (atomic_compare_exchange_strong(&g_obb_fds[i], &empty, (unsigned)fd + 1u)) break;
+    }
+}
+static void obb_forget_fd(int fd) {
+    if (fd < 0) return;
+    for (unsigned i = 0; i < sizeof(g_obb_fds) / sizeof(g_obb_fds[0]); ++i) {
+        unsigned key = (unsigned)fd + 1u;
+        if (atomic_load_explicit(&g_obb_fds[i], memory_order_relaxed) == key)
+            atomic_compare_exchange_strong(&g_obb_fds[i], &key, 0u);
     }
 }
 int obb_is_fd(int fd) {
-    for (int i = 0; i < g_obb_fd_count; ++i) {
-        if (g_obb_fds[i] == fd) return 1;
-    }
+    if (fd < 0) return 0;
+    for (unsigned i = 0; i < sizeof(g_obb_fds) / sizeof(g_obb_fds[0]); ++i)
+        if (atomic_load_explicit(&g_obb_fds[i], memory_order_relaxed) == (unsigned)fd + 1u) return 1;
     return 0;
 }
 #else
@@ -59,29 +66,11 @@ int obb_is_fd(int fd) { (void)fd; return 0; }
 typedef struct SaveDataFd {
     int fd;
     int wrote;
-    char path[1024];
 } SaveDataFd;
 
-/* ★ 2026-08-11 — THIS TABLE DECIDES WHICH WRITES GET AN FSYNC, SO ITS LIMITS ARE
- * DURABILITY LIMITS.
- *
- * Three things were wrong with the 16-entry version:
- *
- *   - It was silently lossy. Past 16 concurrently-open save files an fd was simply
- *     not recorded, and an unrecorded fd is never fsynced on close. The failure is
- *     invisible and it lands on whichever save happens to be open at the time.
- *   - It was unsynchronised. The engine opens and closes files from several threads
- *     (save thread, script thread, streaming); a plain `count++` and a swap-remove
- *     racing each other can drop a live entry or resurrect a dead one, and a dropped
- *     entry means, again, no fsync.
- *   - Its path filter missed the event log. The player's in-game choices live in
- *     `.estore` / `.epage` files, which matched only by accident, through the
- *     substring "saveslot" in the current naming. A slot naming change -- or the
- *     session log, which is not slot-named at all -- and the one file that holds the
- *     choices stops being flushed.
- *
- * 64 entries, a real lock, extension matching, and a loud warning if it ever fills. */
-#define SAVEDATA_FD_MAX 64
+/* Only writable save descriptors need durability tracking. Paths are
+ * classified once on open, never retained or copied on close. */
+#define SAVEDATA_FD_MAX 256
 
 static SaveDataFd g_savedata_fds[SAVEDATA_FD_MAX];
 static int g_savedata_fd_count = 0;
@@ -125,7 +114,8 @@ static int path_is_savedata_bundle(const char *path) {
            /* By EXTENSION, not by slot name. These are the event log -- the record
             * of what the player actually chose -- and matching them on the substring
             * "saveslot" only worked because of how slots happen to be named today. */
-           path_has_extension(path, ".estore") ||
+           strstr(path, ".estore.") || strstr(path, ".epage.") ||
+           strstr(path, ".bundle.") || path_has_extension(path, ".estore") ||
            path_has_extension(path, ".epage") ||
            path_has_extension(path, ".bundle");
 }
@@ -140,16 +130,15 @@ static int savedata_find_fd_locked(int fd) {
     return -1;
 }
 
-static void savedata_track_fd(const char *path, int fd, int flags) {
-    if (fd < 0 || !path_is_savedata_bundle(path)) {
+static void savedata_track_fd(const char *path, int fd, int flags, int dirty) {
+    if (fd < 0 || !(flags & (O_WRONLY | O_RDWR | O_TRUNC)) || !path_is_savedata_bundle(path)) {
         return;
     }
 
     savedata_lock();
     const int existing = savedata_find_fd_locked(fd);
     if (existing >= 0) {
-        g_savedata_fds[existing].wrote = 0;
-        sceClibSnprintf(g_savedata_fds[existing].path, sizeof(g_savedata_fds[existing].path), "%s", path);
+        g_savedata_fds[existing].wrote = dirty;
         savedata_unlock();
         l_info("SAVEIO open existing fd=%d flags=0x%X path=%s", fd, flags, path);
         return;
@@ -159,8 +148,7 @@ static void savedata_track_fd(const char *path, int fd, int flags) {
     if (g_savedata_fd_count < SAVEDATA_FD_MAX) {
         SaveDataFd *slot = &g_savedata_fds[g_savedata_fd_count++];
         slot->fd = fd;
-        slot->wrote = 0;
-        sceClibSnprintf(slot->path, sizeof(slot->path), "%s", path);
+        slot->wrote = dirty;
     } else if (!g_savedata_overflow_warned) {
         g_savedata_overflow_warned = 1;
         overflowed = 1;
@@ -178,50 +166,38 @@ static void savedata_track_fd(const char *path, int fd, int flags) {
     l_info("SAVEIO open fd=%d flags=0x%X path=%s", fd, flags, path);
 }
 
-static int savedata_is_fd(int fd) {
+static int savedata_note_write_fd(int fd, int changed) {
     savedata_lock();
-    const int found = savedata_find_fd_locked(fd) >= 0;
+    int idx = savedata_find_fd_locked(fd);
+    if (idx >= 0 && changed) g_savedata_fds[idx].wrote = 1;
     savedata_unlock();
-    return found;
+    return idx >= 0;
 }
 
-static void savedata_note_write_fd(int fd) {
+/* Consume the record before the OS can reuse the descriptor. */
+static int savedata_take_fd(int fd) {
     savedata_lock();
-    const int idx = savedata_find_fd_locked(fd);
+    int idx = savedata_find_fd_locked(fd);
+    int dirty = 0;
     if (idx >= 0) {
-        g_savedata_fds[idx].wrote = 1;
+        dirty = g_savedata_fds[idx].wrote;
+        g_savedata_fds[idx] = g_savedata_fds[--g_savedata_fd_count];
     }
     savedata_unlock();
+    return dirty;
 }
 
-static int savedata_snapshot_fd(int fd, char *path, size_t path_size, int *did_write) {
-    savedata_lock();
-    const int idx = savedata_find_fd_locked(fd);
-    if (idx < 0) {
-        savedata_unlock();
-        return 0;
+static int sync_save(int fd) {
+    int rc;
+    do { rc = fsync(fd); } while (rc < 0 && errno == EINTR);
+    /* Keep the original close semantics on filesystems without fsync. */
+    if (rc < 0 && (errno == ENOSYS || errno == ENOTSUP)) return 0;
+    if (rc < 0) {
+        int err = errno;
+        l_error("SAVEIO fsync failed fd=%d errno=%d", fd, err);
+        errno = err;
     }
-    if (path && path_size > 0) {
-        sceClibSnprintf(path, path_size, "%s", g_savedata_fds[idx].path);
-    }
-    if (did_write) {
-        *did_write = g_savedata_fds[idx].wrote;
-    }
-    savedata_unlock();
-    return 1;
-}
-
-static void savedata_untrack_fd(int fd) {
-    savedata_lock();
-    for (int i = 0; i < g_savedata_fd_count; ++i) {
-        if (g_savedata_fds[i].fd != fd) {
-            continue;
-        }
-        g_savedata_fds[i] = g_savedata_fds[g_savedata_fd_count - 1];
-        g_savedata_fd_count--;
-        break;
-    }
-    savedata_unlock();
+    return rc;
 }
 
 /* is_opensl_library_path() and stat_virtual_opensl_library() lived here to make
@@ -1086,6 +1062,7 @@ static void ensure_parent_dirs_for_path(const char *path, mode_t mode) {
 }
 
 FILE * fopen_soloader(const char * filename, const char * mode) {
+    if (!mode || !*mode) { errno = EINVAL; return NULL; }
     char mapped[REMAP_CAP];
     filename = remap_android_path(filename, mapped);
     if (!filename) return NULL;
@@ -1099,10 +1076,21 @@ FILE * fopen_soloader(const char * filename, const char * mode) {
         filename = virtual_file;
     }
 
+    FILE *ret;
+    for (unsigned attempt = 0; ; ++attempt) {
 #ifdef USE_SCELIBC_IO
-    FILE* ret = sceLibcBridge_fopen(filename, mode);
+        ret = sceLibcBridge_fopen(filename, mode);
 #else
-    FILE* ret = fopen(filename, mode);
+        ret = fopen(filename, mode);
+#endif
+        if (ret || attempt == 2 || (errno != EMFILE && errno != ENFILE)) break;
+        asset_vfd_trim_cached_fds(attempt ? 0u : ASSET_VFD_RAW_CACHE_RETRY_TARGET);
+    }
+#ifndef USE_SCELIBC_IO
+    /* Raw fwrite bypasses write_soloader. Treat writable stdio saves as
+     * dirty so fclose flushes userspace data before the hardware barrier. */
+    if (ret && (*mode == 'w' || *mode == 'a' || strchr(mode, '+')))
+        savedata_track_fd(filename, fileno(ret), O_WRONLY, 1);
 #endif
 
     if (ret)
@@ -1159,7 +1147,7 @@ int open_soloader(const char * path, int oflag, ...) {
 #ifdef DEBUG_SOLOADER
     obb_track_fd(path, ret);
 #endif
-    savedata_track_fd(path, ret, oflag);
+    savedata_track_fd(path, ret, oflag, (oflag & O_TRUNC) != 0);
     return ret;
 }
 
@@ -1288,9 +1276,8 @@ int truncate_soloader(const char *path, off_t length) {
 
 int ftruncate_soloader(int fd, off_t length) {
     int r = ftruncate(fd, length);
-    if (savedata_is_fd(fd)) {
+    if (savedata_note_write_fd(fd, r == 0)) {
         if (r == 0) {
-            savedata_note_write_fd(fd);
             l_info("SAVEIO ftruncate fd=%d len=%lld", fd, (long long)length);
         } else {
             l_warn("SAVEIO ftruncate fd=%d len=%lld failed errno=%d",
@@ -1301,6 +1288,7 @@ int ftruncate_soloader(int fd, off_t length) {
 }
 
 int lstat_soloader(const char *path, stat64_bionic *buf) {
+    if (!buf) { errno = EFAULT; return -1; }
     char mapped[REMAP_CAP];
     path = remap_android_path(path, mapped);
     if (!path) return -1;
@@ -1372,12 +1360,10 @@ ssize_t read_soloader(int fd, void *buf, size_t count) {
 }
 
 ssize_t write_soloader(int fd, const void *buf, size_t count) {
+    if (asset_vfd_is(fd)) { errno = EBADF; return -1; }
     ssize_t r = write(fd, buf, count);
-    if (savedata_is_fd(fd)) {
+    if (savedata_note_write_fd(fd, r > 0)) {
         if (r >= 0) {
-            if (r > 0) {
-                savedata_note_write_fd(fd);
-            }
             l_info("SAVEIO write fd=%d count=%u -> %d", fd, (unsigned)count, (int)r);
         } else {
             l_warn("SAVEIO write fd=%d count=%u failed errno=%d", fd, (unsigned)count, errno);
@@ -1406,6 +1392,7 @@ off_t lseek_soloader(int fd, off_t offset, int whence) {
 }
 
 int fstat_soloader(int fd, stat64_bionic * buf) {
+    if (!buf) { errno = EFAULT; return -1; }
     if (asset_vfd_is(fd)) {
         return asset_vfd_fstat(fd, buf);
     }
@@ -1422,6 +1409,7 @@ int fstat_soloader(int fd, stat64_bionic * buf) {
 
 int stat_soloader(const char * path, stat64_bionic * buf) {
 
+    if (!buf) { errno = EFAULT; return -1; }
     char mapped[REMAP_CAP];
     path = remap_android_path(path, mapped);
     if (!path) return -1;
@@ -1442,14 +1430,22 @@ int stat_soloader(const char * path, stat64_bionic * buf) {
 }
 
 int fclose_soloader(FILE * f) {
+    if (!f) { errno = EINVAL; return EOF; }
 #ifdef USE_SCELIBC_IO
-    int ret = sceLibcBridge_fclose(f);
+    return sceLibcBridge_fclose(f);
 #else
-    int ret = fclose(f);
+    int fd = fileno(f);
+#ifdef DEBUG_SOLOADER
+    obb_forget_fd(fd);
 #endif
-
-    l_debug("fclose(%p): %i", f, ret);
-    return ret;
+    int err = 0;
+    if (fd >= 0 && savedata_take_fd(fd)) {
+        if (fflush(f) != 0 || sync_save(fd) != 0) err = errno ? errno : EIO;
+    }
+    int rc = fclose(f);
+    if (err) { errno = err; return EOF; }
+    return rc;
+#endif
 }
 
 int close_soloader(int fd) {
@@ -1457,45 +1453,14 @@ int close_soloader(int fd) {
         return asset_vfd_close(fd);
     }
 
-    char savedata_path[1024];
-    int did_write = 0;
-    int is_savedata = savedata_snapshot_fd(fd, savedata_path, sizeof(savedata_path), &did_write);
-    if (is_savedata) {
-        /* Untrack before close: once close returns another thread may immediately
-         * reuse this integer fd, and late cleanup would delete the new record. */
-        savedata_untrack_fd(fd);
-    }
-    /* ★ 2026-08-06 — FSYNC RESTORED.
-     *
-     * 1.10 dropped this on the grounds that Telltale commits saves through a
-     * temp-file/rename flow and close() already releases the file. On a console
-     * that is only true if the process gets to exit cleanly. This one does not:
-     * players are force-quitting from the LiveArea/PS menu whenever the game
-     * wedges, which is precisely when unflushed memory-card writes are lost.
-     * That is the "choices survive two or three reboots and then vanish, then
-     * the next set of choices does the same" report -- writes landing sometimes
-     * and not others, exactly the signature of a missing durability barrier.
-     *
-     * This is NOT the unconditional barrier the removal describes: it fires only
-     * for a fd that (a) is tracked savedata and (b) actually wrote. A read-only
-     * open, and the resource probes the game does constantly, never reach it. */
-    if (is_savedata && did_write) {
-        int frc = fsync(fd);
-        l_info("SAVEIO fsync before close fd=%d rc=%d errno=%d", fd, frc, errno);
-    }
-    int ret = close(fd);
-    if (is_savedata) {
-        l_info("SAVEIO close fd=%d rc=%d errno=%d", fd, ret, errno);
-        /* 2026-07-02: the "visible mirror" (copying the raw save bundle over
-         * slot.bundle / saveSlot1.bundle) is REMOVED. slot bundles are tiny
-         * metadata bundles (metadata_slot.prop), not save data; the mirror
-         * corrupted them. With the Licensed fix SaveLoad.lua maintains the
-         * real <User>/saveSlot1.bundle + sub-bundles itself. */
-        (void)did_write;
-        (void)savedata_path;
-    }
-    l_debug("close(%i): %i", fd, ret);
-    return ret;
+#ifdef DEBUG_SOLOADER
+    obb_forget_fd(fd);
+#endif
+    int err = 0;
+    if (savedata_take_fd(fd) && sync_save(fd) < 0) err = errno ? errno : EIO;
+    int rc = close(fd);
+    if (err) { errno = err; return -1; }
+    return rc;
 }
 
 DIR* opendir_soloader(char* _pathname) {
