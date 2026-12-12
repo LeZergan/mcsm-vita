@@ -4250,13 +4250,19 @@ static int glsl_replace_shorter(char *s, const char *find, const char *repl) {
     const size_t flen = strlen(find);
     const size_t rlen = strlen(repl);
     int n = 0;
-    char *p = s;
-    while ((p = strstr(p, find)) != NULL) {
-        memcpy(p, repl, rlen);
-        memmove(p + rlen, p + flen, strlen(p + flen) + 1);
-        p += rlen;
-        n++;
+    if (!flen || rlen > flen) return 0;
+    char *readp = s, *writep = s;
+    char *hit;
+    while ((hit = strstr(readp, find)) != NULL) {
+        size_t span = (size_t)(hit - readp);
+        if (writep != readp) memmove(writep, readp, span);
+        writep += span;
+        memcpy(writep, repl, rlen);
+        writep += rlen;
+        readp = hit + flen;
+        ++n;
     }
+    if (writep != readp) memmove(writep, readp, strlen(readp) + 1);
     return n;
 }
 
@@ -4274,6 +4280,11 @@ static int glsl_replace_alloc(char **src_io, size_t *len_io,
         return 0;
     }
 
+    if (rlen <= flen) {
+        int changes = glsl_replace_shorter(*src_io, find, repl);
+        if (changes) *len_io -= (size_t)changes * (flen - rlen);
+        return changes;
+    }
     while ((scan = strstr(scan, find)) != NULL) {
         n++;
         scan += flen;
@@ -4421,6 +4432,7 @@ static int neutralize_unsupported_glsl(char **src_io, size_t *len_io) {
         changed += glsl_replace_shorter(src, "gl_LastFragData[2]", repl);
         changed += glsl_replace_shorter(src, "gl_LastFragData[3]", repl);
         changed += glsl_replace_shorter(src, "gl_LastFragData",    repl);
+        *len_io = strlen(src);
     }
 
     /* PROGCACHE KEY-DRIFT FIX (2026-07-17): the engine emits a vestigial
@@ -4682,10 +4694,12 @@ void glCompileShader_soloader(GLuint shader) {
 #endif
 #ifdef DUMP_COMPILED_SHADERS
         void *bin = vglMalloc(32 * 1024);
-        GLsizei len;
-        vglGetShaderBinary(shader, 32 * 1024, &len, bin);
-        file_save(next_shader_fname, bin, len);
-        vglFree(bin);
+        if (bin) {
+            GLsizei len = 0;
+            vglGetShaderBinary(shader, 32 * 1024, &len, bin);
+            if (len > 0 && len <= 32 * 1024) file_save(next_shader_fname, bin, len);
+            vglFree(bin);
+        }
 #endif
     }
     skip_next_compile = GL_FALSE;
@@ -4802,7 +4816,7 @@ static int progcache_try_load(GLuint program, uint64_t key) {
     uint32_t hdr[4];   /* magic, version, binaryFormat, length */
     if (sceIoRead(fd, hdr, sizeof(hdr)) != (int)sizeof(hdr) ||
         (hdr[0] != PROGCACHE_MAGIC && hdr[0] != PROGCACHE_MAGIC_O2) ||
-        hdr[3] == 0 || hdr[3] > PROGCACHE_MAXBIN) {
+        hdr[1] != 1u || hdr[3] == 0 || hdr[3] > PROGCACHE_MAXBIN) {
         sceIoClose(fd); return 0;   /* stale/garbage -> recompile + overwrite */
     }
     void *buf = malloc(hdr[3]);
@@ -4857,10 +4871,15 @@ static void progcache_save(GLuint program, uint64_t key) {
     MCSM_PC_DIAG(g_pc_lastopen = (int)fd);
     if (fd >= 0) {
         uint32_t hdr[4] = { PROGCACHE_MAGIC, 1u, (uint32_t)fmt, (uint32_t)len };
-        sceIoWrite(fd, hdr, sizeof(hdr));
-        sceIoWrite(fd, bin, len);
-        sceIoClose(fd);
-        MCSM_PC_DIAG(g_pc_saveok++);
+        int complete = sceIoWrite(fd, hdr, sizeof(hdr)) == (int)sizeof(hdr) &&
+                       sceIoWrite(fd, bin, len) == len;
+        if (sceIoClose(fd) < 0) complete = 0;
+        if (complete) {
+            MCSM_PC_DIAG(g_pc_saveok++);
+        } else {
+            sceIoRemove(path);
+            l_warn("progcache: incomplete write for %s", path);
+        }
     } else {
         MCSM_PC_DIAG(g_pc_openfail++);
     }
@@ -4929,7 +4948,7 @@ void glLinkProgram_soloader(GLuint program) {
 #endif
         progcache_save(program, pkey);
         if (g_progcache_misses <= 80U)
-            l_info("progcache MISS prog=%u key=%08X%08X compiled+saved (hits=%u miss=%u)", program,
+            l_info("progcache MISS prog=%u key=%08X%08X compiled (hits=%u miss=%u)", program,
                    (unsigned)(pkey >> 32), (unsigned)(pkey & 0xffffffffu),
                    g_progcache_hits, g_progcache_misses);
     } else {
