@@ -25,6 +25,7 @@
  */
 
 #include <stdint.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -76,118 +77,44 @@ static struct {
     int          channels;
     int          rate;
     int          port;
-    volatile unsigned play_cursor;   /* frames consumed by hardware  */
-    volatile int      running;
-    volatile int      started;
+    atomic_uint play_cursor;
+    atomic_int running;
+    atomic_int started;
     SceUID       thread;
     /* Diagnostics: the chain is FMOD mixer -> lock -> unlock -> our ring ->
      * drain thread -> sceAudioOutOutput. Silence means it breaks somewhere in
      * there; counting each stage says exactly where instead of guessing. */
-    volatile unsigned n_lock, n_unlock, n_getpos, n_out, n_outfail;
-    volatile int      last_out_rc;
-    volatile unsigned nz_frames;   /* non-silent frames seen leaving the ring */
-    FMOD_OUTPUT_STATE_T *state;    /* needed to call readfrommixer            */
-    volatile unsigned n_read, n_readfail;
-    volatile int      thread_exited;
-    volatile int      in_mixer;      /* 1 while inside readfrommixer, lock not held */
+    atomic_uint n_lock, n_unlock, n_getpos, n_out, n_outfail;
+    atomic_int last_out_rc;
+    atomic_uint nz_frames;
+    FMOD_OUTPUT_STATE_T *state; /* immutable until the drain thread joins */
+    atomic_uint n_read, n_readfail;
     unsigned          ring_capacity; /* frames the allocation can hold          */
     /* ★ 2026-08-11 — SLOT ROTATION. See the crunch note in drain_thread(): the
      * mixer must never write into the grain the hardware is currently streaming. */
     unsigned          slots;         /* grain-sized buffers available (>= 2)    */
     unsigned          slot;          /* which one the next mix goes into        */
-    SceUID            lock;          /* serialises mixer access vs teardown     */
-} g_out;
+} g_out = { .port = -1, .thread = -1 };
+
+/* Never block an FMOD callback on a lifecycle operation that is waiting
+ * for FMOD itself. Only init/close can change ring geometry or ownership. */
+static atomic_flag lifecycle_busy = ATOMIC_FLAG_INIT;
 
 static int drain_thread(SceSize args, void *argp) {
     (void)args; (void)argp;
-    /* sceAudioOutOutput BLOCKS until the grain has been consumed, so it is the
-     * clock. No sleeping, no polling, no guessing -- the hardware sets the pace
-     * and play_cursor advances in lockstep with what was actually heard, which
-     * is exactly what getposition must report for FMOD to write ahead correctly. */
-    while (g_out.running) {
-        /* TEARDOWN RACE (2026-07-29). Previously this snapshotted g_out.state,
-         * passed the NULL check, and THEN called into the mixer. FMOD tears its
-         * output down and rebuilds it whenever audio is reconfigured -- which is
-         * exactly what happens on a load and on entering a menu -- so stop/close
-         * could land in that window and FMOD would free the state while we were
-         * inside readfrommixer holding the old pointer. Checking the pointer and
-         * using it are two separate operations, and nothing made them atomic.
-         *
-         * Take the lock around BOTH. close() takes the same lock before it clears
-         * the state, so a teardown either happens entirely before this iteration
-         * or waits for it to finish -- never in the middle of it. The blocking
-         * sceAudioOutOutput stays OUTSIDE the lock so teardown is never stuck
-         * behind a full buffer of hardware latency. */
-        /* Claim the mixer under the lock, then RELEASE it before calling in.
-         * Holding it across readfrommixer was a lock-order inversion: this thread
-         * held g_out.lock and then took FMOD's internal mixer lock, while FMOD
-         * called out_stop/out_close holding that same internal lock and blocked on
-         * g_out.lock with an infinite timeout. The in_mixer flag preserves the
-         * teardown guarantee without the inversion -- close clears the state under
-         * the lock, then waits for in_mixer to drain. */
-        if (g_out.lock >= 0) sceKernelLockMutex(g_out.lock, 1, NULL);
-        FMOD_OUTPUT_STATE_T *st = g_out.state;
-        if (!g_out.started || g_out.port < 0 || !g_out.ring || !st) {
-            if (g_out.lock >= 0) sceKernelUnlockMutex(g_out.lock, 1);
+    const unsigned chunk = g_out.grain;
+    const unsigned samples = chunk * (unsigned)g_out.channels;
+    const unsigned slots = g_out.slots;
+    FMOD_OUTPUT_STATE_T *const st = g_out.state;
+    int gain = 0;
+    while (atomic_load_explicit(&g_out.running, memory_order_acquire)) {
+        if (!atomic_load_explicit(&g_out.started, memory_order_acquire)) {
             sceKernelDelayThread(5000);
             continue;
         }
-        g_out.in_mixer = 1;
-        if (g_out.lock >= 0) sceKernelUnlockMutex(g_out.lock, 1);
-        /* CALLBACK-BASED OUTPUT (2026-07-29). polling=1 was wrong for this build:
-         * device counters showed getposition/lock/unlock called ZERO times while
-         * our drain thread happily pushed 264 empty buffers. FMOD never started a
-         * pumping thread.
-         *
-         * That matches how the Android backend actually works, and the old code
-         * proves it -- opensl_audio.c needed a feed thread precisely because
-         * OpenSL is callback-driven there: the OUTPUT drives FMOD, and FMOD's
-         * mixer runs on whatever thread the output hands it. FMOD does not own a
-         * pump on this platform, so waiting to be filled waits forever.
-         *
-         * So pull instead. readfrommixer runs the mixer inline and hands back
-         * exactly the frames we ask for, on our thread, immediately before we
-         * give them to the hardware. Same relationship as the old feed thread but
-         * through FMOD's real API -- and still no fake OpenSL, no guessed sleep
-         * (sceAudioOutOutput blocking is the clock), and no cursor negotiation. */
-        /* ★★ 2026-08-11 — THE CRUNCH: THE MIXER WAS OVERWRITING AUDIO THAT WAS
-         * STILL PLAYING.
-         *
-         * Every iteration mixed into g_out.ring and then handed g_out.ring to
-         * sceAudioOutOutput -- the same address, forever. But sceAudioOutOutput does
-         * not copy: it blocks until the PREVIOUS buffer has drained, queues this one,
-         * and returns while the hardware is still reading from it. So the very next
-         * readfrommixer() wrote new samples straight into the memory being streamed.
-         *
-         * With a light mixer the write finishes before the DMA reaches those samples
-         * and nothing is audible, which is why this survived so long. Load the mixer
-         * up -- a crowd of NPCs, many voices, a busy scene -- and the write races the
-         * read: the output tears mid-grain and you get exactly the reported "janky and
-         * crunchy when a lot of shit and NPCs are on screen". It is a classic
-         * single-buffer audio bug, and the buffer to fix it with was already
-         * allocated: out_init reserves `nbuf` grains (>= 2) and only slot 0 was ever
-         * used.
-         *
-         * Rotate. The hardware keeps reading the grain we just queued while the mixer
-         * fills a different one, so a slow mix can never corrupt audio in flight -- at
-         * worst it arrives late, which is a dropout the hardware handles cleanly
-         * rather than a torn buffer. */
-        unsigned chunk = g_out.grain;
-        /* ☠ THE SLOT COUNT IS A BOUNDS LIMIT, NOT A PREFERENCE. My first version read
-         * `(g_out.slots >= 2) ? g_out.slots : 2`, i.e. it rotated through TWO slots
-         * even when the ring only held ONE -- writing a whole grain past the end of
-         * the allocation, on the audio thread, every other iteration. That is a worse
-         * bug than the tearing it was meant to fix. Derive the limit from what is
-         * actually owned and never round it up. */
-        unsigned nslots = g_out.slots;
-        if (nslots == 0u) {
-            nslots = 1u;   /* not published yet — stay on slot 0 */
-        }
-        if (g_out.slot >= nslots) {
-            g_out.slot = 0u;   /* a re-init shrank the ring under us */
-        }
-        int16_t *src = g_out.ring + (size_t)g_out.slot * chunk * (unsigned)g_out.channels;
-        g_out.slot = (g_out.slot + 1u) % nslots;
+        /* Keep the slot idle until output actually succeeds. Advancing on a
+         * mixer/output failure could wrap back onto a buffer still playing. */
+        int16_t *src = g_out.ring + (size_t)g_out.slot * samples;
         int pulled = 0;
         if (st->readfrommixer) {
             int rrc = st->readfrommixer(st, src, chunk);
@@ -203,12 +130,8 @@ static int drain_thread(SceSize args, void *argp) {
 #endif
             }
         }
-        /* Clearing in_mixer is what makes close()'s drain wait mean anything. A
-         * previous edit left a second sceKernelUnlockMutex here instead -- an
-         * unlock of a mutex this thread had already released at the top, issued
-         * ~47x/second, and the flag was consequently never cleared, so the drain
-         * wait always burned its full 400ms and proved nothing. */
-        g_out.in_mixer = 0;
+        if (!atomic_load_explicit(&g_out.running, memory_order_acquire)) break;
+        if (!atomic_load_explicit(&g_out.started, memory_order_acquire)) continue;
         if (!pulled) { sceKernelDelayThread(2000); continue; }
 #ifdef DEBUG_SOLOADER
         /* Is the mixer actually giving us signal, or are we faithfully playing
@@ -217,25 +140,8 @@ static int drain_thread(SceSize args, void *argp) {
             if (src[q]) { g_out.nz_frames++; break; }
         }
 #endif
-        /* MASTER GAIN. The deleted OpenSL path fed sceAudioOut through
-         * audio_output_i16_frames(), which applies audio_gain_q8() -- a 1.25x
-         * default plus a 50-200%% override from audio_gain.txt. Writing the ring
-         * straight to the port bypassed that, so every build since was ~2dB
-         * quieter than the one testers signed off on and the gain file did
-         * nothing. sceAudioOutSetVolume is pinned at 0dB, so this is the only
-         * volume control the loader has. */
-        {
-            /* Only ever gain a grain we actually just pulled. Applying it to a
-             * stale buffer re-multiplies the same samples every iteration --
-             * 1.25^N -- and saturates to a full-scale square wave within about a
-             * second. The `continue` above makes that unreachable now; this is
-             * belt-and-braces because the failure mode is loud enough to hurt. */
-            const int g = pulled ? audio_gain_q8() : 256;
-            if (g != 256) {
-                const unsigned n = chunk * (unsigned)g_out.channels;
-                for (unsigned i = 0; i < n; i++) src[i] = audio_apply_gain_i16(src[i], g);
-            }
-        }
+        if (!gain) gain = audio_gain_q8();
+        if (gain != 256) audio_gain_block(src, src, samples, gain);
         int rc = sceAudioOutOutput(g_out.port, (void *)src);
 #ifdef DEBUG_SOLOADER
         g_out.last_out_rc = rc;
@@ -245,59 +151,32 @@ static int drain_thread(SceSize args, void *argp) {
 #ifdef DEBUG_SOLOADER
         g_out.n_out++;
 #endif
-        g_out.play_cursor += chunk;
+        if (++g_out.slot == slots) g_out.slot = 0;
+        atomic_store_explicit(&g_out.play_cursor, g_out.slot * chunk, memory_order_relaxed);
     }
-    g_out.thread_exited = 1;
     return 0;
 }
 
-/* Stop the drain thread and make its state unreachable. Shared by out_close() and
- * out_init()'s double-init guard so there is exactly ONE teardown sequence and the
- * bounds below cannot drift apart again.
- *
- * Every wait here is bounded on purpose. FMOD calls out_close/out_init from its own
- * thread while holding its internal mixer lock, and the drain thread may be inside
- * readfrommixer waiting for that same lock -- so an untimed join is a guaranteed
- * deadlock, not a theoretical one. A stranded thread is recoverable; a hung game is
- * not, so a wait that expires is reported and leaked rather than waited out. */
-static void drain_thread_stop(void) {
-    /* Clearing these under the lock guarantees no readfrommixer is in flight and
-     * none can start: any iteration already inside holds the lock and finishes
-     * first. Without this, FMOD could free the state we were mid-call on. */
-    if (g_out.lock >= 0) sceKernelLockMutex(g_out.lock, 1, NULL);
-    g_out.started = 0;
-    g_out.running = 0;
-    g_out.state   = NULL;
-    if (g_out.lock >= 0) sceKernelUnlockMutex(g_out.lock, 1);
-
-    /* State is now unreachable to NEW iterations; drain any call already inside.
-     * readfrommixer runs FMOD's entire mixer inline -- DSP graph traversal,
-     * resampling, codec decode -- so on a scene load with the ARM at its floor a
-     * single call can run for a long time, and FMOD frees the state as soon as we
-     * return. 2s makes this a real barrier; exceeding it is reported, because at
-     * that point we are knowingly returning while a reader is live. */
-    {
-        int waited = 0;
-        for (; waited < 1000 && g_out.in_mixer; waited++) sceKernelDelayThread(2000);
-        if (g_out.in_mixer) {
-            l_error("FMODOUT: readfrommixer STILL in flight after %dms — FMOD is about "
-                    "to free state we are inside; expect a fault if this recurs", waited * 2);
-        }
-    }
-
+/* FMOD can call close while holding its mixer lock. On timeout keep
+ * ownership of the thread, port and allocation. A later close/init retries
+ * the join before the old worker's storage can be reused. */
+static int drain_thread_stop(void) {
+    atomic_store_explicit(&g_out.started, 0, memory_order_release);
+    atomic_store_explicit(&g_out.running, 0, memory_order_release);
     if (g_out.thread >= 0) {
-        /* The thread can be inside a blocking sceAudioOutOutput of up to one grain,
-         * so let the flag settle first and then make the join the real barrier. */
-        for (int i = 0; i < 200 && !g_out.thread_exited; i++) sceKernelDelayThread(2000);
-        SceUInt to = 3000000;
-        if (sceKernelWaitThreadEnd(g_out.thread, NULL, &to) >= 0) {
-            sceKernelDeleteThread(g_out.thread);
-        } else {
-            l_error("FMODOUT: drain thread would not join — leaking uid 0x%08X rather than hanging",
+        SceUInt timeout = 3000000;
+        if (sceKernelWaitThreadEnd(g_out.thread, NULL, &timeout) < 0) {
+            l_error("FMODOUT: worker 0x%08X has not joined, deferring reuse",
                     (unsigned)g_out.thread);
+            return 0;
         }
+        sceKernelDeleteThread(g_out.thread);
         g_out.thread = -1;
     }
+    if (g_out.port >= 0 && g_out.port == mcsm_audio_port_id()) audio_close_port();
+    g_out.port = -1;
+    g_out.state = NULL;
+    return 1;
 }
 
 static FMOD_RESULT_T out_getnumdrivers(FMOD_OUTPUT_STATE_T *s, int *n) { (void)s; if (n) *n = 1; return FMOD_OK_T; }
@@ -312,25 +191,12 @@ static FMOD_RESULT_T out_getdriverinfo(FMOD_OUTPUT_STATE_T *s, int id, char *nam
     return FMOD_OK_T;
 }
 
-static FMOD_RESULT_T out_init(FMOD_OUTPUT_STATE_T *s, int driver, unsigned int flags, int *outputrate,
+static FMOD_RESULT_T init_locked(FMOD_OUTPUT_STATE_T *s, int driver, unsigned int flags, int *outputrate,
                               int *speakermode, int *speakermodechannels, int *format,
                               int dspbufferlength, int dspnumbuffers, void *extra) {
     (void)driver; (void)flags; (void)extra;
 
-    if (g_out.lock < 0) g_out.lock = sceKernelCreateMutex("mcsm_fmod_out", 0, 0, NULL);
-
-    /* DOUBLE-INIT GUARD. FMOD may init again without an intervening close. The
-     * old code would then start a SECOND drain thread while the first was live:
-     * two threads pulling the same mixer into the same ring and pushing the same
-     * audio port. Tear any existing one down first -- through the SAME bounded
-     * teardown close() uses. This path used to do its own thing and ended in
-     * sceKernelWaitThreadEnd(..., NULL) -- an INFINITE join, the exact deadlock
-     * close() was rewritten to avoid: FMOD calls us holding its mixer lock while
-     * the drain thread is inside readfrommixer waiting for that same lock. */
-    if (g_out.thread >= 0) {
-        l_warn("FMODOUT: init with a live drain thread — tearing the old one down first");
-        drain_thread_stop();
-    }
+    if (!s || !drain_thread_stop()) return FMOD_ERR_INTERNAL_T;
 
     int rate = (outputrate && *outputrate > 0) ? *outputrate : 48000;
     int chans = 2;
@@ -343,69 +209,38 @@ static FMOD_RESULT_T out_init(FMOD_OUTPUT_STATE_T *s, int driver, unsigned int f
     if (grain > 8192u) grain = 8192u;
     if (nbuf  < 2u)    nbuf  = 2u;
 
-    extern int audio_open_port(int sample_rate, int channels, int desired_frames);
+    if (nbuf > 16u) nbuf = 16u;
     int actual_grain = audio_open_port(rate, chans, (int)grain);
-    if (actual_grain > 0) grain = (unsigned)actual_grain;
-
-    extern int mcsm_audio_port_id(void);
-    g_out.port     = mcsm_audio_port_id();
+    g_out.port = mcsm_audio_port_id();
+    if (actual_grain <= 0 || actual_grain > 8192 || g_out.port < 0)
+        return FMOD_ERR_INTERNAL_T;
+    grain = (unsigned)actual_grain;
     g_out.grain    = grain;
     g_out.channels = chans;
     g_out.rate     = rate;
     g_out.state    = s;
-    /* Allocate once and REUSE across FMOD's close/init cycles. FMOD reconfigures
-     * its output at scene transitions -- the stop/close pair seen at boot -- and
-     * the previous version freed the ring in close() while the drain thread was
-     * still reading it. That use-after-free is what killed the game after the
-     * menu loaded: the counters simply stopped mid-session with no close ever
-     * logged, because the ring had been freed out from under a live reader.
-     * Growing only when a later init asks for more is safe here, since the thread
-     * is confirmed stopped before this point. */
-    /* Size is only published AFTER the allocation succeeds. Committing frames up
-     * front meant a failed realloc left the OLD smaller block paired with the NEW
-     * larger count -- and the memset below then wrote past the end of it, with the
-     * !g_out.ring guard passing because realloc correctly preserves the old
-     * pointer on failure. Compute into locals, publish on success only. */
+    /* Hardware always consumes a full grain. Never shrink the software
+     * grain to fit an old allocation or fall back to one in-flight slot. */
     unsigned want = grain * nbuf;
-    if (nbuf > 16u) { nbuf = 16u; want = grain * nbuf; }   /* clamp: was unbounded above */
-    if (!g_out.ring || g_out.ring_capacity < want) {
-        int16_t *nring = (int16_t *)realloc(g_out.ring, (size_t)want * chans * sizeof(int16_t));
-        if (!nring) {
-            l_error("FMODOUT: ring realloc %u frames FAILED — keeping %u", want, g_out.ring_capacity);
-            if (!g_out.ring) return FMOD_ERR_INTERNAL_T;
-            want = g_out.ring_capacity;                     /* stay within what we own */
+    if (g_out.ring_capacity < want) {
+        int16_t *next = realloc(g_out.ring, (size_t)want * chans * sizeof(*next));
+        if (next) {
+            g_out.ring = next;
+            g_out.ring_capacity = want;
         } else {
-            g_out.ring = nring; g_out.ring_capacity = want;
+            nbuf = g_out.ring_capacity / grain;
+            if (nbuf < 2u) {
+                l_error("FMODOUT: insufficient storage for two %u-frame buffers", grain);
+                return FMOD_ERR_INTERNAL_T;
+            }
+            want = grain * nbuf;
         }
     }
     g_out.frames = want;
-    /* grain drives every read/write in the drain loop, so it must never exceed
-     * what we actually own. It was published above before the allocation, so a
-     * failed realloc previously left a large grain against a small ring -- FMOD
-     * writing grain frames into a buffer sized for fewer. Clamp it here. */
-    if (g_out.grain > g_out.frames) {
-        l_warn("FMODOUT: grain %u > ring %u after failed grow — clamping", g_out.grain, g_out.frames);
-        g_out.grain = g_out.frames;
-    }
-    /* How many whole grains the allocation actually holds. The drain loop rotates
-     * through these so the mixer never writes into the grain sceAudioOut is still
-     * streaming; two is the minimum that guarantees it, and FMOD normally asks for
-     * four. Recomputed here rather than trusted from nbuf, because a failed realloc
-     * above can leave us with fewer frames than were requested. */
-    g_out.slots = (g_out.grain > 0u) ? (g_out.frames / g_out.grain) : 1u;
-    if (g_out.slots < 2u) {
-        l_warn("FMODOUT: ring holds only %u grain(s) — audio will single-buffer and "
-               "may tear under mixer load", g_out.slots);
-        g_out.slots = 1u;
-    }
+    g_out.slots = nbuf;
     g_out.slot = 0u;
     memset(g_out.ring, 0, (size_t)g_out.frames * chans * sizeof(int16_t));
     g_out.play_cursor = 0;
-
-    if (!g_out.ring || g_out.port < 0) {
-        l_error("FMODOUT: init FAILED ring=%p port=%d", (void *)g_out.ring, g_out.port);
-        return FMOD_ERR_INTERNAL_T;
-    }
 
     if (outputrate)          *outputrate          = rate;
     if (speakermode)         *speakermode         = 3;
@@ -413,7 +248,6 @@ static FMOD_RESULT_T out_init(FMOD_OUTPUT_STATE_T *s, int driver, unsigned int f
     if (format)              *format              = FMOD_SOUND_FORMAT_PCM16_T;
 
     g_out.running = 1;
-    g_out.thread_exited = 0;
     /* PRIORITY: 0x70, not 0x40. 0x40 is SCE_KERNEL_HIGHEST_PRIORITY_USER and was
      * harmless while this thread only blocked in sceAudioOutOutput. It is not
      * harmless now: readfrommixer runs FMOD's whole mixer inline here, so at 0x40
@@ -458,28 +292,43 @@ static FMOD_RESULT_T out_init(FMOD_OUTPUT_STATE_T *s, int driver, unsigned int f
     return FMOD_OK_T;
 }
 
-static FMOD_RESULT_T out_start(FMOD_OUTPUT_STATE_T *s) { (void)s; g_out.started = 1; l_info("FMODOUT: start"); return FMOD_OK_T; }
-static FMOD_RESULT_T out_stop (FMOD_OUTPUT_STATE_T *s) {
-    (void)s;
-    /* Under the lock, so this cannot land mid-mixer-call. */
-    if (g_out.lock >= 0) sceKernelLockMutex(g_out.lock, 1, NULL);
-    g_out.started = 0;
-    if (g_out.lock >= 0) sceKernelUnlockMutex(g_out.lock, 1);
-    l_info("FMODOUT: stop");
+static FMOD_RESULT_T out_init(FMOD_OUTPUT_STATE_T *s, int driver, unsigned int flags,
+                              int *rate, int *mode, int *channels, int *format,
+                              int grain, int buffers, void *extra) {
+    if (atomic_flag_test_and_set_explicit(&lifecycle_busy, memory_order_acquire))
+        return FMOD_ERR_INTERNAL_T;
+    int rc = init_locked(s, driver, flags, rate, mode, channels, format, grain, buffers, extra);
+    if (rc != FMOD_OK_T && g_out.thread < 0) drain_thread_stop();
+    atomic_flag_clear_explicit(&lifecycle_busy, memory_order_release);
+    return rc;
+}
+
+static FMOD_RESULT_T out_start(FMOD_OUTPUT_STATE_T *s) {
+    if (atomic_flag_test_and_set_explicit(&lifecycle_busy, memory_order_acquire))
+        return FMOD_ERR_INTERNAL_T;
+    int valid = s && s == g_out.state && g_out.running;
+    if (valid) atomic_store_explicit(&g_out.started, 1, memory_order_release);
+    atomic_flag_clear_explicit(&lifecycle_busy, memory_order_release);
+    return valid ? FMOD_OK_T : FMOD_ERR_INTERNAL_T;
+}
+
+static FMOD_RESULT_T out_stop(FMOD_OUTPUT_STATE_T *s) {
+    if (atomic_flag_test_and_set_explicit(&lifecycle_busy, memory_order_acquire))
+        return FMOD_ERR_INTERNAL_T;
+    if (s == g_out.state) atomic_store_explicit(&g_out.started, 0, memory_order_release);
+    atomic_flag_clear_explicit(&lifecycle_busy, memory_order_release);
     return FMOD_OK_T;
 }
 static FMOD_RESULT_T out_update(FMOD_OUTPUT_STATE_T *s) { (void)s; return FMOD_OK_T; }
 static FMOD_RESULT_T out_gethandle(FMOD_OUTPUT_STATE_T *s, void **h) { (void)s; if (h) *h = (void *)(intptr_t)g_out.port; return FMOD_OK_T; }
 
 static FMOD_RESULT_T out_close(FMOD_OUTPUT_STATE_T *s) {
-    (void)s;
-    l_info("FMODOUT: close ENTER (read=%u out=%u) — stopping drain thread",
-           g_out.n_read, g_out.n_out);
-    drain_thread_stop();
-    /* Deliberately NOT freeing g_out.ring: it is reused by the next init. See the
-     * note there -- freeing it here is what crashed the game after menu load. */
-    l_info("FMODOUT: close DONE (buffer retained for reuse)");
-    return FMOD_OK_T;
+    if (atomic_flag_test_and_set_explicit(&lifecycle_busy, memory_order_acquire))
+        return FMOD_ERR_INTERNAL_T;
+    /* A delayed close for an old instance must not stop a newer one. */
+    int ok = (g_out.state && s != g_out.state) || drain_thread_stop();
+    atomic_flag_clear_explicit(&lifecycle_busy, memory_order_release);
+    return ok ? FMOD_OK_T : FMOD_ERR_INTERNAL_T;
 }
 
 /* The hardware play cursor, in frames, wrapped to the ring. FMOD subtracts this
@@ -529,7 +378,7 @@ void mcsm_fmod_output_report(void) {
 #ifndef DEBUG_SOLOADER
     return;
 #else
-    if (!g_out.ring && !g_out.n_read) return;   /* never initialised at all */
+    if (!g_out.n_read && !g_out.running) return;
     l_info("FMODOUT: read=%u readfail=%u out=%u outfail=%u rc=0x%08X nonsilent=%u | lock=%u unlock=%u getpos=%u started=%d",
            g_out.n_read, g_out.n_readfail, g_out.n_out, g_out.n_outfail,
            (unsigned)g_out.last_out_rc, g_out.nz_frames,
@@ -555,14 +404,6 @@ int mcsm_fmod_output_install(void *low_level_system,
         l_warn("FMODOUT: cannot install (system=%p reg=%p set=%p)", low_level_system, (void *)reg, (void *)setbyplugin);
         return 0;
     }
-    /* Only initialise these ONCE. Blanking them unconditionally orphaned a live
-     * drain thread on a second Studio::initialize: out_init's double-init guard
-     * tests thread >= 0, so it saw nothing to tear down and started a SECOND
-     * thread pulling the same mixer into the same ring; and lock = -1 leaked the
-     * mutex while every `if (g_out.lock >= 0)` site silently became a no-op,
-     * disabling the very teardown protection this file adds. */
-    static int s_once = 0;
-    if (!s_once) { s_once = 1; g_out.port = -1; g_out.thread = -1; g_out.lock = -1; }
 
     unsigned int handle = 0;
     int rc = reg(low_level_system, &g_desc, &handle);
