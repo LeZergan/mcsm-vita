@@ -272,15 +272,12 @@ static int write_auxv_file_if_missing(const char *path) {
 }
 
 static const char *ensure_android_virtual_file(const char *path) {
-    static char local_path[256];
-    const char *name = NULL;
 
     if (!path) {
         return NULL;
     }
     if (strcmp(path, "/proc/cpuinfo") == 0) {
-        name = "cpuinfo";
-        sceClibSnprintf(local_path, sizeof(local_path), DATA_PATH "%s", name);
+        const char *local_path = DATA_PATH "cpuinfo";
         write_text_file_if_missing(local_path,
             "Processor\t: ARMv7 Processor rev 4 (v7l)\n"
             "processor\t: 0\n"
@@ -295,8 +292,7 @@ static const char *ensure_android_virtual_file(const char *path) {
         return local_path;
     }
     if (strcmp(path, "/proc/meminfo") == 0) {
-        name = "meminfo";
-        sceClibSnprintf(local_path, sizeof(local_path), DATA_PATH "%s", name);
+        const char *local_path = DATA_PATH "meminfo";
         write_text_file_if_missing(local_path,
             "MemTotal:         512000 kB\n"
             "MemFree:          256000 kB\n"
@@ -304,33 +300,28 @@ static const char *ensure_android_virtual_file(const char *path) {
         return local_path;
     }
     if (strcmp(path, "/sys/devices/system/cpu/present") == 0) {
-        name = "cpu_present";
-        sceClibSnprintf(local_path, sizeof(local_path), DATA_PATH "%s", name);
+        const char *local_path = DATA_PATH "cpu_present";
         write_text_file_if_missing(local_path, "0-3\n");
         return local_path;
     }
     if (strcmp(path, "/sys/devices/system/cpu/possible") == 0) {
-        name = "cpu_possible";
-        sceClibSnprintf(local_path, sizeof(local_path), DATA_PATH "%s", name);
+        const char *local_path = DATA_PATH "cpu_possible";
         write_text_file_if_missing(local_path, "0-3\n");
         return local_path;
     }
     if (strcmp(path, "/sys/devices/system/cpu/online") == 0) {
-        name = "cpu_online";
-        sceClibSnprintf(local_path, sizeof(local_path), DATA_PATH "%s", name);
+        const char *local_path = DATA_PATH "cpu_online";
         write_text_file_if_missing(local_path, "0-3\n");
         return local_path;
     }
     if (strcmp(path, "/proc/self/auxv") == 0) {
-        name = "auxv";
-        sceClibSnprintf(local_path, sizeof(local_path), DATA_PATH "%s", name);
+        const char *local_path = DATA_PATH "auxv";
         write_auxv_file_if_missing(local_path);
         return local_path;
     }
     if (strcmp(path, "/usr/local/ssl/openssl.cnf") == 0 ||
         strcmp(path, "/etc/ssl/openssl.cnf") == 0) {
-        name = "openssl.cnf";
-        sceClibSnprintf(local_path, sizeof(local_path), DATA_PATH "%s", name);
+        const char *local_path = DATA_PATH "openssl.cnf";
         write_text_file_if_missing(local_path, "");
         return local_path;
     }
@@ -537,7 +528,7 @@ void asset_vfd_trim_cached_fds(unsigned int target_open) {
     for (;;) {
         int close_fd = -1;
 #ifdef DEBUG_SOLOADER
-        char close_path[PATH_MAX];
+        char close_path[sizeof(g_asset_vfds[0].path)];
         close_path[0] = '\0';
 #endif
 
@@ -620,12 +611,12 @@ int asset_vfd_open(const char *path, off_t length) {
         errno = EINVAL;
         return -1;
     }
-    if (strlen(path) >= sizeof(g_asset_vfds[0].path)) {
+    size_t path_len = strlen(path);
+    if (path_len >= sizeof(g_asset_vfds[0].path)) {
         errno = ENAMETOOLONG;
         return -1;
     }
 
-    asset_vfd_trim_cached_fds(ASSET_VFD_RAW_CACHE_SOFT_MAX);
 
     asset_vfd_lock();
     int slot = -1;
@@ -665,7 +656,7 @@ int asset_vfd_open(const char *path, off_t length) {
     vfd->used = ASSET_VFD_OPEN;
     vfd->pos = 0;
     vfd->length = length >= 0 ? length : 0;
-    sceClibSnprintf(vfd->path, sizeof(vfd->path), "%s", path);
+    memcpy(vfd->path, path, path_len + 1);
     vfd->raw_fd = -1;
     /* Reserve one operation while the slow memory-card open runs unlocked. */
     vfd->busy = 1;
@@ -705,7 +696,6 @@ int asset_vfd_open(const char *path, off_t length) {
 
     if (raw_fd < 0) {
         l_warn("[ASSETVFD] raw open failed fd=%d errno=%d path=%s", fd, raw_errno, path);
-        asset_vfd_trim_cached_fds(ASSET_VFD_RAW_CACHE_RETRY_TARGET);
         errno = raw_errno;
     } else {
         asset_vfd_trim_cached_fds(ASSET_VFD_RAW_CACHE_SOFT_MAX);
@@ -730,6 +720,8 @@ int asset_vfd_is(int fd) {
     return asset_vfd_slot(fd) >= 0;
 }
 
+/* The busy reference pins the slot and its immutable path across the
+ * unlocked open/read. Close cannot clear it until release_locked. */
 __attribute__((noinline))
 static ssize_t asset_vfd_cold_pread(int slot, int fd, void *buf, size_t count,
                                     off_t offset, unsigned int generation,
@@ -774,7 +766,6 @@ ssize_t asset_vfd_read(int fd, void *buf, size_t count) {
     off_t pos = 0;
     off_t length = 0;
     unsigned int generation = 0;
-    char path[sizeof(g_asset_vfds[0].path)];
     if (slot < 0) {
         errno = EBADF;
         return -1;
@@ -792,14 +783,13 @@ ssize_t asset_vfd_read(int fd, void *buf, size_t count) {
         asset_vfd_unlock();
         return 0;
     }
-    if ((off_t)count > length - pos) {
+    if (count > (size_t)(length - pos)) {
         count = (size_t)(length - pos);
     }
+    if (!buf) { asset_vfd_unlock(); errno = EFAULT; return -1; }
+    if (count > INT_MAX) count = INT_MAX;
     generation = g_asset_vfds[slot].generation;
     const int raw_fd = g_asset_vfds[slot].raw_fd;
-    if (raw_fd < 0) {
-        sceClibSnprintf(path, sizeof(path), "%s", g_asset_vfds[slot].path);
-    }
     /* Every path, including a cold open, owns a reference until completion. */
     g_asset_vfds[slot].busy += 1;
     g_asset_vfds[slot].last_used = ++g_asset_vfd_clock;
@@ -811,7 +801,7 @@ ssize_t asset_vfd_read(int fd, void *buf, size_t count) {
         ret = pread(raw_fd, buf, count, pos);   /* cached fd: no open/close/seek */
     } else {
         ret = asset_vfd_cold_pread(slot, fd, buf, count, pos, generation,
-                                   path, "read", &promoted);
+                                   g_asset_vfds[slot].path, "read", &promoted);
     }
     const int saved_errno = errno;
 
@@ -846,7 +836,6 @@ ssize_t asset_vfd_pread(int fd, void *buf, size_t count, off_t offset) {
     const int slot = asset_vfd_slot(fd);
     off_t length = 0;
     unsigned int generation = 0;
-    char path[sizeof(g_asset_vfds[0].path)];
     if (offset < 0) {
         errno = EINVAL;
         return -1;
@@ -867,14 +856,13 @@ ssize_t asset_vfd_pread(int fd, void *buf, size_t count, off_t offset) {
         asset_vfd_unlock();
         return 0;
     }
-    if ((off_t)count > length - offset) {
+    if (count > (size_t)(length - offset)) {
         count = (size_t)(length - offset);
     }
+    if (!buf) { asset_vfd_unlock(); errno = EFAULT; return -1; }
+    if (count > INT_MAX) count = INT_MAX;
     generation = g_asset_vfds[slot].generation;
     const int raw_fd = g_asset_vfds[slot].raw_fd;
-    if (raw_fd < 0) {
-        sceClibSnprintf(path, sizeof(path), "%s", g_asset_vfds[slot].path);
-    }
     g_asset_vfds[slot].busy += 1;
     g_asset_vfds[slot].last_used = ++g_asset_vfd_clock;
     asset_vfd_unlock();
@@ -885,7 +873,7 @@ ssize_t asset_vfd_pread(int fd, void *buf, size_t count, off_t offset) {
         ret = pread(raw_fd, buf, count, offset);   /* cached fd: no open/close/seek */
     } else {
         ret = asset_vfd_cold_pread(slot, fd, buf, count, offset, generation,
-                                   path, "pread", &promoted);
+                                   g_asset_vfds[slot].path, "pread", &promoted);
     }
     const int saved_errno = errno;
 
@@ -940,7 +928,12 @@ off_t asset_vfd_lseek(int fd, off_t offset, int whence) {
         return -1;
     }
 
-    off_t new_pos = base + offset;
+    off_t new_pos;
+    if (__builtin_add_overflow(base, offset, &new_pos)) {
+        asset_vfd_unlock();
+        errno = EOVERFLOW;
+        return -1;
+    }
     if (new_pos < 0) {
         asset_vfd_unlock();
         errno = EINVAL;
@@ -969,7 +962,7 @@ int asset_vfd_fstat(int fd, stat64_bionic *buf) {
     buf->st_nlink = 1;   /* a valid file has >=1 link; 0 can read as "unlinked" */
     buf->st_size = length;
     buf->st_blksize = 4096;
-    buf->st_blocks = (length + 511) / 512;
+    buf->st_blocks = length / 512 + (length % 512 != 0);
 
     l_debug("[ASSETVFD] fstat fd=%d size=%lld", fd, (long long)buf->st_size);
     return 0;
@@ -983,7 +976,7 @@ int asset_vfd_close(int fd) {
     }
 
 #ifdef DEBUG_SOLOADER
-    char path[PATH_MAX];
+    char path[sizeof(g_asset_vfds[0].path)];
 #endif
     asset_vfd_lock();
     if (g_asset_vfds[slot].used != ASSET_VFD_OPEN) {
@@ -1020,84 +1013,44 @@ int asset_vfd_close(int fd) {
     return close_rc;
 }
 
-static const char *remap_android_path(const char *path) {
-    static char path_buf[1024];
-    const char *prefixes[] = {
-        "/sdcard/Android/obb/com.telltalegames.minecraft100/",
-        "/storage/emulated/0/Android/obb/com.telltalegames.minecraft100/",
-        "/mnt/sdcard/Android/obb/com.telltalegames.minecraft100/",
-        "/sdcard/Android/data/com.telltalegames.minecraft100/files/",
-        "/storage/emulated/0/Android/data/com.telltalegames.minecraft100/files/",
-        "/data/data/com.telltalegames.minecraft100/files/",
+/* The caller owns scratch storage for the duration of the filesystem call.
+ * In particular a concurrent stat must not rewrite a save's rename target. */
+enum { REMAP_CAP = 1024 };
+static const char *remap_android_path(const char *path, char *out) {
+    if (!path) { errno = EFAULT; return NULL; }
+#define PATH_PREFIX(s) { s, sizeof(s) - 1 }
+    static const struct { const char *text; size_t len; } prefixes[] = {
+        PATH_PREFIX("/sdcard/Android/obb/com.telltalegames.minecraft100/"),
+        PATH_PREFIX("/storage/emulated/0/Android/obb/com.telltalegames.minecraft100/"),
+        PATH_PREFIX("/mnt/sdcard/Android/obb/com.telltalegames.minecraft100/"),
+        PATH_PREFIX("/sdcard/Android/data/com.telltalegames.minecraft100/files/"),
+        PATH_PREFIX("/storage/emulated/0/Android/data/com.telltalegames.minecraft100/files/"),
+        PATH_PREFIX("/data/data/com.telltalegames.minecraft100/files/"),
+        PATH_PREFIX(DATA_PATH "Android/obb/com.telltalegames.minecraft100/"),
+        PATH_PREFIX(DATA_PATH "Android/data/com.telltalegames.minecraft100/files/"),
+        PATH_PREFIX("/sdcard/"),
+        PATH_PREFIX("/storage/emulated/0/"),
+        PATH_PREFIX("/mnt/sdcard/"),
     };
-
-    if (!path) {
-        return path;
+#undef PATH_PREFIX
+    size_t used = 0;
+    const char *tail = path;
+    for (size_t i = 0; i < sizeof(prefixes) / sizeof(prefixes[0]); ++i) {
+        if (*path != *prefixes[i].text || strncmp(path, prefixes[i].text, prefixes[i].len)) continue;
+        tail += prefixes[i].len;
+        used = sizeof(DATA_PATH) - 1;
+        memcpy(out, DATA_PATH, used);
+        break;
     }
-
-    for (int i = 0; i < sizeof(prefixes) / sizeof(prefixes[0]); ++i) {
-        size_t prefix_len = strlen(prefixes[i]);
-        if (strncmp(path, prefixes[i], prefix_len) == 0) {
-            snprintf(path_buf, sizeof(path_buf), "%s%s", DATA_PATH, path + prefix_len);
-            return path_buf;
-        }
+    if (!used && !strstr(path, "//")) return path;
+    /* The engine emits Temp//choice.prop and Vita does not normalize it. */
+    for (; *tail; ++tail) {
+        if (*tail == '/' && used && out[used - 1] == '/') continue;
+        if (used >= REMAP_CAP - 1) { errno = ENAMETOOLONG; return NULL; }
+        out[used++] = *tail;
     }
-
-    /* PERF (2026-07-17): these prefixes are compile-time constants — building
-     * them with snprintf on EVERY remap (every fopen/open/stat/access during
-     * scene loads) was pure waste. Hoist to static literals + sizeof length. */
-    {
-        static const char vita_obb_prefix[] = DATA_PATH "Android/obb/com.telltalegames.minecraft100/";
-        size_t prefix_len = sizeof(vita_obb_prefix) - 1;
-        if (strncmp(path, vita_obb_prefix, prefix_len) == 0) {
-            sceClibSnprintf(path_buf, sizeof(path_buf), "%s%s", DATA_PATH, path + prefix_len);
-            return path_buf;
-        }
-    }
-
-    {
-        static const char vita_data_prefix[] = DATA_PATH "Android/data/com.telltalegames.minecraft100/files/";
-        size_t prefix_len = sizeof(vita_data_prefix) - 1;
-        if (strncmp(path, vita_data_prefix, prefix_len) == 0) {
-            sceClibSnprintf(path_buf, sizeof(path_buf), "%s%s", DATA_PATH, path + prefix_len);
-            return path_buf;
-        }
-    }
-
-    if (str_starts_with(path, "/sdcard/")) {
-        snprintf(path_buf, sizeof(path_buf), "%s%s", DATA_PATH, path + strlen("/sdcard/"));
-        return path_buf;
-    }
-
-    if (str_starts_with(path, "/storage/emulated/0/")) {
-        snprintf(path_buf, sizeof(path_buf), "%s%s", DATA_PATH, path + strlen("/storage/emulated/0/"));
-        return path_buf;
-    }
-
-    if (str_starts_with(path, "/mnt/sdcard/")) {
-        snprintf(path_buf, sizeof(path_buf), "%s%s", DATA_PATH, path + strlen("/mnt/sdcard/"));
-        return path_buf;
-    }
-
-    /* Collapse accidental "//" (the engine's <Temp> logical resolution emits e.g.
-     * "ux0:data/mcsm//Temp/choice.prop"; sceIo does NOT normalize "//", so opening
-     * OR stat/access'ing an existing file at that path returns -1. That broke the
-     * crowd-choice read — ResourceExists('choice.prop') saw the double-slash path
-     * as missing, so the "% of players chose" stats never loaded, even though the
-     * real 114KB choice.prop is present under Temp/. Only rewrites when "//" is
-     * actually present, so normal paths pay just one strstr. */
-    if (strstr(path, "//")) {
-        char *w = path_buf;
-        char *end = path_buf + sizeof(path_buf) - 1;
-        for (const char *r = path; *r && w < end; ++r) {
-            if (r[0] == '/' && r[1] == '/') continue;   /* drop the first of each "//" */
-            *w++ = *r;
-        }
-        *w = '\0';
-        return path_buf;
-    }
-
-    return path;
+    out[used] = '\0';
+    return out;
 }
 
 static void ensure_parent_dirs_for_path(const char *path, mode_t mode) {
@@ -1133,7 +1086,9 @@ static void ensure_parent_dirs_for_path(const char *path, mode_t mode) {
 }
 
 FILE * fopen_soloader(const char * filename, const char * mode) {
-    filename = remap_android_path(filename);
+    char mapped[REMAP_CAP];
+    filename = remap_android_path(filename, mapped);
+    if (!filename) return NULL;
 
     if (mode && (strchr(mode, 'w') || strchr(mode, 'a'))) {
         ensure_parent_dirs_for_path(filename, 0777);
@@ -1159,13 +1114,15 @@ FILE * fopen_soloader(const char * filename, const char * mode) {
 }
 
 int open_soloader(const char * path, int oflag, ...) {
-    path = remap_android_path(path);
+    char mapped[REMAP_CAP];
+    path = remap_android_path(path, mapped);
+    if (!path) return -1;
 
     const char *virtual_file = ensure_android_virtual_file(path);
     if (virtual_file) {
         path = virtual_file;
     } else if (strcmp(path, "/dev/urandom") == 0) {
-        return open_soloader("app0:/urandom", oflag);
+        path = "app0:/urandom";
     }
 
     mode_t mode = 0666;
@@ -1184,12 +1141,16 @@ int open_soloader(const char * path, int oflag, ...) {
 
     oflag = oflags_bionic_to_newlib(oflag);
     int ret = open(path, oflag, mode);
-    if (ret < 0 && errno == EMFILE) {
+    if (ret < 0 && (errno == EMFILE || errno == ENFILE)) {
         /* fd table exhausted by the hot ttarch archive fd-cache. Free some cached
          * archive fds and retry, so a non-archive open — e.g. the crowd choice.prop
          * read that the "% of players chose" screen needs — doesn't just fail. */
         asset_vfd_trim_cached_fds(ASSET_VFD_RAW_CACHE_RETRY_TARGET);
         ret = open(path, oflag, mode);
+        if (ret < 0 && (errno == EMFILE || errno == ENFILE)) {
+            asset_vfd_trim_cached_fds(0);
+            ret = open(path, oflag, mode);
+        }
     }
     if (ret >= 0)
         l_debug("open(%s, %x): %i", path, oflag, ret);
@@ -1211,7 +1172,9 @@ int open_soloader(const char * path, int oflag, ...) {
  * back-to-character-select loop). These wrappers remap the path exactly like
  * open_soloader; mkdir also creates missing parent dirs (Vita won't auto-create). */
 int mkdir_soloader(const char *path, mode_t mode) {
-    const char *rp = remap_android_path(path);
+    char mapped[REMAP_CAP];
+    const char *rp = remap_android_path(path, mapped);
+    if (!rp) return -1;
     char tmp[1024];
     snprintf(tmp, sizeof(tmp), "%s", rp);
     size_t len = strlen(tmp);
@@ -1239,11 +1202,11 @@ int mkdir_soloader(const char *path, mode_t mode) {
 }
 
 int rename_soloader(const char *oldp, const char *newp) {
-    /* remap_android_path returns a shared static buffer: copy the first result
-     * before remapping the second, or both args would alias. */
-    char a[1024];
-    snprintf(a, sizeof(a), "%s", remap_android_path(oldp));
-    const char *b = remap_android_path(newp);
+    char from[REMAP_CAP], to[REMAP_CAP];
+    const char *a = remap_android_path(oldp, from);
+    if (!a) return -1;
+    const char *b = remap_android_path(newp, to);
+    if (!b) return -1;
     ensure_parent_dirs_for_path(b, 0777);
     int r = rename(a, b);
     if (r == 0) {
@@ -1258,7 +1221,9 @@ int rename_soloader(const char *oldp, const char *newp) {
 }
 
 int unlink_soloader(const char *path) {
-    const char *rp = remap_android_path(path);
+    char mapped[REMAP_CAP];
+    const char *rp = remap_android_path(path, mapped);
+    if (!rp) return -1;
     int r = unlink(rp);
     if (r != 0) {
         l_debug("unlink(%s) errno=%d", rp, errno);
@@ -1267,7 +1232,9 @@ int unlink_soloader(const char *path) {
 }
 
 int remove_soloader(const char *path) {
-    const char *rp = remap_android_path(path);
+    char mapped[REMAP_CAP];
+    const char *rp = remap_android_path(path, mapped);
+    if (!rp) return -1;
     int r = remove(rp);
     if (r != 0) {
         l_debug("remove(%s) errno=%d", rp, errno);
@@ -1276,7 +1243,9 @@ int remove_soloader(const char *path) {
 }
 
 int rmdir_soloader(const char *path) {
-    return rmdir(remap_android_path(path));
+    char mapped[REMAP_CAP];
+    const char *rp = remap_android_path(path, mapped);
+    return rp ? rmdir(rp) : -1;
 }
 
 int access_soloader(const char *path, int amode) {
@@ -1288,11 +1257,15 @@ int access_soloader(const char *path, int amode) {
     if (virtual_file) {
         return access(virtual_file, amode);
     }
-    return access(remap_android_path(path), amode);
+    char mapped[REMAP_CAP];
+    const char *rp = remap_android_path(path, mapped);
+    return rp ? access(rp, amode) : -1;
 }
 
 int chmod_soloader(const char *path, mode_t mode) {
-    const char *rp = remap_android_path(path);
+    char mapped[REMAP_CAP];
+    const char *rp = remap_android_path(path, mapped);
+    if (!rp) return -1;
     int r = chmod(rp, mode);
     if (r != 0) {
         l_debug("chmod(%s) errno=%d", rp, errno);
@@ -1301,7 +1274,9 @@ int chmod_soloader(const char *path, mode_t mode) {
 }
 
 int truncate_soloader(const char *path, off_t length) {
-    const char *rp = remap_android_path(path);
+    char mapped[REMAP_CAP];
+    const char *rp = remap_android_path(path, mapped);
+    if (!rp) return -1;
     int r = truncate(rp, length);
     if (r != 0) {
         l_warn("truncate(%s, %lld) failed errno=%d", rp, (long long)length, errno);
@@ -1326,7 +1301,9 @@ int ftruncate_soloader(int fd, off_t length) {
 }
 
 int lstat_soloader(const char *path, stat64_bionic *buf) {
-    path = remap_android_path(path);
+    char mapped[REMAP_CAP];
+    path = remap_android_path(path, mapped);
+    if (!path) return -1;
 
     struct stat st;
     int res = lstat(path, &st);
@@ -1338,7 +1315,9 @@ int lstat_soloader(const char *path, stat64_bionic *buf) {
 }
 
 char *realpath_soloader(const char *path, char *resolved_path) {
-    const char *rp = remap_android_path(path);
+    char mapped[REMAP_CAP];
+    const char *rp = remap_android_path(path, mapped);
+    if (!rp) return NULL;
     char *ret = realpath(rp, resolved_path);
     if (!ret && resolved_path && rp) {
         snprintf(resolved_path, PATH_MAX, "%s", rp);
@@ -1351,7 +1330,9 @@ char *realpath_soloader(const char *path, char *resolved_path) {
 }
 
 int chdir_soloader(const char *path) {
-    const char *rp = remap_android_path(path);
+    char mapped[REMAP_CAP];
+    const char *rp = remap_android_path(path, mapped);
+    if (!rp) return -1;
     int r = chdir(rp);
     if (r != 0) {
         l_debug("chdir(%s) errno=%d", rp ? rp : "(null)", errno);
@@ -1360,7 +1341,9 @@ int chdir_soloader(const char *path) {
 }
 
 int utime_soloader(const char *path, const struct utimbuf *times) {
-    const char *rp = remap_android_path(path);
+    char mapped[REMAP_CAP];
+    const char *rp = remap_android_path(path, mapped);
+    if (!rp) return -1;
     int r = utime(rp, times);
     if (r != 0) {
         l_debug("utime(%s) errno=%d", rp ? rp : "(null)", errno);
@@ -1439,7 +1422,9 @@ int fstat_soloader(int fd, stat64_bionic * buf) {
 
 int stat_soloader(const char * path, stat64_bionic * buf) {
 
-    path = remap_android_path(path);
+    char mapped[REMAP_CAP];
+    path = remap_android_path(path, mapped);
+    if (!path) return -1;
 
     const char *virtual_file = ensure_android_virtual_file(path);
     if (virtual_file) {
@@ -1514,10 +1499,20 @@ int close_soloader(int fd) {
 }
 
 DIR* opendir_soloader(char* _pathname) {
-    const char *rp = remap_android_path(_pathname);
+    char mapped[REMAP_CAP];
+    const char *rp = remap_android_path(_pathname, mapped);
+    if (!rp) return NULL;
     DIR* ret = opendir(rp);
     l_debug("opendir(\"%s\"): %p", rp, ret);
     return ret;
+}
+
+static void fill_bionic_dirent(dirent64_bionic *out, const struct dirent *in) {
+    memset(out, 0, sizeof(*out));
+    size_t n = strnlen(in->d_name, sizeof(in->d_name));
+    if (n >= sizeof(out->d_name)) n = sizeof(out->d_name) - 1;
+    memcpy(out->d_name, in->d_name, n);
+    out->d_type = SCE_S_ISDIR(in->d_stat.st_mode) ? DT_DIR : DT_REG;
 }
 
 struct dirent64_bionic * readdir_soloader(DIR * dir) {
@@ -1527,9 +1522,7 @@ struct dirent64_bionic * readdir_soloader(DIR * dir) {
     l_debug("readdir(%p): %p", dir, ret);
 
     if (ret) {
-        dirent64_bionic* entry_tmp = dirent_newlib_to_bionic(ret);
-        memcpy(&dirent_tmp, entry_tmp, sizeof(dirent64_bionic));
-        free(entry_tmp);
+        fill_bionic_dirent(&dirent_tmp, ret);
         return &dirent_tmp;
     }
 
@@ -1541,13 +1534,12 @@ int readdir_r_soloader(DIR * dirp, dirent64_bionic * entry,
     struct dirent dirent_tmp;
     struct dirent * pdirent_tmp;
 
+    if (!dirp || !entry || !result) return EINVAL;
+    *result = NULL;
     int ret = readdir_r(dirp, &dirent_tmp, &pdirent_tmp);
-
-    if (ret == 0) {
-        dirent64_bionic* entry_tmp = dirent_newlib_to_bionic(&dirent_tmp);
-        memcpy(entry, entry_tmp, sizeof(dirent64_bionic));
-        *result = (pdirent_tmp != NULL) ? entry : NULL;
-        free(entry_tmp);
+    if (ret == 0 && pdirent_tmp) {
+        fill_bionic_dirent(entry, pdirent_tmp);
+        *result = entry;
     }
 
     l_debug("readdir_r(%p, %p, %p): %i", dirp, entry, result, ret);
