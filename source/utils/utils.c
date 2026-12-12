@@ -113,7 +113,7 @@ static pthread_mutex_t commit_mutex = PTHREAD_MUTEX_INITIALIZER;
 /* Called with the stage closed. Vita may refuse a rename over an existing
  * file. Move that file aside instead of unlinking it. An interruption in
  * the second rename leaves a complete .mcsm-prev for boot recovery. */
-int file_commit_staged(const char *staged, const char *path) {
+static int commit_staged_locked(const char *staged, const char *path) {
     if (!staged || !path) { errno = EINVAL; return -1; }
     if (!strcmp(staged, path)) return rename(staged, path);
     char prev[1056];
@@ -121,7 +121,6 @@ int file_commit_staged(const char *staged, const char *path) {
         errno = ENAMETOOLONG;
         return -1;
     }
-    if (pthread_mutex_lock(&commit_mutex)) { errno = EBUSY; return -1; }
     int rc = -1;
     struct stat src, dst;
     if (stat(staged, &src) < 0) goto done;
@@ -186,75 +185,115 @@ int file_commit_staged(const char *staged, const char *path) {
         l_warn("SAVEIO: rollback copy remains at %s", prev);
     }
 done:
-    {
-        int err = errno;
-        pthread_mutex_unlock(&commit_mutex);
-        errno = err;
-    }
     return rc;
 }
 
-/* Mirror and backup with fixed memory use, including large event pages.
- * Compare the closed stage to the source in chunks. A short read, failed
- * flush or close, or mismatched byte prevents publication. */
+int file_commit_staged(const char *staged, const char *path) {
+    if (pthread_mutex_lock(&commit_mutex)) { errno = EBUSY; return -1; }
+    int rc = commit_staged_locked(staged, path);
+    int err = errno;
+    pthread_mutex_unlock(&commit_mutex);
+    errno = err;
+    return rc;
+}
+
+/* Mirror and backup already serialize on copy_mutex. Reuse two fixed blocks
+ * rather than allocating on every preference close or during a low-memory save. */
 static pthread_mutex_t copy_mutex = PTHREAD_MUTEX_INITIALIZER;
-static bool stage_copy(const char *path, const uint8_t *data, size_t size, FILE *src) {
+static uint8_t copy_in[8192], copy_out[8192];
+
+/* With copy_mutex held, compare the actual names on disk. A descriptor opened
+ * before a rename can still read the old version even if every byte matches. */
+static bool verify_copy(const char *path, const char *source, const uint8_t *data, size_t size) {
+    FILE *check = fopen(path, "rb");
+    if (!check) return false;
+    FILE *src = source ? fopen(source, "rb") : NULL;
+    if (source && !src) { fclose(check); return false; }
+    size_t pos = 0;
+    while (pos < size) {
+        size_t n = size - pos > sizeof(copy_in) ? sizeof(copy_in) : size - pos;
+        if (src && fread(copy_in, 1, n, src) != n) break;
+        if (fread(copy_out, 1, n, check) != n ||
+            memcmp(copy_out, src ? copy_in : data + pos, n)) break;
+        pos += n;
+    }
+    bool ok = pos == size && fgetc(check) == EOF && !ferror(check) &&
+              (!src || (fgetc(src) == EOF && !ferror(src)));
+    if (src && fclose(src)) ok = false;
+    if (fclose(check)) ok = false;
+    return ok;
+}
+
+static bool stage_copy(const char *path, const uint8_t *data, size_t size, const char *source) {
     char tmp[1056];
-    if (!path || (!src && !data && size)) { errno = EINVAL; return false; }
+    if (!path || (!source && !data && size)) { errno = EINVAL; return false; }
     if ((size_t)snprintf(tmp, sizeof(tmp), "%s.mcsm-copy", path) >= sizeof(tmp)) {
         errno = ENAMETOOLONG;
         return false;
     }
+    if (source && !strcasecmp(tmp, source)) { errno = EINVAL; return false; }
     if (!file_mkpath(path, 0755) || pthread_mutex_lock(&copy_mutex)) return false;
-    bool ok = false;
-    uint8_t *buf = malloc(16384);
-    if (!buf) goto done;
+    bool ok = false, created = false;
+    FILE *src = NULL;
+    if (source) {
+        long long length = file_size(source);
+        if (length < 0 || (uint64_t)length > SIZE_MAX) goto done;
+        size = (size_t)length;
+        src = fopen(source, "rb");
+        if (!src) goto done;
+
+        /* Frequent unchanged preference closes should cost two short reads,
+         * no writeback, device flush or timestamp change. Compare the bytes
+         * even when a choice changed within the same filesystem tick. */
+        const char *ext = strrchr(path, '.');
+        if (size && size <= sizeof(copy_in) && ext && !strcasecmp(ext, ".prop")) {
+            bool complete = fread(copy_in, 1, size, src) == size &&
+                            fgetc(src) == EOF && !ferror(src);
+            if (fclose(src)) complete = false;
+            src = NULL;
+            if (!complete) goto done;
+            data = copy_in;
+            if (verify_copy(path, NULL, data, size)) { ok = true; goto done; }
+        }
+    }
+
     FILE *out = fopen(tmp, "wb");
     if (!out) goto done;
+    created = true;
     size_t pos = 0;
     while (pos < size) {
-        size_t n = size - pos > 8192 ? 8192 : size - pos;
-        if (src && fread(buf, 1, n, src) != n) break;
-        if (fwrite(src ? buf : data + pos, 1, n, out) != n) break;
+        size_t n = size - pos > sizeof(copy_in) ? sizeof(copy_in) : size - pos;
+        if (src && fread(copy_in, 1, n, src) != n) break;
+        if (fwrite(src ? copy_in : data + pos, 1, n, out) != n) break;
         pos += n;
     }
-    int complete = pos == size && !ferror(out) && fflush(out) == 0 &&
-                   file_sync_save_fd(fileno(out)) == 0;
+    bool complete = pos == size && !ferror(out);
+    if (src) {
+        if (fgetc(src) != EOF || ferror(src)) complete = false;
+        if (fclose(src)) complete = false;
+        src = NULL;
+    }
+    if (complete) complete = fflush(out) == 0 && file_sync_save_fd(fileno(out)) == 0;
     if (fclose(out) != 0 || !complete) goto done;
-    if (src && fseek(src, 0, SEEK_SET) != 0) goto done;
-    FILE *check = fopen(tmp, "rb");
-    if (!check) goto done;
-    pos = 0;
-    while (pos < size) {
-        size_t n = size - pos > 8192 ? 8192 : size - pos;
-        if (src && fread(buf, 1, n, src) != n) break;
-        if (fread(buf + 8192, 1, n, check) != n ||
-            memcmp(buf + 8192, src ? buf : data + pos, n)) break;
-        pos += n;
-    }
-    complete = pos == size && fgetc(check) == EOF && !ferror(check) &&
-               (!src || (fgetc(src) == EOF && !ferror(src)));
-    if (fclose(check) != 0 || !complete) goto done;
-    ok = file_commit_staged(tmp, path) == 0;
+
+    /* Exclude engine save renames between reopening the source and publishing
+     * the verified copy. No lock is held on the rename path during the flush. */
+    if (pthread_mutex_lock(&commit_mutex)) goto done;
+    ok = verify_copy(tmp, source, data, size) && commit_staged_locked(tmp, path) == 0;
+    pthread_mutex_unlock(&commit_mutex);
 done:
+    if (src) fclose(src);
     if (!ok) {
-        remove(tmp);
+        if (created) remove(tmp);
         l_error("SAVEIO: copy or verification failed for %s", path);
     }
-    free(buf);
     pthread_mutex_unlock(&copy_mutex);
     return ok;
 }
 
 bool file_copy(const char *path, const char *destination) {
     if (!path || !destination) return false;
-    long long size = file_size(path);
-    if (size < 0 || (uint64_t)size > SIZE_MAX) return false;
-    FILE *in = fopen(path, "rb");
-    if (!in) return false;
-    bool ok = stage_copy(destination, NULL, (size_t)size, in);
-    fclose(in);
-    return ok;
+    return stage_copy(destination, NULL, 0, path);
 }
 
 bool file_save_atomic(const char *path, const uint8_t *buffer, size_t size) {
@@ -392,6 +431,18 @@ bool file_mkpath(const char * path, mode_t mode) {
     if (!path || !*path) {
         l_error("file_mkpath: Invalid argument.");
         return false;
+    }
+
+    /* A save or shader dump usually targets an existing directory. Check
+     * the immediate parent first instead of walking every prefix on the card. */
+    const char *last = strrchr(path, '/');
+    if (!last || last == path) return true;
+    const size_t parent_len = (size_t)(last - path);
+    char parent[256];
+    if (parent_len < sizeof(parent)) {
+        memcpy(parent, path, parent_len);
+        parent[parent_len] = '\0';
+        if (path_is_dir(parent)) return true;
     }
 
     char * file_path = strdup(path);
