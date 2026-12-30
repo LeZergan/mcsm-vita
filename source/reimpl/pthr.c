@@ -8,7 +8,10 @@
  * of the MIT license. See the LICENSE file for details.
  */
 
+#include "utils/cpu_sampler.h"
+#include "utils/crowd_perf.h"
 #include "reimpl/pthr.h"
+#include "reimpl/bits/_errno_bionic.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -16,7 +19,10 @@
 #include <errno.h>
 #include <psp2/kernel/clib.h>
 #include <psp2/kernel/threadmgr.h>
+#include <psp2/kernel/error.h>
+#include <sys/time.h>
 #include <stdatomic.h>
+#include <stdint.h>
 
 #include "utils/utils.h"
 #include "utils/logger.h"
@@ -42,67 +48,92 @@ enum {
 
 #define PTHR_INLINE static inline __attribute__((always_inline))
 
-void * initializedObjects[PTHR_MAX_OBJECTS] = {0};
-static SceKernelLwMutexWork pthr_mutex;
-static volatile short int pthr_mutex_inited = 0;
+/* Cold-path ownership registry. Most locks use the published real_ptr fast
+ * path; initialization and destruction use a hash table rather than scanning
+ * 1024 entries twice. Grow under the same lock so long sessions cannot exhaust
+ * a fixed registry and accidentally initialize the same object again. */
+typedef struct { void *address, *real; } LiveObject;
+static LiveObject object_initial[2048];
+static LiveObject *objects = object_initial;
+static size_t object_capacity = 2048, object_count, object_deleted;
+static pthread_mutex_t pthr_mutex = PTHREAD_MUTEX_INITIALIZER;
+#define OBJECT_TOMBSTONE ((void *)(uintptr_t)1)
+#define PTHR_LOCK do { int rc = pthread_mutex_lock(&pthr_mutex); if (rc) return rc; } while (0);
+#define PTHR_UNLOCK pthread_mutex_unlock(&pthr_mutex);
 
-#define PTHR_LOCK \
-    if (!pthr_mutex_inited) { \
-        int ret = sceKernelCreateLwMutex(&pthr_mutex, "log_lock", 0, 0, NULL); \
-        if (ret < 0) { \
-            sceClibPrintf("Error: failed to create pthr mutex: 0x%x\n", ret); \
-            return 0; \
-        } \
-        pthr_mutex_inited = 1; \
-    } \
-    sceKernelLockLwMutex(&pthr_mutex, 1, NULL);
-
-#define PTHR_UNLOCK \
-    if (pthr_mutex_inited) { \
-        sceKernelUnlockLwMutex(&pthr_mutex, 1); \
+static size_t object_hash(const void *p) {
+    uint32_t h = (uint32_t)(uintptr_t)p;
+    h ^= h >> 16; h *= 0x7feb352du; h ^= h >> 15;
+    return h;
+}
+static size_t object_slot(const void *p, int insert) {
+    size_t first_free = SIZE_MAX;
+    size_t h = object_hash(p);
+    for (size_t n=0; n<object_capacity; ++n) {
+        size_t i = (h+n) & (object_capacity-1);
+        if (objects[i].address == p) return i;
+        if (objects[i].address == OBJECT_TOMBSTONE && first_free == SIZE_MAX) first_free = i;
+        if (!objects[i].address) return insert ? (first_free != SIZE_MAX ? first_free : i) : SIZE_MAX;
     }
-
-/* No-lock cores: caller MUST already hold pthr_mutex. Used so the whole
- * check-init-remember sequence in the static-init helpers can be done under a
- * single lock hold (the lock is non-recursive, so we can't call the locking
- * wrappers from inside it). */
-static int isObjectInitialized_nl(const void * mut) {
-    for (int i = 0; i < PTHR_MAX_OBJECTS; ++i) {
-        if (initializedObjects[i] == mut) return 1;
-    }
+    return insert ? first_free : SIZE_MAX;
+}
+static void remove_object_nl(size_t i) {
+    objects[i]=(LiveObject){OBJECT_TOMBSTONE,NULL};
+    --object_count; ++object_deleted;
+}
+/* A game allocator may recycle an address without calling destroy. The
+ * abandoned native allocation can still have waiters. Never free it here. */
+static int registered_live(const void *p, const void *published) {
+    size_t i=object_slot(p,0);
+    if(i==SIZE_MAX)return 0;
+    if(objects[i].real==published)return 1;
+    remove_object_nl(i);
     return 0;
 }
-
-static int rememberObject_nl(void * mut) {
-    for (int i = 0; i < PTHR_MAX_OBJECTS; ++i) {
-        if (initializedObjects[i] == 0) {
-            initializedObjects[i] = mut;
-            return 1;
+static int rememberObject_nl(void *p, void *real) {
+    if ((object_count+object_deleted+1)*4 >= object_capacity*3) {
+        size_t old_cap = object_capacity;
+        size_t new_cap = (object_count+1)*4 >= old_cap*3 ? old_cap*2 : old_cap;
+        if (new_cap > 65536) return 0;
+        LiveObject *grown = calloc(new_cap, sizeof(*grown));
+        if (!grown) return 0;
+        LiveObject *old = objects;
+        objects = grown; object_capacity = new_cap; object_deleted = 0;
+        for (size_t i=0; i<old_cap; ++i) {
+            if (old[i].address && old[i].address != OBJECT_TOMBSTONE)
+                objects[object_slot(old[i].address, 1)] = old[i];
         }
+        if (old != object_initial) free(old);
     }
-    return 0;
-}
-
-int forgetObject(const void * mut) {
-    PTHR_LOCK
-    for (int i = 0; i < PTHR_MAX_OBJECTS; ++i) {
-        if (initializedObjects[i] == mut) {
-            initializedObjects[i] = 0;
-            PTHR_UNLOCK
-            return 1;
-        }
+    size_t i = object_slot(p, 1);
+    if (i == SIZE_MAX) return 0;
+    if (objects[i].address != p) {
+        if (objects[i].address == OBJECT_TOMBSTONE) --object_deleted;
+        objects[i] = (LiveObject){p,real}; ++object_count;
     }
-    PTHR_UNLOCK
-    return 0;
+    return 1;
 }
-
 // null check for `attr` must be performed before this
 PTHR_INLINE int _attr_t_static_init(pthread_attr_t_bionic * attr) {
-    if (attr->magic != 0x42424242) {
+    /* Attribute construction is cold. Serialize lazy first use, and publish
+     * only after both allocations (the handle and native object) succeed. */
+    PTHR_LOCK
+    if (attr->magic != 0x42424242 || !attr->real_ptr) {
+        pthread_attr_t *real = malloc(sizeof(*real));
+        if (!real) {
+            PTHR_UNLOCK
+            return ENOMEM;
+        }
+        int rc = pthread_attr_init(real);
+        if (rc) {
+            free(real);
+            PTHR_UNLOCK
+            return rc;
+        }
+        attr->real_ptr = real;
         attr->magic = 0x42424242;
-        attr->real_ptr = malloc(sizeof(pthread_attr_t));
-        return pthread_attr_init(attr->real_ptr);
     }
+    PTHR_UNLOCK
     return 0;
 }
 
@@ -114,7 +145,7 @@ PTHR_INLINE int _mutex_t_static_init(pthread_mutex_t_bionic * mutex, const pthre
      * both initialize the same statically-initialized mutex (which produced two
      * real mutexes and a missed-wakeup race). */
     PTHR_LOCK
-    if (isObjectInitialized_nl(mutex)) {
+    if (registered_live(mutex, __atomic_load_n(&mutex->real_ptr,__ATOMIC_ACQUIRE))) {
         PTHR_UNLOCK
         return ret;
     }
@@ -145,8 +176,9 @@ PTHR_INLINE int _mutex_t_static_init(pthread_mutex_t_bionic * mutex, const pthre
          * release barrier, so the lock-free fast path (which reads real_ptr
          * without PTHR_LOCK) can never observe a non-null pointer to a
          * half-initialized mutex on a concurrent first-touch. */
-        __atomic_store_n(&mutex->real_ptr, real, __ATOMIC_RELEASE);
-        rememberObject_nl(mutex);
+        if (rememberObject_nl(mutex,real))
+            __atomic_store_n(&mutex->real_ptr, real, __ATOMIC_RELEASE);
+        else { pthread_mutex_destroy(real); free(real); ret = ENOMEM; }
     } else {
         free(real);
         l_error("mutex initialization for %p has failed", mutex);
@@ -164,7 +196,7 @@ PTHR_INLINE int _cond_t_static_init(pthread_cond_t_bionic * cond, const pthread_
      * threads creating two real conds for the same statically-initialized cond,
      * which caused signals/waits to target different conds → missed wakeup. */
     PTHR_LOCK
-    if (isObjectInitialized_nl(cond)) {
+    if (registered_live(cond, __atomic_load_n(&cond->real_ptr,__ATOMIC_ACQUIRE))) {
         PTHR_UNLOCK
         return ret;
     }
@@ -180,8 +212,9 @@ PTHR_INLINE int _cond_t_static_init(pthread_cond_t_bionic * cond, const pthread_
 
     if (ret == 0) {
         /* Publish only after full init, release-ordered (see _mutex_t_static_init). */
-        __atomic_store_n(&cond->real_ptr, real, __ATOMIC_RELEASE);
-        rememberObject_nl(cond);
+        if (rememberObject_nl(cond,real))
+            __atomic_store_n(&cond->real_ptr, real, __ATOMIC_RELEASE);
+        else { pthread_cond_destroy(real); free(real); ret = ENOMEM; }
     } else {
         free(real);
         l_error("cond initialization for %p has failed", cond);
@@ -203,6 +236,14 @@ PTHR_INLINE int _cond_t_static_init(pthread_cond_t_bionic * cond, const pthread_
  * never break thread startup. Read the toggle once: settings/no_core3.txt
  * forces the 3-core mask. */
 static atomic_int g_core3_mask = ATOMIC_VAR_INIT(-1); /* -1=unresolved */
+/* A requested fourth core is not an available core until the kernel accepts
+ * it. The native scheduler sizes its groups from sysconf(_SC_NPROCESSORS_ONLN). */
+static atomic_int g_confirmed_cores = ATOMIC_VAR_INIT(3);
+int mcsm_available_cpu_count(void) {
+    if (atomic_load_explicit(&g_core3_mask, memory_order_acquire) == 0x00070000)
+        return 3;
+    return atomic_load_explicit(&g_confirmed_cores, memory_order_acquire);
+}
 static int mcsm_resolve_core_mask(void) {
     int cached = atomic_load_explicit(&g_core3_mask, memory_order_acquire);
     if (cached >= 0) return cached;
@@ -235,18 +276,15 @@ int mcsm_gc_core_mask(void) {
             SceUID self = sceKernelGetThreadId();
             if (sceKernelChangeThreadCpuAffinityMask(self, 0x000F0000) < 0)
                 atomic_store_explicit(&g_core3_mask, 0x00070000, memory_order_release);
+            else
+                atomic_store_explicit(&g_confirmed_cores, 4, memory_order_release);
         }
     }
     mask = atomic_load_explicit(&g_core3_mask, memory_order_acquire);
     return (mask & 0x00080000) ? 0x00080000 : 0x00070000;
 }
 
-typedef struct { void *(*start)(void *); void *param; } mcsm_thr_wrap;
-static void *mcsm_thr_entry(void *arg) {
-    mcsm_thr_wrap *w = (mcsm_thr_wrap *)arg;
-    void *(*start)(void *) = w->start;
-    void *param = w->param;
-    free(w);
+int mcsm_apply_thread_core_mask(const char *role) {
     SceUID self = sceKernelGetThreadId();
     int mask = mcsm_resolve_core_mask();
     int rc = sceKernelChangeThreadCpuAffinityMask(self, mask);
@@ -256,13 +294,99 @@ static void *mcsm_thr_entry(void *arg) {
         rc = sceKernelChangeThreadCpuAffinityMask(self, 0x00070000);
         mask = 0x00070000;
     }
-    static int s_logged = 0;
-    if (!s_logged) {
-        s_logged = 1;
-        l_info("CPU: thread affinity mask=0x%05X rc=0x%08X (%s)", mask, (unsigned)rc,
-               (mask & 0x00080000) ? "4 cores incl core3 via capUnlocker" : "3 user cores");
+    static atomic_int engine_logged;
+    if (rc >= 0)
+        atomic_store_explicit(&g_confirmed_cores, mask == 0x000F0000 ? 4 : 3, memory_order_release);
+    if (role || !atomic_exchange_explicit(&engine_logged, 1, memory_order_relaxed)) {
+        _log_print(LT_INFO,"CPU: %s requested mask=0x%05X rc=0x%08X",
+                   role ? role : "engine worker", mask, (unsigned)rc);
     }
-    return start(param);
+    return rc < 0 ? 0 : mask;
+}
+
+/* ---- uncontended locks -------------------------------------------------
+ *
+ * The engine takes thousands of recursive locks per frame and almost none are
+ * contended. The library resolves the calling thread through a linked list on
+ * every lock and unlock. Do its uncontended case here on the same fields, so
+ * waiting, trylock and condition variables keep working, and leave everything
+ * else to it. Verified against the pinned library's disassembly. */
+typedef struct { int semaphore; int state; int depth; int kind; void *owner; } PteMutex;
+_Static_assert(sizeof(pthread_mutex_t) == sizeof(void *), "pte mutex is a handle");
+extern void *sceKernelGetTLSAddr(int key);
+volatile int g_mcsm_fast_locks;
+static uintptr_t self_offset;
+#define SELF_SLOT 0x92
+PTHR_INLINE uintptr_t cpu_thread(void) {
+    uintptr_t p;
+    __asm__("mrc p15, 0, %0, c13, c0, 3" : "=r"(p));
+    return p;
+}
+/* Only threads that announce themselves use the fast path. The slot is cleared
+ * when they leave, so recycled storage never carries another thread's name. */
+void mcsm_lock_identity(int alive) {
+    uint32_t *slot = sceKernelGetTLSAddr(SELF_SLOT);
+    if (!slot || (uintptr_t)sceKernelGetTLSAddr(SELF_SLOT + 1) != (uintptr_t)(slot + 1)) return;
+    const uint32_t self = alive ? (uint32_t)(uintptr_t)pthread_self() : 0;
+    slot[0] = self; slot[1] = ~self;
+    if (alive) __atomic_store_n(&self_offset, (uintptr_t)slot - cpu_thread(), __ATOMIC_RELEASE);
+}
+PTHR_INLINE void *lock_self(void) {
+    const uintptr_t offset = self_offset;
+    if (!offset || !g_mcsm_fast_locks) return NULL;
+    const uint32_t *slot = (const uint32_t *)(cpu_thread() + offset);
+    return slot[1] == ~slot[0] ? (void *)(uintptr_t)slot[0] : NULL;
+}
+PTHR_INLINE int fast_lock(pthread_mutex_t *real) {
+    PteMutex *m = *(PteMutex **)real;
+    if (m->kind != PTHREAD_MUTEX_RECURSIVE) return 0;
+    void *self = lock_self();
+    if (!self) return 0;
+    if (__atomic_load_n(&m->owner, __ATOMIC_RELAXED) == self) { ++m->depth; return 1; }
+    int free_state = 0;
+    if (!__atomic_compare_exchange_n(&m->state, &free_state, 1, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return 0;
+    m->depth = 1;
+    __atomic_store_n(&m->owner, self, __ATOMIC_RELAXED);
+    return 1;
+}
+PTHR_INLINE int fast_unlock(pthread_mutex_t *real) {
+    PteMutex *m = *(PteMutex **)real;
+    if (m->kind != PTHREAD_MUTEX_RECURSIVE) return 0;
+    void *self = lock_self();
+    if (!self || __atomic_load_n(&m->owner, __ATOMIC_RELAXED) != self) return 0;
+    if (m->depth > 1) { --m->depth; return 1; }
+    /* A waiter turns the state negative; the library then owns the release. */
+    m->depth = 0;
+    __atomic_store_n(&m->owner, NULL, __ATOMIC_RELAXED);
+    int held = 1;
+    if (__atomic_compare_exchange_n(&m->state, &held, 0, 0, __ATOMIC_RELEASE, __ATOMIC_RELAXED)) return 1;
+    m->depth = 1;
+    __atomic_store_n(&m->owner, self, __ATOMIC_RELAXED);
+    return 0;
+}
+
+typedef struct { void *(*start)(void *); void *param; } mcsm_thr_wrap;
+static void *mcsm_thr_entry(void *arg) {
+    mcsm_thr_wrap *w = (mcsm_thr_wrap *)arg;
+    void *(*start)(void *) = w->start;
+    void *param = w->param;
+    free(w);
+    /* Android workers cannot be pthread_cancelled. Disable pte polling. */
+    (void)pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, NULL);
+    mcsm_thread_storage_reset();
+    mcsm_lock_identity(1);
+    mcsm_sampler_thread_started();
+    mcsm_apply_thread_core_mask(NULL);
+    void *result = start(param);
+    mcsm_thread_storage_reset();
+    mcsm_lock_identity(0);
+    return result;
+}
+
+void pthread_exit_soloader(void *result) {
+    mcsm_thread_storage_reset();
+    mcsm_lock_identity(0);
+    pthread_exit(result);
 }
 
 int pthread_create_soloader(pthread_t *thread, const pthread_attr_t_bionic *attr, void *(*start)(void *), void *param) {
@@ -272,31 +396,35 @@ int pthread_create_soloader(pthread_t *thread, const pthread_attr_t_bionic *attr
     size_t requested_stack = 0;
     size_t stack_to_use = default_stack;
     pthread_attr_t local_attr;
-    pthread_attr_t *real_attr = NULL;
+    pthread_attr_t *real_attr = &local_attr;
 
     if (!thread || !start) {
         return EINVAL;
     }
 
-    if (!attr) {
-        pthread_attr_init(&local_attr);
-        real_attr = &local_attr;
-    } else {
-        _attr_t_static_init((pthread_attr_t_bionic *)attr);
-        real_attr = attr->real_ptr;
+    ret = pthread_attr_init(&local_attr);
+    if (ret) return ret;
+    if (attr) {
+        ret = _attr_t_static_init((pthread_attr_t_bionic *)attr);
+        if (ret) { pthread_attr_destroy(&local_attr); return ret; }
+        /* These are the two attributes exposed by this loader's Android ABI.
+         * Native pthread_attr_t is an opaque pointer: copying that handle would
+         * still modify the caller. Build a distinct native object so stack
+         * fallback/retries never mutate an attribute shared by worker creators. */
+        int detachstate;
+        ret = pthread_attr_getdetachstate(attr->real_ptr, &detachstate);
+        if (!ret) ret = pthread_attr_setdetachstate(real_attr, detachstate);
+        if (!ret) ret = pthread_attr_getstacksize(attr->real_ptr, &requested_stack);
+        if (ret) { pthread_attr_destroy(&local_attr); return ret; }
     }
 
-    if (real_attr && pthread_attr_getstacksize(real_attr, &requested_stack) != 0) {
-        requested_stack = 0;
-    }
+    /* Never shrink an explicit engine stack request. Codec/asset workers may
+     * need more than the default; the old 128 KiB ceiling silently truncated
+     * it, and the allocation retry could reduce it again to 64 KiB. */
+    if (requested_stack) stack_to_use = requested_stack < min_stack ? min_stack : requested_stack;
 
-    if (requested_stack >= min_stack && requested_stack <= default_stack) {
-        stack_to_use = requested_stack;
-    }
-
-    if (real_attr) {
-        pthread_attr_setstacksize(real_attr, stack_to_use);
-    }
+    ret = pthread_attr_setstacksize(real_attr, stack_to_use);
+    if (ret) { pthread_attr_destroy(&local_attr); return ret; }
 
     /* Wrap the entry so the new thread widens its own CPU affinity to include
      * core 3 (capUnlocker). Falls back cleanly to plain start on alloc fail. */
@@ -311,14 +439,16 @@ int pthread_create_soloader(pthread_t *thread, const pthread_attr_t_bionic *attr
     }
 
     ret = pthread_create(thread, real_attr, entry, entry_arg);
-    if (ret != 0 && real_attr && stack_to_use > min_stack) {
-        pthread_attr_setstacksize(real_attr, min_stack);
-        stack_to_use = min_stack;
-        ret = pthread_create(thread, real_attr, entry, entry_arg);
+    if (ret == EAGAIN && !requested_stack && stack_to_use > min_stack) {
+        ret = pthread_attr_setstacksize(real_attr, min_stack);
+        if (!ret) {
+            stack_to_use = min_stack;
+            ret = pthread_create(thread, real_attr, entry, entry_arg);
+        }
         l_warn("pthread_create retry with %u KB stack -> ret=%d", (unsigned)(min_stack / 1024), ret);
     }
 
-    if (ret == EAGAIN && real_attr) {
+    if (ret == EAGAIN) {
         // Resource pressure can be transient while worker threads bootstrap.
         for (int i = 0; i < 8 && ret == EAGAIN; ++i) {
             sceKernelDelayThread(20000);
@@ -344,9 +474,7 @@ int pthread_create_soloader(pthread_t *thread, const pthread_attr_t_bionic *attr
                start, (unsigned)(stack_to_use / 1024), ret);
     }
 
-    if (!attr) {
-        pthread_attr_destroy(&local_attr);
-    }
+    pthread_attr_destroy(&local_attr);
 
     return ret;
 }
@@ -380,11 +508,30 @@ int pthread_mutex_init_soloader(pthread_mutex_t_bionic *uid, const pthread_mutex
 int pthread_mutex_destroy_soloader(pthread_mutex_t_bionic *mutex)
 {
     if (!mutex) return 0;
-    forgetObject(mutex);
-    int ret = pthread_mutex_destroy(mutex->real_ptr);
-    if (mutex->real_ptr) free(mutex->real_ptr);
-    mutex->real_ptr = 0x0;
+    PTHR_LOCK
+    pthread_mutex_t *real=__atomic_load_n(&mutex->real_ptr,__ATOMIC_ACQUIRE);
+    if(!registered_live(mutex,real)) { PTHR_UNLOCK return 0; }
+    int ret=pthread_mutex_destroy(real);
+    /* EBUSY still belongs to the caller. A later storage reuse will be
+     * recognized by registered_live, even if the owner skipped its retry. */
+    if(!ret) {
+        remove_object_nl(object_slot(mutex,0));
+        __atomic_store_n(&mutex->real_ptr,NULL,__ATOMIC_RELEASE);
+        free(real);
+    }
+    PTHR_UNLOCK
     return ret;
+}
+
+/* The pointer to the real mutex is published once, with a release store,
+ * after pthread_mutex_init completes. Every later read goes through that
+ * pointer, and on ARM a load through a just-loaded address is ordered after
+ * it (the reason Linux's READ_ONCE needs no barrier here), so the acquire
+ * barrier only cost time: about 2% of the game thread while loading, half of
+ * the time spent in these wrappers. Fast locks off restores the barrier. */
+PTHR_INLINE pthread_mutex_t *mutex_real(pthread_mutex_t_bionic *mutex) {
+    if (g_mcsm_fast_locks) return __atomic_load_n(&mutex->real_ptr, __ATOMIC_RELAXED);
+    return __atomic_load_n(&mutex->real_ptr, __ATOMIC_ACQUIRE);
 }
 
 int pthread_mutex_lock_soloader(pthread_mutex_t_bionic *mutex)
@@ -396,10 +543,16 @@ int pthread_mutex_lock_soloader(pthread_mutex_t_bionic *mutex)
      * sentinel (<=0x8000). The acquire load pairs with that release so we never
      * fast-path onto a half-initialized mutex, and skips the global init lock +
      * 1024-entry scan for the common inited case. */
-    pthread_mutex_t *rp = __atomic_load_n(&mutex->real_ptr, __ATOMIC_ACQUIRE);
-    if ((uintptr_t)rp > 0x10000u) return pthread_mutex_lock(rp);
-    _mutex_t_static_init(mutex, NULL);
-    return pthread_mutex_lock(mutex->real_ptr);
+    pthread_mutex_t *rp = mutex_real(mutex);
+    if ((uintptr_t)rp > 0x10000u) {
+        if (fast_lock(rp)) return 0;
+        const int rc = pthread_mutex_lock(rp);
+        return rc == EDEADLK ? EDEADLK_BIONIC : rc;
+    }
+    int rc = _mutex_t_static_init(mutex, NULL);
+    if (rc) return rc;
+    rc = pthread_mutex_lock(mutex->real_ptr);
+    return rc == EDEADLK ? EDEADLK_BIONIC : rc;
 }
 
 int pthread_mutex_trylock_soloader(pthread_mutex_t_bionic *mutex)
@@ -407,20 +560,27 @@ int pthread_mutex_trylock_soloader(pthread_mutex_t_bionic *mutex)
     if (!mutex) return EINVAL;
     pthread_mutex_t *rp = __atomic_load_n(&mutex->real_ptr, __ATOMIC_ACQUIRE);
     if ((uintptr_t)rp > 0x10000u) return pthread_mutex_trylock(rp);
-    _mutex_t_static_init(mutex, NULL);
+    int rc = _mutex_t_static_init(mutex, NULL);
+    if (rc) return rc;
     return pthread_mutex_trylock(mutex->real_ptr);
 }
 
 int pthread_mutex_unlock_soloader(pthread_mutex_t_bionic *mutex)
 {
     if (!mutex) return EINVAL;
-    if (!mutex->real_ptr) return EINVAL;
-    return pthread_mutex_unlock(mutex->real_ptr);
+    pthread_mutex_t *real = mutex_real(mutex);
+    /* Recursive/error-check static initializers are nonzero small integers,
+     * not native pthread pointers. Reject an unowned unlock without following
+     * 0x4000/0x8000 into unmapped memory. */
+    if ((uintptr_t)real <= 0x10000u) return EINVAL;
+    if (fast_unlock(real)) return 0;
+    return pthread_mutex_unlock(real);
 }
 
 int pthread_join_soloader(pthread_t thread, void **value_ptr)
 {
-    return pthread_join(thread, value_ptr);
+    const int rc = pthread_join(thread, value_ptr);
+    return rc == EDEADLK ? EDEADLK_BIONIC : rc;
 }
 
 int pthread_cond_init_soloader(pthread_cond_t_bionic *cond,
@@ -431,22 +591,35 @@ int pthread_cond_init_soloader(pthread_cond_t_bionic *cond,
     return _cond_t_static_init(cond, attr);
 }
 
+/* pte can retain its kernel list mutex on an unsuccessful destroy.
+ * Kernel ownership checks make release by a non-owner a no-op. */
+extern SceUID pte_cond_list_lock __attribute__((weak));
 int pthread_cond_destroy_soloader(pthread_cond_t_bionic *cond)
 {
     if (!cond) return 0;
-    forgetObject(cond);
-    int ret = pthread_cond_destroy(cond->real_ptr);
-    if (cond->real_ptr) free(cond->real_ptr);
-    cond->real_ptr = 0x0;
+    PTHR_LOCK
+    pthread_cond_t *real=__atomic_load_n(&cond->real_ptr,__ATOMIC_ACQUIRE);
+    if(!registered_live(cond,real)) { PTHR_UNLOCK return 0; }
+    int ret=pthread_cond_destroy(real);
+    if(ret && &pte_cond_list_lock)(void)sceKernelUnlockMutex(pte_cond_list_lock,1);
+    /* EBUSY still belongs to the caller. A later storage reuse will be
+     * recognized by registered_live, even if the owner skipped its retry. */
+    if(!ret) {
+        remove_object_nl(object_slot(cond,0));
+        __atomic_store_n(&cond->real_ptr,NULL,__ATOMIC_RELEASE);
+        free(real);
+    }
+    PTHR_UNLOCK
     return ret;
 }
 
 int pthread_cond_signal_soloader(pthread_cond_t_bionic *cond)
 {
     if (!cond) return EINVAL;
-    pthread_cond_t *rc = __atomic_load_n(&cond->real_ptr, __ATOMIC_ACQUIRE);
-    if ((uintptr_t)rc > 0x10000u) return pthread_cond_signal(rc);
-    _cond_t_static_init(cond, NULL);
+    pthread_cond_t *real_cond = __atomic_load_n(&cond->real_ptr, __ATOMIC_ACQUIRE);
+    if ((uintptr_t)real_cond > 0x10000u) return pthread_cond_signal(real_cond);
+    int rc = _cond_t_static_init(cond, NULL);
+    if (rc) return rc;
     return pthread_cond_signal(cond->real_ptr);
 }
 
@@ -455,10 +628,15 @@ int pthread_cond_timedwait_soloader(pthread_cond_t_bionic *cond, pthread_mutex_t
     if (!cond || !mutex) return EINVAL;
     if (!((uintptr_t)__atomic_load_n(&cond->real_ptr, __ATOMIC_ACQUIRE) > 0x10000u &&
           (uintptr_t)__atomic_load_n(&mutex->real_ptr, __ATOMIC_ACQUIRE) > 0x10000u)) {
-        _cond_t_static_init(cond, NULL);
-        _mutex_t_static_init(mutex, NULL);
+        int rc = _cond_t_static_init(cond, NULL);
+        if (rc) return rc;
+        rc = _mutex_t_static_init(mutex, NULL);
+        if (rc) return rc;
     }
-    return pthread_cond_timedwait(cond->real_ptr, mutex->real_ptr, abstime);
+    /* pthread returns the error itself; __errno_soloader cannot translate it.
+     * Newlib timeout116 must be Android timeout110 for retry/deadline logic. */
+    const int rc = pthread_cond_timedwait(cond->real_ptr, mutex->real_ptr, abstime);
+    return rc == ETIMEDOUT ? ETIMEDOUT_BIONIC : rc;
 }
 
 
@@ -467,8 +645,10 @@ int pthread_cond_wait_soloader(pthread_cond_t_bionic *cond, pthread_mutex_t_bion
     if (!cond || !mutex) return EINVAL;
     if (!((uintptr_t)__atomic_load_n(&cond->real_ptr, __ATOMIC_ACQUIRE) > 0x10000u &&
           (uintptr_t)__atomic_load_n(&mutex->real_ptr, __ATOMIC_ACQUIRE) > 0x10000u)) {
-        _cond_t_static_init(cond, NULL);
-        _mutex_t_static_init(mutex, NULL);
+        int rc = _cond_t_static_init(cond, NULL);
+        if (rc) return rc;
+        rc = _mutex_t_static_init(mutex, NULL);
+        if (rc) return rc;
     }
     return pthread_cond_wait(cond->real_ptr, mutex->real_ptr);
 }
@@ -476,9 +656,10 @@ int pthread_cond_wait_soloader(pthread_cond_t_bionic *cond, pthread_mutex_t_bion
 int pthread_cond_broadcast_soloader(pthread_cond_t_bionic *cond)
 {
     if (!cond) return EINVAL;
-    pthread_cond_t *rc = __atomic_load_n(&cond->real_ptr, __ATOMIC_ACQUIRE);
-    if ((uintptr_t)rc > 0x10000u) return pthread_cond_broadcast(rc);
-    _cond_t_static_init(cond, NULL);
+    pthread_cond_t *real_cond = __atomic_load_n(&cond->real_ptr, __ATOMIC_ACQUIRE);
+    if ((uintptr_t)real_cond > 0x10000u) return pthread_cond_broadcast(real_cond);
+    int rc = _cond_t_static_init(cond, NULL);
+    if (rc) return rc;
     return pthread_cond_broadcast(cond->real_ptr);
 }
 
@@ -495,7 +676,9 @@ int pthread_attr_destroy_soloader(pthread_attr_t_bionic *attr)
     if (attr->magic != 0x42424242) return 0;
 
     int ret = pthread_attr_destroy(attr->real_ptr);
+    if (ret) return ret;
     free(attr->real_ptr);
+    attr->real_ptr = NULL;
     attr->magic = 0x0;
 
     return ret;
@@ -503,15 +686,17 @@ int pthread_attr_destroy_soloader(pthread_attr_t_bionic *attr)
 
 int pthread_attr_setdetachstate_soloader(pthread_attr_t_bionic *attr, int state)
 {
-    if (!attr) return -1;
-    _attr_t_static_init(attr);
+    if (!attr || (state != 0 && state != 1)) return EINVAL;
+    int rc = _attr_t_static_init(attr);
+    if (rc) return rc;
     state = !state; // pthread-embedded has JOINABLE/DETACHED swapped compared to BIONIC...
     return pthread_attr_setdetachstate(attr->real_ptr, state);
 }
 
 int pthread_attr_setstacksize_soloader(pthread_attr_t_bionic *attr, size_t stacksize) {
-    if (!attr) return -1;
-    _attr_t_static_init(attr);
+    if (!attr) return EINVAL;
+    int rc = _attr_t_static_init(attr);
+    if (rc) return rc;
     return pthread_attr_setstacksize(attr->real_ptr, stacksize);
 }
 
@@ -586,8 +771,9 @@ int pthread_setname_np_soloader(pthread_t thread, const char* thread_name) {
 }
 
 int sem_destroy_soloader(int * uid) {
-    if (sceKernelDeleteSema(*uid) < 0)
-        return -1;
+    if (!uid || *uid < 0) { errno = EINVAL; return -1; }
+    if (sceKernelDeleteSema(*uid) < 0) { errno = EINVAL; return -1; }
+    *uid = -1;
     return 0;
 }
 
@@ -600,21 +786,27 @@ int sem_getvalue_soloader (int * uid, int * sval) {
     SceKernelSemaInfo info;
     info.size = sizeof(SceKernelSemaInfo);
 
-    if (sceKernelGetSemaInfo(*uid, &info) < 0) return -1;
+    if (sceKernelGetSemaInfo(*uid, &info) < 0) { errno = EINVAL; return -1; }
     *sval = info.currentCount;
     return 0;
 }
 
 int sem_init_soloader (int * uid, int pshared, unsigned int value) {
-    *uid = sceKernelCreateSema("sema", 0, (int) value, 0x7fffffff, NULL);
-    if (*uid < 0)
-        return -1;
+    if (!uid || value > INT32_MAX) { errno = EINVAL; return -1; }
+    if (pshared) { errno = ENOSYS; return -1; }
+    int result = sceKernelCreateSema("sema", 0, (int) value, INT32_MAX, NULL);
+    if (result < 0) { errno = ENOMEM; return -1; }
+    *uid = result;
     return 0;
 }
 
 int sem_post_soloader (int * uid) {
-    if (sceKernelSignalSema(*uid, 1) < 0)
+    if (!uid || *uid < 0) { errno = EINVAL; return -1; }
+    int result = sceKernelSignalSema(*uid, 1);
+    if (result < 0) {
+        errno = (unsigned)result == (unsigned)SCE_KERNEL_ERROR_SEMA_OVF ? EOVERFLOW : EINVAL;
         return -1;
+    }
     return 0;
 }
 
@@ -624,29 +816,38 @@ int sem_timedwait_soloader (int * uid, const struct timespec * abstime) {
         return -1;
     }
 
-    uint timeout = 1000;
-    if (sceKernelWaitSema(*uid, 1, &timeout) >= 0)
+    /* POSIX permits an immediately available token even with an expired
+     * deadline. Polling avoids the old unconditional 1 ms wait first. */
+    int polled = sceKernelPollSema(*uid, 1);
+    if (polled >= 0)
         return 0;
-    if (!abstime) {
+    if ((unsigned)polled != (unsigned)SCE_KERNEL_ERROR_SEMA_ZERO) {
+        errno = EINVAL;
+        return -1;
+    }
+    if (!abstime || abstime->tv_nsec < 0 || abstime->tv_nsec >= 1000000000L) {
         errno = EINVAL;
         return -1;
     }
 
-    long long now = (long long) current_timestamp_ms() * 1000; // us
-    long long _timeout = abstime->tv_sec * 1000 * 1000 + abstime->tv_nsec / 1000; // us
-    long long remaining = _timeout - now;
-    if (remaining <= 0) {
-        errno = ETIMEDOUT;
-        return -1;
+    const int64_t deadline_us = (int64_t)abstime->tv_sec * 1000000LL +
+                                (abstime->tv_nsec + 999L) / 1000L;
+    for (;;) {
+        struct timeval now;
+        if (gettimeofday(&now, NULL) < 0) return -1;
+        const int64_t remaining = deadline_us -
+            ((int64_t)now.tv_sec * 1000000LL + now.tv_usec);
+        if (remaining <= 0) { errno = ETIMEDOUT; return -1; }
+        /* Vita's relative timeout is 32-bit; a longer absolute deadline must
+         * be handled in chunks rather than reported expired after one chunk. */
+        unsigned timeout = remaining > UINT32_MAX ? UINT32_MAX : (unsigned)remaining;
+        int rc = sceKernelWaitSema(*uid, 1, &timeout);
+        if (rc >= 0) return 0;
+        if ((unsigned)rc != (unsigned)SCE_KERNEL_ERROR_WAIT_TIMEOUT) {
+            errno = ((unsigned)rc == (unsigned)SCE_KERNEL_ERROR_WAIT_CANCEL) ? EINTR : EINVAL;
+            return -1;
+        }
     }
-
-    uint timeout_real = (remaining > 0xFFFFFFFFLL) ? 0xFFFFFFFFu : (uint) remaining;
-    if (sceKernelWaitSema(*uid, 1, &timeout_real) < 0) {
-        errno = ETIMEDOUT;
-        return -1;
-    }
-
-    return 0;
 }
 
 int sem_trywait_soloader (int * uid) {
@@ -655,9 +856,9 @@ int sem_trywait_soloader (int * uid) {
         return -1;
     }
 
-    uint timeout = 0;
-    if (sceKernelWaitSema(*uid, 1, &timeout) < 0) {
-        errno = EAGAIN;
+    int result = sceKernelPollSema(*uid, 1);
+    if (result < 0) {
+        errno = (unsigned)result == (unsigned)SCE_KERNEL_ERROR_SEMA_ZERO ? EAGAIN : EINVAL;
         return -1;
     }
 
@@ -670,8 +871,9 @@ int sem_wait_soloader (int * uid) {
         return -1;
     }
 
-    if (sceKernelWaitSema(*uid, 1, NULL) < 0) {
-        errno = EINTR;
+    int result = sceKernelWaitSema(*uid, 1, NULL);
+    if (result < 0) {
+        errno = (unsigned)result == (unsigned)SCE_KERNEL_ERROR_WAIT_CANCEL ? EINTR : EINVAL;
         return -1;
     }
 

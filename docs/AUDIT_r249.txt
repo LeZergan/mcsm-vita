@@ -1,0 +1,97 @@
+MCSM 1.50 / r249 native resolution hardware iteration
+2026-10-10
+==================================================
+
+Implemented loader changes
+--------------------------
+Native 960x544 and a30 FPS cap are fixed runtime policy. Old FPS/resolution
+preferences cannot override them. The loader's startup settings now contain
+Language, Mods, Save and Close; frame-limit, resolution and display-default rows
+are removed. The existing checksummed record ABI is retained for migration and
+rollback; language and mod selection remain intact. Tests load224 ACTUAL old
+records, including every old display selection, and verify normalization.
+
+Real hardware exposed a prior startup regression: the pinned vglInitExtended
+return is a resolution-fallback flag, not initialization success. Normal native
+initialization returns zero. The old guard and its mocked test misinterpreted this
+and showed a false graphics failure. r249 accepts zero with created GXM context
+and shader patcher, and rejects missing objects or a resolution clamp. The ARM
+test now checks those distinct cases. Hardware logs confirm fallback=0 with
+valid created objects, followed by rendered title and EnderCon menu screens.
+
+All r248 fragment/overdraw changes remain; see AUDIT_r248.txt for their exact
+contracts and deliberate material/DOF quality tradeoffs. Shader variants are
+actually selected on this device. Authored mip uploads were ZERO in the tested
+menu scene, so that change contributes no demonstrated saving in this scene.
+
+Local verification
+------------------
+Both builds are warning-free. All29 host/linked ARM suite runs pass against the
+final ELFs. All64 C units were analyzed in both configurations; the same five
+reviewed ownership/path-merge warnings remain. Retirement, save faults, audio
+teardown, texture emulation and quality-contract tests pass. Builder test evidence
+is retained from r248 because every builder source/input byte matches its frozen
+snapshot; it was not rerun. Original engine and pinned SDK hashes remain unchanged.
+Java resolution code is unchanged; its configuration now supplies fixed native
+dimensions. No boot plugin is installed or replaced.
+
+Real hardware evidence and current performance
+---------------------------------------------
+The user authorized hardware deployment/testing and requires direct LOCAL
+VitaLab app access without desktop UI automation or the cloud connector. Use the
+review's authenticated local MCP client, honoring app permissions and operator
+Stop. It never prints the app credential. The original r248 package was installed
+with all package files verified by readback; r249 iterations use backed-up,
+readback-verified executable updates. Game data and saves are preserved.
+
+r249 diagnostic and production both boot and render the title and EnderCon menu.
+The initial title capture sampled30 FPS throughout. It does not represent the
+heavier scene. EnderCon Settings idle repeats at native resolution measured:
+ diagnostic:24.0/24.3 sampled FPS, about41ms submission intervals;
+ production:24.46/24.23 sampled FPS, about41ms intervals, clean pacing captures.
+Both use CPU444/GPU222/XBAR166/BUS222 MHz readbacks. Diagnostic counters show about
+890 draws/frame,30ms inclusive render and8ms native skeletal metric. Timers can
+overlap and include CPU/waits; they do not measure GPU execution time.
+
+GPU222->166 MHz A/B/A probes barely changed this scene's rate; all clock leases
+were released with original readbacks verified. Probe analysis remained formally
+inconclusive due incomplete/restored submission windows. CPU/submit/skeletal cost
+is a working inference; no GPU busy percentage is available. The exporter has no
+build-ID attestation; installed-byte verification and loader stamps provide the
+operational build association. Captures are framebuffer submissions and sampled
+gauges, not optical/GPU presentation proof. No percentage improvement against an
+older optimized revision is established.
+
+Isolated data experiment (separate from the VPK)
+----------------------------------------------
+The prior r247 Menu archive candidate has39 GPU-skinning mesh records and19 static
+index records. Its EXACT active original was SHA256-verified from the original
+native NCTT/4ATT main OBB slice at offset97248734, length19388974:
+57DA1C78C2FD8DBC4DED6D5C7752913EC49D6C04831E0AFA6588B51CA48317D5
+Candidate length19869263 and SHA256:
+CBBF25A86345C8243AF247C93B07F84B47AF1C306EBED81AED350E49A87F17AD
+
+The candidate was staged disabled, readback-verified, and enabled as the separate
+mod /ux0:/data/mcsm/mods/00-r247-Menu-GPU-TEST. It loads before the existing glyph
+and prompt mods. Original archives/saves were not written. VitaLab's documented
+external-FTP handoff was used because its artifact importer does not accept game
+archives; the bounded transfer ran as a cancellable VitaLab project command.
+Create its .mcsm-disabled marker directory while the game is closed to roll back.
+The full36-archive/926MB add-on is NOT activated. Candidate performance/visual/
+gameplay acceptance is still pending; see the live review/handoff for newer results.
+
+Acceptance target and artifacts
+-------------------------------
+Stable native30 FPS without drops is NOT achieved in the measured baseline menu.
+No overall stability, crash-free playthrough, GPU timing or all-scene headroom claim
+is made. Continue matched data tests and actual gameplay, and reject regressions.
+
+Build stamp:2026-10-10-r249-NATIVE-BOOT-1.5; APP_VER remains01.50.
+Current source/builds: MCSM_VITA_RELEASE/build_local and build_diagnostics_r249.
+Local tests, hardware logs, captures and transfer receipts:
+_AI_OUTPUTS/Codex/reviews/r249-native-hardware/
+Local VitaLab transport/retained raw RPC receipts:
+_AI_OUTPUTS/Codex/reviews/r248-fragment-overdraw/vitalab_local.py
+and vitalab-local-receipts.jsonl. Runtime service also retains job/run artifacts.
+Frozen packages/source/ELFs (when final packaging completes):
+_AI_OUTPUTS/Codex/vpk/r249/. Preserve earlier revisions for rollback.

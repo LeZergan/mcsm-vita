@@ -1,0 +1,22 @@
+Minecraft Story Mode 2.0 | r357 settings visuals | 2026-12-26
+
+../releases/local-2.0/MCSM-2.0.vpk
+SHA-256 90191386cf8cd01ee51441aa9550f1a8deaa6cd42cf78362b961afdec4dcd676
+Previous candidate preserved in ../releases/local-2.0-r356/
+
+Only the settings rasterizer and build identifiers changed among the
+327 build inputs. The menu uses the existing framebuffer and touch geometry.
+No new textures or external assets. Only eboot.bin changed in the 27-member
+package. Verified package integrity, title ID, version and member hashes.
+
+The 11 targeted checks passed on PC, including three ARM emulation tests
+on the production loader. These cover the settings renderer, boot and touch
+controls, language tables, error presentation, loading, saving settings
+and rollback. Reviewed 13 settings previews, including save focus and
+confirmation. All 17 loading and error previews matched r356 byte for byte.
+
+Local logs and screenshots are in ../_AI_OUTPUTS/Codex/reviews/r357/.
+See results.txt, package.json, changes.diff and checks/offline_settings_render_revision/.
+
+The full 212-test run belongs to r356. This visual update had targeted
+testing only. No Vita access, installation, game launch or publication.

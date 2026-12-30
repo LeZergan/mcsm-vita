@@ -1,0 +1,62 @@
+MCSM 1.50 / r267 startup and memory candidate
+2026-10-18
+==========================================
+
+Two concrete PC-side faults motivated this revision. In both frozen r266 ELFs,
+a rejected essential game-thread creation left its output unchanged; main then
+joined a stale detached worker ID and retired itself with no game worker alive.
+Separately, the recorded emulator leaves sceClibMspaceMallocStats output untouched.
+The pinned driver's query subtracts uninitialized capacity/current stack words.
+Actual ARM counterexamples produced zero, plausible 3/16MiB and UINT_MAX free
+values solely by changing those preexisting stack words. Bounds-checking only
+the derived result cannot recognize plausible garbage.
+
+Startup now checks attribute initialization, requested stack size and thread
+creation. Initialized attributes are destroyed on success and failure. The input
+poll worker is required because it is the sole gameplay control-polling owner;
+its startup failure uses the themed error before starting the game. Optional
+lifecycle/watchdog/poke workers keep their existing continue-with-warning policy.
+The essential game worker retains its 10MiB stack and uses the same pre-game
+error route when it cannot start; no invalid worker is joined. A join
+failure after a successful start logs and retires only the waiting main thread,
+preserving any live renderer/engine/save ownership. No undersized synchronous
+fallback, callback-thread SDL lifecycle work or runtime UI takeover is added.
+
+The typed GPU-memory query initializes the actual void-API output and validates
+the fields needed for free space against the mapped pool's total. It reads only
+the pinned driver's existing heap handles, exposed in a build-local metadata copy;
+the original SDK archive and native allocator code remain unchanged. Missing or
+invalid statistics return an explicit unknown result. Real empty/depleted pools
+remain distinct from unknown. Texture emergency downsampling requires valid
+observations for both pools. Optional extra authored-mip storage requires valid
+headroom. Diagnostics print unknown instead of invented free-memory numbers.
+The real pressure thresholds, query cadence, reserve and budget remain unchanged.
+
+Pacing investigation found the predecessor capture's display-queue wait overlaps
+OpenGL surface readback and PNG export before completion notifications. Those
+numbers cannot isolate product performance or establish a physical FPS. Preserve
+the 30FPS cap, vSync, fences and native retirement. No speculative retune was made.
+
+Game720x408/30, native960x544 loader UI and intentional purple menu visuals remain.
+The shared loader rasterizer is unchanged from r266; its original24 previews
+remain source-scoped evidence. Settings stay permanently locked after Continue.
+Prior DLC/account-splash, IO integrity, save, job and fidelity safeguards remain.
+
+Verification is local only. All93 base host/ARM suites and six focused startup/
+query suites pass on current source and both final ELFs. Fresh32 ASan/UBSan
+replays pass;130 C-unit analyses retain the previous two/three warning sets.
+Final compiler logs have no warnings/errors. The release gate binds these
+records, current source identities and authenticated inherited component evidence.
+Inherited evidence retains its original source/ELF/runtime scope; it is not a
+fresh gameplay or endurance run. Exact final counts and hashes are recorded in
+release-gate.json and package-validation.json.
+
+No physical Vita access or new emulator run occurred for r267. The earlier exact
+r26630-second observation remains predecessor first-frame evidence only. All20
+full feature groups remain PENDING and release BLOCKED. Native chapter/choices,
+save-load, audio/visual/input acceptance, whole-scene OOM recovery, physical GPU,
+card/suspend behavior, sustained30FPS and long gameplay are still unproved.
+
+Evidence: _AI_OUTPUTS/Codex/reviews/r267-frame-memory.
+Pre-change fault proofs: _AI_OUTPUTS/Codex/reviews/r266-frame-memory.
+Frozen artifacts: _AI_OUTPUTS/Codex/vpk/r267, with prior revisions retained.

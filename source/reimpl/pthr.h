@@ -42,6 +42,9 @@ typedef struct {
 } pthread_cond_t_bionic;
 
 // pthread_t is same size on bionic and newlib
+/* Apply the existing engine core policy to the calling loader-owned thread. */
+int mcsm_apply_thread_core_mask(const char *role);
+int mcsm_available_cpu_count(void);
 int pthread_create_soloader(pthread_t *thread, const pthread_attr_t_bionic *attr, void *(*start)(void *), void *param);
 int pthread_kill_soloader(pthread_t thread, int sig);
 int pthread_join_soloader(pthread_t thread, void **value_ptr);

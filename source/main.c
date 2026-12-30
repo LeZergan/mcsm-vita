@@ -1,16 +1,27 @@
 #include <psp2/power.h>
 #include "utils/init.h"
 #include "utils/config.h"   /* clock_mhz / clock_adaptive for the CLOCK re-assert */
+#include "utils/display_layout.h"
 #include "utils/glutil.h"   /* reset present deadlines across LiveArea suspend/resume */
+#include "utils/animation_clock.h"
+#include "utils/crowd_perf.h"
+#include "utils/lifecycle.h"
 #include "utils/utils.h"    /* framebuffer / render-scale dimensions, file helpers */
 #include "utils/logger.h"
 #include "utils/dialog.h"
+#include "utils/setup_screen.h"
+#include "utils/boot_settings.h"
+#include "utils/mods.h"
+#include <psp2/apputil.h>
 #include "utils/launch_state.h"
 #include "utils/telemetry.h"
 #include "java_runtime.h"
 
 #include <pthread.h>
+#include "reimpl/pthr.h"
+#include <errno.h>
 #include <stdbool.h>
+#include <stdlib.h>
 #include <stdint.h>
 #include <stdatomic.h>
 #include <psp2/io/fcntl.h>
@@ -83,6 +94,36 @@ typedef struct NativeInitPokeContext {
 static void start_input_poll_thread(void);
 static void start_lifecycle_thread(void);
 
+/* Loader threads call the engine too, so they start with clean storage words. */
+typedef struct { void *(*entry)(void *); void *arg; } LoaderThread;
+static void *loader_thread_main(void *arg) {
+    LoaderThread start = *(LoaderThread *)arg;
+    free(arg);
+    mcsm_thread_storage_reset();
+    void *result = start.entry(start.arg);
+    mcsm_thread_storage_reset();
+    return result;
+}
+
+/* Startup attributes own a native allocation even when thread creation fails.
+ * Never pass an uninitialized/default attribute after a rejected stack request. */
+static int create_loader_thread(pthread_t *thread, size_t stack_size,
+                                void *(*entry)(void *), void *arg) {
+    pthread_attr_t attr;
+    LoaderThread *start = malloc(sizeof(*start));
+    if (!start) return ENOMEM;
+    start->entry = entry; start->arg = arg;
+    int rc = pthread_attr_init(&attr);
+    if (rc) { free(start); return rc; }
+    rc = pthread_attr_setstacksize(&attr, stack_size);
+    if (!rc) rc = pthread_create(thread, &attr, loader_thread_main, start);
+    if (rc) free(start);
+    const int destroy_rc = pthread_attr_destroy(&attr);
+    if (destroy_rc)
+        l_warn("startup thread attributes could not be destroyed: %d", destroy_rc);
+    return rc;
+}
+
 enum {
     MCSM_LIFECYCLE_PAUSE  = 1u << 0,
     MCSM_LIFECYCLE_RESUME = 1u << 1,
@@ -103,15 +144,29 @@ enum {
  * notification. The old code then latched paused=1 and g_app_background=true
  * with nothing to clear them -- input polling stopped for the rest of the
  * session and the engine stayed parked. Suspend and resume are the only two
- * transitions worth acting on, and only SUSPENDING is a real pause. */
+ * transitions worth acting on. The device-tested softfp SDK calls those bits
+ * SUSPENDING and RESUMING. Use the declarations that actually exist in its header. */
 #define MCSM_POWER_PAUSE_MASK  (SCE_POWER_CB_SUSPENDING)
 #define MCSM_POWER_RESUME_MASK (SCE_POWER_CB_RESUMING | SCE_POWER_CB_RESUME_LIVEAREA)
 
 static atomic_uint g_lifecycle_pending = ATOMIC_VAR_INIT(0);
 static atomic_bool g_app_background = ATOMIC_VAR_INIT(false);
+static atomic_uint g_lifecycle_pauses, g_lifecycle_resumes, g_lifecycle_flags;
 
-/* 50ms per gated tick, so 200 ticks ~= 10s of no input before the gate gives up. */
-#define MCSM_BACKGROUND_GATE_MAX_TICKS 200U
+int mcsm_lifecycle_background(void) {
+    return atomic_load_explicit(&g_app_background, memory_order_acquire);
+}
+
+void mcsm_lifecycle_wait_foreground(void) {
+    while (mcsm_lifecycle_background()) sceKernelDelayThread(5000);
+}
+
+void mcsm_lifecycle_snapshot(unsigned values[4]) {
+    values[0]=atomic_load_explicit(&g_lifecycle_pauses,memory_order_relaxed);
+    values[1]=atomic_load_explicit(&g_lifecycle_resumes,memory_order_relaxed);
+    values[2]=(unsigned)mcsm_lifecycle_background();
+    values[3]=atomic_load_explicit(&g_lifecycle_flags,memory_order_relaxed);
+}
 
 #define SDL_WINDOWEVENT_SHOWN 1
 #define SDL_WINDOWEVENT_EXPOSED 3
@@ -301,6 +356,7 @@ static void *watchdog_thread(void *arg) {
             mem_stats_snapshot(memstats, sizeof(memstats));
             telemetry_log("WATCH", "%s", snap);
             telemetry_log("WATCH", "%s", memstats);
+            (void)launch_state_write_probe();
 #endif
             last_log_ms = uptime_ms;
             /* Report-only diagnostics. THROTTLED TO 30s: these are the log-heavy
@@ -585,8 +641,8 @@ static void *nativeinit_poke_thread(void *arg) {
 #define INPUT_READY_PRESENT_FRAMES 60U
 
 /* Power callbacks execute from a callback-aware wait and must stay tiny. They
- * only publish state here; SDL/engine lifecycle work runs afterwards on the
- * owning worker thread. In particular, never call GL, JNI or the logger from
+ * only publish state here; simulation, presentation and audio observe it
+ * on their own threads. In particular, never call GL, JNI or the logger from
  * this callback. */
 static int lifecycle_power_callback(int notify_id,
                                     int notify_count,
@@ -601,14 +657,27 @@ static int lifecycle_power_callback(int notify_id,
 
     if (info & MCSM_POWER_PAUSE_MASK) {
         pending |= MCSM_LIFECYCLE_PAUSE;
+        atomic_fetch_add_explicit(&g_lifecycle_pauses,1,memory_order_relaxed);
         /* Stop new controller events immediately, even if SDL is still busy
-         * completing its background transition on the worker. */
+         * finishing its current frame on its own thread. */
         atomic_store_explicit(&g_app_background, true, memory_order_release);
     }
     if (info & MCSM_POWER_RESUME_MASK) {
         pending |= MCSM_LIFECYCLE_RESUME;
+        atomic_fetch_add_explicit(&g_lifecycle_resumes,1,memory_order_relaxed);
     }
     if (pending) {
+        atomic_store_explicit(&g_lifecycle_flags,info,memory_order_relaxed);
+        /* The audio context can also be suspended by the OS. Its heartbeat
+         * ledger cannot observe that interval, so rebase the next game frame
+         * instead of treating platform suspension as elapsed playback. */
+        mcsm_animation_clock_reset();
+        mcsm_present_timing_reset();
+        /* Publish foreground LAST, after both reset requests. The callback is
+         * the sole state writer, so queued pause/resume bits cannot reorder a
+         * later suspend when the worker next runs. */
+        if (pending & MCSM_LIFECYCLE_RESUME)
+            atomic_store_explicit(&g_app_background, false, memory_order_release);
         atomic_fetch_or_explicit(&g_lifecycle_pending, pending, memory_order_release);
     }
     return 0;
@@ -632,56 +701,25 @@ static void *lifecycle_thread(void *arg) {
     }
     telemetry_log("LIFE", "Vita power callback registered");
 
-    int paused = 0;
-
     for (;;) {
-        /* This callback-aware wait is what lets the power callback run. The
-         * callback merely sets atomics; dispatch always happens below. */
-        sceKernelDelayThreadCB(50000);
-
-        if (launch_state_get_stage() < LS_NATIVE_RESIZE) {
-            continue;
-        }
-
-        /* ★ DO NOT CALL SDL nativePause/nativeResume FROM HERE.
-         *
-         * They look like the natural thing to call, and 1.10 did. But
-         * SDL_SendAppEvent dispatches the app's registered event watchers
-         * SYNCHRONOUSLY on the calling thread, and the Telltale engine's
-         * Android lifecycle handling tears down audio and GL surfaces from
-         * exactly those callbacks. Running that on this worker means touching
-         * the GL context from a thread that does not own it -- that is the
-         * crash when pausing to LiveArea.
-         *
-         * Everything actually needed on resume can be done from here safely:
-         * drop the stale present deadlines and let the render thread rebuild
-         * them. The engine's own inactive/wait-for-messages flags are re-asserted
-         * every frame by force_application_active() in patch.c, so a suspend that
-         * parks the engine now self-heals on the next frame. */
+        /* The kernel dispatches callbacks during this wait. No periodic 20 Hz
+         * polling is needed; callback publication takes effect immediately. */
+        sceKernelDelayThreadCB(1000000);
         const unsigned pending = atomic_exchange_explicit(
                 &g_lifecycle_pending, 0, memory_order_acq_rel);
-        if (!pending) {
-            continue;
+        if (pending)
+            telemetry_log("LIFE", "events=0x%X background=%d", pending, mcsm_lifecycle_background());
+        if (!mcsm_lifecycle_background()) mcsm_settings_livearea_poll();
+        static int mods_settled;
+        if (!mods_settled && launch_state_get_present_count() >= INPUT_READY_PRESENT_FRAMES) {
+            mods_settled = 1;
+            mcsm_mods_started();
         }
-        telemetry_log("LIFE", "dispatch pending=0x%X paused=%d", pending, paused);
-
-        if (pending & MCSM_LIFECYCLE_PAUSE) {
-            paused = 1;
-            mcsm_present_timing_reset();
-        }
-
-        if (pending & MCSM_LIFECYCLE_RESUME) {
-            /* A vcount-based present deadline captured before the suspend is
-             * meaningless afterwards; reset before and after so a render racing
-             * this transition cannot keep one. */
-            mcsm_present_timing_reset();
-            /* The controller sampling mode is restored by the input poll itself
-             * (controls.c re-asserts SCE_CTRL_MODE_ANALOG_WIDE every poll), so a
-             * suspend that reset it to digital recovers without help here. */
-            mcsm_present_timing_reset();
-            paused = 0;
-            atomic_store_explicit(&g_app_background, false, memory_order_release);
-        }
+        /* No lifecycle mutation here: OR-ed diagnostic bits do not retain
+         * event ordering. The callback alone publishes the current state and
+         * resets, owners observe them at their own safe boundaries. In
+         * particular do not call SDL nativePause/nativeResume on this worker:
+         * its synchronous Android watchers can tear down foreign GL/audio. */
     }
 
     return NULL;
@@ -722,25 +760,12 @@ static void *input_poll_thread(void *arg) {
     unsigned int gated_count = 0;
 #endif
     while (1) {
-        /* Self-healing gate. Suspending sets this; a resume notification clears
-         * it. If a resume notification never arrives -- which is exactly how
-         * 1.10 ended up with permanently dead controls -- give up on the gate
-         * rather than leaving the player with no input. Polling a controller
-         * while genuinely suspended is harmless; not polling forever is not. */
-        static unsigned int background_ticks = 0;
-        if (atomic_load_explicit(&g_app_background, memory_order_acquire)) {
-            if (++background_ticks > MCSM_BACKGROUND_GATE_MAX_TICKS) {
-                background_ticks = 0;
-                atomic_store_explicit(&g_app_background, false, memory_order_release);
-                telemetry_log("INPUT", "background gate expired; resuming input polling");
-                continue;
-            }
+        /* Only a real resume reopens delivery. Both system and LiveArea resume
+         * events are handled; the input worker cannot clear a newer suspend. */
+        if (mcsm_lifecycle_background()) {
             sceKernelDelayThread(50000);
             continue;
         }
-        /* Cleared on every ungated pass, so a resume that arrives normally does not
-         * leave a partial count behind for the NEXT suspend to inherit. */
-        background_ticks = 0;
 
         if (!input_delivery_ready()) {
 #ifdef DEBUG_SOLOADER
@@ -775,39 +800,43 @@ static void *input_poll_thread(void *arg) {
 
 static void start_input_poll_thread(void) {
     pthread_t thread;
-    pthread_attr_t attr;
-    pthread_attr_init(&attr);
-    pthread_attr_setstacksize(&attr, 0x40000);
-
-    if (pthread_create(&thread, &attr, input_poll_thread, NULL) == 0) {
-        pthread_detach(thread);
+    const int rc = create_loader_thread(&thread, 0x40000, input_poll_thread, NULL);
+    if (!rc) {
+        const int detach_rc = pthread_detach(thread);
+        if (detach_rc) l_warn("input poll thread could not be detached: %d", detach_rc);
         telemetry_log("INPUT", "background poll thread started");
     } else {
-        l_warn("failed to create input poll thread");
+        /* This is the sole controls_poll owner. Do not enter an otherwise
+         * live game with no controller/touch delivery and no way to continue. */
+        fatal_loader_error("Could not start the controls (error %d).\n"
+                           "Close the game and open it again. If it happens again, reboot the Vita.\n"
+                           "Your game files and saves were kept.", rc);
     }
 }
 
 static void start_lifecycle_thread(void) {
     pthread_t thread;
-    pthread_attr_t attr;
-    pthread_attr_init(&attr);
-    pthread_attr_setstacksize(&attr, 0x40000);
-
-    if (pthread_create(&thread, &attr, lifecycle_thread, NULL) == 0) {
-        pthread_detach(thread);
+    const int rc = create_loader_thread(&thread, 0x40000, lifecycle_thread, NULL);
+    if (!rc) {
+        const int detach_rc = pthread_detach(thread);
+        if (detach_rc) l_warn("lifecycle thread could not be detached: %d", detach_rc);
         telemetry_log("LIFE", "lifecycle worker started");
     } else {
-        l_warn("failed to create lifecycle worker");
+        l_warn("failed to create lifecycle worker: %d", rc);
     }
 }
 
 static void *run_game(void *arg) {
+    (void)pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, NULL);
+    extern int g_mcsm_game_tid;
+    __atomic_store_n(&g_mcsm_game_tid,sceKernelGetThreadId(),__ATOMIC_RELEASE);
+    mcsm_lock_identity(1);
     (void)arg;
+    mcsm_apply_thread_core_mask("game");
     launch_state_set_stage(LS_RUN_THREAD_START);
     telemetry_log("BOOT", "run_game thread started");
 
     // FMOD keeps a JavaVM pointer in JNI_OnLoad; without this it can crash in audio bring-up.
-    { extern void mcsm_fmod_native_probe(void); mcsm_fmod_native_probe(); }
     call_module_jni_onload("libfmod.so", &so_mod_fmod, LS_JNI_ONLOAD_FMOD);
     call_module_jni_onload("libfmodstudio.so", &so_mod_fmodstudio, LS_JNI_ONLOAD_FMODSTUDIO);
     call_module_jni_onload("libSDL2.so", &so_mod_sdl2, LS_JNI_ONLOAD_SDL2);
@@ -862,7 +891,9 @@ static void *run_game(void *arg) {
     void (*native_init)(JNIEnv *env, jclass cls, jobjectArray args) =
             (void *)so_symbol(&so_mod_main, "Java_org_libsdl_app_SDLActivity_nativeInit");
     if (native_init) {
-        NativeInitPokeContext poke_ctx;
+        /* run_game is created once. A failed join must not leave the optional
+         * poke worker holding storage whose game-stack lifetime can end. */
+        static NativeInitPokeContext poke_ctx;
         poke_ctx.on_native_resize = on_native_resize;
         poke_ctx.on_native_surface_changed = on_native_surface_changed;
         poke_ctx.native_resume = native_resume;
@@ -881,14 +912,13 @@ static void *run_game(void *arg) {
         int poke_thread_started = 0;
 
         if (on_native_resize || on_native_surface_changed || native_resume) {
-            pthread_attr_t poke_attr;
-            pthread_attr_init(&poke_attr);
-            pthread_attr_setstacksize(&poke_attr, 0x40000);
-            if (pthread_create(&poke_thread, &poke_attr, nativeinit_poke_thread, &poke_ctx) == 0) {
+            const int poke_rc = create_loader_thread(&poke_thread, 0x40000,
+                                                     nativeinit_poke_thread, &poke_ctx);
+            if (!poke_rc) {
                 poke_thread_started = 1;
                 telemetry_log("BOOT", "started nativeInit lifecycle poke thread");
             } else {
-                l_warn("failed to create nativeInit poke thread");
+                l_warn("failed to create nativeInit poke thread: %d", poke_rc);
             }
         }
 
@@ -900,7 +930,9 @@ static void *run_game(void *arg) {
         telemetry_log("BOOT", "nativeInit returned");
 
         if (poke_thread_started) {
-            pthread_join(poke_thread, NULL);
+            const int poke_join_rc = pthread_join(poke_thread, NULL);
+            if (poke_join_rc)
+                l_warn("could not join nativeInit poke thread: %d; context retained", poke_join_rc);
         }
     } else {
         telemetry_log("BOOT", "nativeInit missing");
@@ -929,30 +961,29 @@ static void *run_game(void *arg) {
     return NULL;
 }
 
-int main(void) {
-    /* FIRST, ahead of every writer. Both loggers share DATA_PATH "loader.log", so
+int main(int argc, char **argv) {
+    mcsm_logging_init();
+    /* FIRST, ahead of every writer. Both loggers share logging/loader.log, so
      * whichever truncates LAST wipes what the other already wrote -- and this call
      * used to sit in soloader_init_all(), i.e. after main() had logged the build
      * stamp inputs and the boot-picture result. Reset once, here. */
     log_reset_file();
+    mcsm_logging_start();
+    sceAppUtilInit(&(SceAppUtilInitParam){}, &(SceAppUtilBootParam){});
+    mcsm_boot_settings_args(argc, argv);
+    mcsm_boot_settings_start();
     launch_state_set_stage(LS_BOOT);
 
     telemetry_reset();
-    if (telemetry_success_count() <= 0) {
-        fatal_error("DIAG: No writable telemetry paths.\nChecked ux0:/ and ur0:/ data paths.");
-    }
     telemetry_log("BOOT", "main entered");
     telemetry_log("BOOT", "telemetry path: %s", telemetry_last_path() ? telemetry_last_path() : "(none)");
     telemetry_log("BOOT", "build: %s %s", __DATE__, __TIME__);
     telemetry_log("BOOT", "heap_user_mb=%d", _newlib_heap_size_user / (1024 * 1024));
+    { extern void mcsm_small_init(void); mcsm_small_init(); }
+    { extern void mcsm_fastdiv_init(void); mcsm_fastdiv_init(); }
 
-    /* BOOT PICTURE REMOVED 2026-07-31, by request, after seeing it on device.
-     * A held pic0 makes the (multi-minute, legitimately slow) asset load look like a
-     * frozen picture rather than a black screen, which reads as a hang. The load
-     * length is unchanged either way -- the picture only ever changed what was on
-     * screen during it -- so the screen goes back to blank until the engine's first
-     * present. splash.c/.h, its GL half in glutil.c and the packaged splash.raw are
-     * all gone; see CHANGES_2026-07-31_r100.md for what it did and why. */
+    /* Use the original packaged art while the loader starts. Installation can
+     * temporarily replace it with progress; completed installs never do so. */
 
     launch_state_set_stage(LS_SOLOADER_INIT);
     telemetry_log("BOOT", "calling soloader_init_all");
@@ -961,27 +992,44 @@ int main(void) {
     start_lifecycle_thread();
     start_input_poll_thread();
 
-    pthread_t watchdog;
-    pthread_attr_t watchdog_attr;
-    pthread_attr_init(&watchdog_attr);
-    pthread_attr_setstacksize(&watchdog_attr, 0x100000);
-    pthread_create(&watchdog, &watchdog_attr, watchdog_thread, NULL);
-
     pthread_t thread;
-    pthread_attr_t attr;
-    pthread_attr_init(&attr);
-    pthread_attr_setstacksize(&attr, 0xA00000);
     telemetry_log("BOOT", "creating run_game thread");
-    pthread_create(&thread, &attr, run_game, NULL);
+    const int game_rc = create_loader_thread(&thread, 0xA00000, run_game, NULL);
+    if (game_rc) {
+        /* No game/presenter worker exists. Keep the failure on the pre-game
+         * CPU owner instead of joining stale stack bytes or retrying inline. */
+        fatal_loader_error("Could not start the game (error %d).\n"
+                           "Close the game and open it again. If it happens again, reboot the Vita.\n"
+                           "Your game files and saves were kept.", game_rc);
+    }
+
+    /* The essential stack gets first claim on memory. A failed game startup
+     * must not leave a watchdog able to take over the CPU error screen. */
+    pthread_t watchdog;
+    const int watchdog_rc = create_loader_thread(&watchdog, 0x100000,
+                                                 watchdog_thread, NULL);
+    if (watchdog_rc) {
+        l_warn("failed to create watchdog thread: %d", watchdog_rc);
+    } else {
+        const int detach_rc = pthread_detach(watchdog);
+        if (detach_rc) l_warn("watchdog thread could not be detached: %d", detach_rc);
+    }
+
     telemetry_log("BOOT", "waiting for run_game thread");
-    pthread_join(thread, NULL);
-    telemetry_log("BOOT", "run_game thread joined");
+    const int join_rc = pthread_join(thread, NULL);
+    if (join_rc) {
+        /* The engine may still own a live presenter. Retire only this waiting
+         * thread; never take over its display or kill a potentially live save. */
+        l_error("could not join run_game thread: %d; game ownership retained", join_rc);
+    } else {
+        telemetry_log("BOOT", "run_game thread joined");
+    }
 
     sceKernelExitDeleteThread(0);
 }
 
 typedef void (*SdlNativeKeyFn)(JNIEnv *env, jclass cls, jint keycode);
-typedef void (*SdlNativePadFn)(JNIEnv *env, jclass cls, jint device_id, jint keycode);
+typedef jint (*SdlNativePadFn)(JNIEnv *env, jclass cls, jint device_id, jint keycode);
 typedef void (*SdlNativeTouchFn)(JNIEnv *env,
                                  jclass cls,
                                  jint touch_device_id,
@@ -1054,6 +1102,7 @@ typedef void (*AppSdlMouseEventFn)(int event_type, const SdlMouseButtonEventBrid
 typedef void (*AppSdlKeyEventFn)(int event_type, const SdlKeyboardEventBridge *event);
 typedef int (*GameWindowPlayMouseFn)(void *self, unsigned int message, int button, int cursor, int unused);
 typedef void (*TouchSetLegacyPointerFn)(void *self, const int32_t *position);
+typedef void (*TouchSetScreenBoundsFn)(void *self, int width, int height);
 typedef void (*EngineInputQueueFn)(int input_code,
                                    int event_type,
                                    float x,
@@ -1089,14 +1138,14 @@ static GameWindowPlayMouseFn g_gamewindow_mouse_down = NULL;
 static GameWindowPlayMouseFn g_gamewindow_mouse_up = NULL;
 static void **g_gamewindow_slot = NULL;
 static TouchSetLegacyPointerFn g_touch_set_legacy_pointer = NULL;
+static TouchSetScreenBoundsFn g_touch_set_screen_bounds = NULL;
 static void *g_touch_screen_state = NULL;
 static EngineInputQueueFn g_platform_input_queue = NULL;
 static EngineInputQueueFn g_input_mapper_queue = NULL;
 static int g_sdl_input_symbols_resolved = 0;
-static int g_legacy_touch_pointer_enabled = -1;
 
-#define VITA_TOUCH_W 960.0f
-#define VITA_TOUCH_H 544.0f
+#define VITA_TOUCH_W ((float)MCSM_DISPLAY_WIDTH)
+#define VITA_TOUCH_H ((float)MCSM_DISPLAY_HEIGHT)
 
 /* RENDER-SCALE TOUCH FIX 2026-06-29: touch/mouse pixel coords are built in the
  * native 960x544 touchscreen space, but with fb_override the engine's window is
@@ -1106,10 +1155,14 @@ static int g_legacy_touch_pointer_enabled = -1;
  * coords to the render-scale resolution. Normalized finger coords (nx,ny) are
  * resolution-independent and need no change. At native res this is identity. */
 static int rs_map_px_x(float x960) {
-    return (int)(x960 * (float)mcsm_get_render_scale_width() / VITA_TOUCH_W + 0.5f);
+    const int width = mcsm_get_render_scale_width();
+    int x = (int)(x960 * (float)width / VITA_TOUCH_W);
+    return x < 0 ? 0 : x >= width ? width - 1 : x;
 }
 static int rs_map_px_y(float y960) {
-    return (int)(y960 * (float)mcsm_get_render_scale_height() / VITA_TOUCH_H + 0.5f);
+    const int height = mcsm_get_render_scale_height();
+    int y = (int)(y960 * (float)height / VITA_TOUCH_H);
+    return y < 0 ? 0 : y >= height ? height - 1 : y;
 }
 
 #define ANDROID_MOTION_ACTION_DOWN 0
@@ -1176,10 +1229,8 @@ static int rs_map_px_y(float y960) {
 #define MCSM_VITA_CROSS 0x1503
 #define MCSM_VITA_L1 0x1504
 #define MCSM_VITA_L2 0x1505
-#define MCSM_VITA_L3 0x1506   /* the gap in the run; PlayStation order is L1,L2,L3,R1,R2,R3 */
 #define MCSM_VITA_R1 0x1507
 #define MCSM_VITA_R2 0x1508
-#define MCSM_VITA_R3 0x1509
 #define MCSM_VITA_START 0x150A
 #define MCSM_VITA_SELECT 0x150B
 #define MCSM_VITA_LEFT 0x150C
@@ -1197,14 +1248,6 @@ static float clamp01(float value) {
     return value;
 }
 
-static int legacy_touch_pointer_enabled(void) {
-    if (g_legacy_touch_pointer_enabled < 0) {
-        g_legacy_touch_pointer_enabled = mcsm_game()->legacy_touch ? 1 : 0;
-        if (g_legacy_touch_pointer_enabled)
-            l_info("INPUT legacy TouchScreenState pointer path enabled by game.txt legacy_touch");
-    }
-    return g_legacy_touch_pointer_enabled;
-}
 
 /* Application_SDL::OnFingering rejects finger IDs >= 11. Vita touch report IDs
  * are hardware/system IDs, so keep a compact engine-facing slot table. */
@@ -1336,12 +1379,18 @@ static void resolve_sdl_input_symbols(void) {
     g_gamewindow_mouse_up = (GameWindowPlayMouseFn)so_symbol(&so_mod_gameengine, "_ZN19GameWindow_PlayMode9OnMouseUpEjiii");
     g_gamewindow_slot = (void **)so_symbol(&so_mod_gameengine, "_ZN10GameWindow10smpGameWinE");
     g_touch_set_legacy_pointer = (TouchSetLegacyPointerFn)so_symbol(&so_mod_gameengine, "_ZN16TouchScreenState24SetLegacyPointerPositionERK8Vector2I");
+    g_touch_set_screen_bounds = (TouchSetScreenBoundsFn)so_symbol(&so_mod_gameengine, "_ZN16TouchScreenState19SetScreenBoundariesEii");
     g_platform_input_queue = (EngineInputQueueFn)so_symbol(&so_mod_gameengine, "_ZN19PlatformInputMapper10QueueEventEiN11InputMapper9EventTypeEffP5Agenti3PtrIS0_E");
     g_input_mapper_queue = (EngineInputQueueFn)so_symbol(&so_mod_gameengine, "_ZN11InputMapper10QueueEventEiNS_9EventTypeEffP5Agenti3PtrIS_E");
     {
         uintptr_t get_system_pointer_pos =
             so_symbol(&so_mod_gameengine, "_ZN15Application_SDL19GetSystemPointerPosEi");
-        if (get_system_pointer_pos) {
+        /* This state address is derived from the pinned ARM literal, not an
+         * exported object. Fail closed if the native layout differs. */
+        if (get_system_pointer_pos &&
+            ((const uint32_t *)get_system_pointer_pos)[0x18 / 4] == 0xe59f3048u &&
+            ((const uint32_t *)get_system_pointer_pos)[0x1c / 4] == 0xe08f3003u &&
+            ((const uint32_t *)get_system_pointer_pos)[0x68 / 4] == 0x00abfcbcu) {
             g_touch_screen_state =
                 (void *)(get_system_pointer_pos + APP_SDL_TOUCHSCREENSTATE_DELTA);
         }
@@ -1420,7 +1469,21 @@ static int controls_emit_engine_touch(int compact_id,
     int gw_rc __attribute__((unused)) = 0;
     int gw_sent = 0;
 
-    if (legacy_touch_pointer_enabled() && g_touch_set_legacy_pointer && g_touch_screen_state) {
+    /* Native OnFingering uses a 1280x720 input range, then UpdateTouch maps
+     * that range through screen bounds cached at startup. RenderDevice may
+     * have been corrected since then: refresh only the output bounds, keeping
+     * the engine's normalized finger conversion and touch IDs intact. */
+    if (g_touch_screen_state && g_touch_set_screen_bounds) {
+        const int32_t *state = g_touch_screen_state;
+        int width = mcsm_get_render_scale_width(), height = mcsm_get_render_scale_height();
+        if (state[4] != width || state[5] != height)
+            g_touch_set_screen_bounds(g_touch_screen_state, width, height);
+    }
+    /* OnMouseEvent ignores event.x/y and reads this pointer synchronously.
+     * Publish the current position before a click; waiting for the engine's
+     * later EndTouchUpdate hit-tests the previous contact/frame instead.
+     * Only the first contact also emulates the single mouse. */
+    if (compact_id == 0 && g_touch_set_legacy_pointer && g_touch_screen_state) {
         int32_t pos[2] = {px, py};
         g_touch_set_legacy_pointer(g_touch_screen_state, pos);
         legacy_sent = 1;
@@ -1438,7 +1501,7 @@ static int controls_emit_engine_touch(int compact_id,
         finger_sent = 1;
     }
 
-    if (g_app_on_mouse_event &&
+    if (compact_id == 0 && legacy_sent && g_app_on_mouse_event &&
         (action == CONTROLS_ACTION_DOWN || action == CONTROLS_ACTION_UP)) {
         SdlMouseButtonEventBridge mouse_event = {0};
         mouse_event.type = (action == CONTROLS_ACTION_DOWN) ? SDL_MOUSEBUTTONDOWN : SDL_MOUSEBUTTONUP;
@@ -1452,18 +1515,19 @@ static int controls_emit_engine_touch(int compact_id,
         mouse_sent = 1;
     }
 
-    if (!mouse_sent && gamewindow_ready) {
+    if (compact_id == 0 && legacy_sent && !mouse_sent && gamewindow_ready) {
         if (action == CONTROLS_ACTION_DOWN && g_gamewindow_mouse_down) {
-            gw_rc = g_gamewindow_mouse_down(gamewindow, SDL_MOUSEBUTTONDOWN, SDL_BUTTON_LEFT, px, py);
+            gw_rc = g_gamewindow_mouse_down(gamewindow, SDL_MOUSEBUTTONDOWN, 0, 0, 0);
             gw_sent = 1;
         } else if (action == CONTROLS_ACTION_UP && g_gamewindow_mouse_up) {
-            gw_rc = g_gamewindow_mouse_up(gamewindow, SDL_MOUSEBUTTONUP, SDL_BUTTON_LEFT, px, py);
+            gw_rc = g_gamewindow_mouse_up(gamewindow, SDL_MOUSEBUTTONUP, 0, 0, 0);
             gw_sent = 1;
         }
     }
 
-    if (action == CONTROLS_ACTION_MOVE && gamewindow_ready && g_gamewindow_mouse_move) {
-        gw_rc = g_gamewindow_mouse_move(gamewindow, SDL_MOUSEMOTION, 0, px, py);
+    if (compact_id == 0 && legacy_sent && action == CONTROLS_ACTION_MOVE && gamewindow_ready && g_gamewindow_mouse_move) {
+        /* Arguments are button/cursor/unused, NOT x/y. */
+        gw_rc = g_gamewindow_mouse_move(gamewindow, SDL_MOUSEMOTION, 0, 0, 0);
         gw_sent = 1;
     }
 
@@ -1534,13 +1598,13 @@ static int controls_vita_platform_code_for_keycode(int32_t keycode) {
         case AKEYCODE_BUTTON_Y:
             return MCSM_VITA_TRIANGLE;
         case AKEYCODE_BUTTON_L1:
-            return MCSM_VITA_L2;   /* Vita has one shoulder pair; MCSM binds L/R to console L2/R2 */
+            return MCSM_VITA_L1;
         case AKEYCODE_BUTTON_R1:
+            return MCSM_VITA_R1;
+        case AKEYCODE_BUTTON_L2:
+            return MCSM_VITA_L2;
+        case AKEYCODE_BUTTON_R2:
             return MCSM_VITA_R2;
-        case AKEYCODE_BUTTON_THUMBL:
-            return MCSM_VITA_L3;   /* synthesized from the rear touchpad */
-        case AKEYCODE_BUTTON_THUMBR:
-            return MCSM_VITA_R3;
         case AKEYCODE_BUTTON_START:
             return MCSM_VITA_START;
         case AKEYCODE_BUTTON_SELECT:
@@ -1688,6 +1752,8 @@ static int is_android_gamepad_button_keycode(int32_t keycode) {
         case AKEYCODE_BUTTON_Y:
         case AKEYCODE_BUTTON_L1:
         case AKEYCODE_BUTTON_R1:
+        case AKEYCODE_BUTTON_L2:
+        case AKEYCODE_BUTTON_R2:
         case AKEYCODE_BUTTON_THUMBL:   /* rear touchpad, left half  */
         case AKEYCODE_BUTTON_THUMBR:   /* rear touchpad, right half */
         case AKEYCODE_BUTTON_START:
@@ -1737,7 +1803,18 @@ static int is_android_sdl_pad_keycode(int32_t keycode) {
  * device id up and returns early if it is already present — so the steady-state cost
  * is one lookup. Rate-limited to ~1Hz because the sticks are polled at 60Hz and the
  * JNI strings are built once and reused rather than reallocated per call. */
+static void register_virtual_controller_locked(void);
 void mcsm_register_virtual_controller(void) {
+    /* Both the engine's JNI poll and the input worker enter here. Never let
+     * two first registrations mutate SDL's device list concurrently. A busy
+     * owner will finish the registration; the other caller need not wait. */
+    static pthread_mutex_t registration_lock = PTHREAD_MUTEX_INITIALIZER;
+    if (pthread_mutex_trylock(&registration_lock) != 0) return;
+    register_virtual_controller_locked();
+    pthread_mutex_unlock(&registration_lock);
+}
+
+static void register_virtual_controller_locked(void) {
     static int s_registered = 0;
     static uint64_t s_last_assert_us = 0;
     static jobject s_name = NULL;
@@ -1801,12 +1878,13 @@ void mcsm_register_virtual_controller(void) {
     if (!g_sdl_add_joystick) {
         return;
     }
-    s_registered = 1;
     s_last_assert_us = sceKernelGetSystemTimeWide();
     /* Built ONCE and kept: the re-assert above reuses these every second, and
      * allocating a fresh pair per call would leak steadily for the whole session. */
-    jobject name = s_name = jni->NewStringUTF(&jni, "PS Vita Controller");
-    jobject desc = s_desc = jni->NewStringUTF(&jni, "0300000000000000564954410000fefe");
+    if (!s_name) s_name = jni->NewStringUTF(&jni, "PS Vita Controller");
+    if (!s_desc) s_desc = jni->NewStringUTF(&jni, "0300000000000000564954410000fefe");
+    if (!s_name || !s_desc) return;
+    jobject name = s_name, desc = s_desc;
     /* CONTROLLER FIX (2026-07-17): register a GameController mapping for this GUID
      * BEFORE adding the joystick, so SDL_GameControllerOpen succeeds and the engine
      * reads L2/R2 as trigger AXES (the ONLY input the fight ButtonMash QTE samples).
@@ -1830,6 +1908,7 @@ void mcsm_register_virtual_controller(void) {
                                  SDL_JOYSTICK_AXES_VITA,
                                  SDL_JOYSTICK_HATS_VITA,
                                  0 /*nballs*/);
+    s_registered = rc >= 0;
     l_info("INPUT: nativeAddJoystick(virtual Vita controller buttons=%d axes=%d hats=%d device=%d) -> %d",
            SDL_JOYSTICK_BUTTONS_VITA,
            SDL_JOYSTICK_AXES_VITA,
@@ -1848,13 +1927,8 @@ static int controls_emit_sdl_pad_button(int32_t keycode, ControlsAction action) 
         return 0;
     }
 
-    /* L1/R1 FIX (2026-07-18): previously L/R were suppressed here (return 0) and
-     * ONLY drove the trigger axes a4/a5, so they never registered as the shoulder
-     * BUTTONS the game expects (leftshoulder b9 / rightshoulder b10). Now that L2/R2
-     * is carried by the SDL trigger AXES (controls_emit_sdl_trigger), emitting the
-     * shoulder button here no longer suppresses anything — so let L/R fall through
-     * and fire b9/b10 as normal, WHILE the caller still drives the a4/a5 axes for
-     * the QTE. Result: L1/R1 register as buttons AND work as L2/R2 triggers. */
+    /* Rear triggers are axes, never SDL shoulder buttons. */
+    if (keycode == AKEYCODE_BUTTON_L2 || keycode == AKEYCODE_BUTTON_R2) return 0;
 
     if (!g_sdl_pad_down && !g_sdl_pad_up) {
         return 0;
@@ -1862,11 +1936,9 @@ static int controls_emit_sdl_pad_button(int32_t keycode, ControlsAction action) 
 
     int sent = 0;
     if (action == CONTROLS_ACTION_DOWN && g_sdl_pad_down) {
-        g_sdl_pad_down(&jni, NULL, SDL_JOYSTICK_ID_VITA, keycode);
-        sent = 1;
+        sent = g_sdl_pad_down(&jni, NULL, SDL_JOYSTICK_ID_VITA, keycode) == 0;
     } else if (action == CONTROLS_ACTION_UP && g_sdl_pad_up) {
-        g_sdl_pad_up(&jni, NULL, SDL_JOYSTICK_ID_VITA, keycode);
-        sent = 1;
+        sent = g_sdl_pad_up(&jni, NULL, SDL_JOYSTICK_ID_VITA, keycode) == 0;
     }
 
 #ifdef DEBUG_SOLOADER
@@ -1898,27 +1970,63 @@ static int controls_emit_sdl_pad_button(int32_t keycode, ControlsAction action) 
  * stay stuck for more than one frame. */
 static unsigned char g_shoulder_down[2] = {0, 0};
 
-/* CONTROLLER FIX (2026-07-17): drive Vita L/R as SDL trigger AXES a4/a5
- * (SDL_CONTROLLER_AXIS_TRIGGERLEFT/RIGHT). The fight ButtonMash QTE reads L2/R2
- * ONLY via SDL_GameControllerGetAxis, so the shoulders must MOVE these axes — the
- * native platform-mapper route is never sampled by that QTE. SDL's Android_OnJoy
- * scales the float by 32767, so rest 0.0->0, press 1.0->32767 (trigger convention). */
+/* Rear top zones exclusively drive SDL trigger axes a4/a5. */
 static int controls_emit_sdl_trigger(int32_t keycode, ControlsAction action) {
     if (!g_sdl_joy) return 0;
     if (action != CONTROLS_ACTION_DOWN && action != CONTROLS_ACTION_UP) return 0;
-    const int axis = (keycode == AKEYCODE_BUTTON_L1) ? 4 : 5;
-    const float v = (action == CONTROLS_ACTION_DOWN) ? 1.0f : 0.0f;
+    if (keycode != AKEYCODE_BUTTON_L2 && keycode != AKEYCODE_BUTTON_R2) return 0;
+    const int axis = (keycode == AKEYCODE_BUTTON_L2) ? 4 : 5;
+    /* This shipped SDL maps raw trigger axes with raw/2 + 16384.
+     * Android_OnJoy scales by 32767. Release must be -1, not stick center 0:
+     * the old release became 16384 (half pressed) at GameControllerGetAxis. */
+    const float v = (action == CONTROLS_ACTION_DOWN) ? 1.0f : -1.0f;
     g_sdl_joy(&jni, NULL, SDL_JOYSTICK_ID_VITA, axis, v);
     return 1;
+}
+
+void controls_trigger_level_sync(int left_down, int right_down) {
+    static unsigned fallback_down;
+    static int announced;
+    if (!input_delivery_ready()) return;
+    resolve_sdl_input_symbols();
+    mcsm_register_virtual_controller();
+    const unsigned down=(left_down ? 1u : 0u) | (right_down ? 2u : 0u);
+    if (g_sdl_joy) {
+        /* SDL_PrivateJoystickAxis suppresses unchanged values itself. Repeating
+         * the live levels also initializes axes after open/resume: onNativeJoy
+         * silently drops events while the joystick has not been opened yet. */
+        controls_emit_sdl_trigger(AKEYCODE_BUTTON_L2,left_down ? CONTROLS_ACTION_DOWN : CONTROLS_ACTION_UP);
+        controls_emit_sdl_trigger(AKEYCODE_BUTTON_R2,right_down ? CONTROLS_ACTION_DOWN : CONTROLS_ACTION_UP);
+        if (!announced) {
+            _log_print(LT_INFO,"INPUT_TRIGGER: rear top L2/R2 live axes; released=-1 pressed=1; physical shoulders remain L1/R1");
+            announced=1;
+        }
+        /* If SDL appeared after a native fallback press, release that route. */
+        for (unsigned side=0;side<2;++side)
+            if (fallback_down & (1u<<side))
+                controls_queue_engine_input(g_platform_input_queue,"rear-trigger-release",
+                    side ? MCSM_VITA_R2 : MCSM_VITA_L2,CONTROLS_ACTION_UP,0.0f,0.0f);
+        fallback_down=0;
+        return;
+    }
+    for (unsigned side=0;side<2;++side)
+        if ((down ^ fallback_down) & (1u<<side))
+            controls_queue_engine_input(g_platform_input_queue,"rear-trigger",
+                side ? MCSM_VITA_R2 : MCSM_VITA_L2,
+                down & (1u<<side) ? CONTROLS_ACTION_DOWN : CONTROLS_ACTION_UP,0.0f,0.0f);
+    fallback_down=down;
 }
 
 /* Called every poll from poll_pad() with the LIVE shoulder levels. If the latch
  * disagrees with the hardware it is corrected here, and a shoulder the engine
  * still believes is held gets a real release delivered down every route rather
  * than being left stuck. Costs two comparisons per poll on the input thread. */
-void controls_shoulder_level_sync(int left_down, int right_down) {
+void controls_shoulder_level_sync(int left_down, int right_down,
+                                  int left_key, int right_key) {
     const int level[2] = { left_down ? 1 : 0, right_down ? 1 : 0 };
+    const int key[2] = { left_key, right_key };
     for (int side = 0; side < 2; ++side) {
+        if (key[side] < 0) { g_shoulder_down[side] = 0; continue; }
         if (g_shoulder_down[side] == (unsigned char)level[side]) {
             continue;
         }
@@ -1927,8 +2035,7 @@ void controls_shoulder_level_sync(int left_down, int right_down) {
              * path deliver it, so every route (SDL button, trigger axis, native
              * queue) stays consistent. */
             g_shoulder_down[side] = 0;
-            controls_handler_key(side == 0 ? AKEYCODE_BUTTON_L1 : AKEYCODE_BUTTON_R1,
-                                 CONTROLS_ACTION_DOWN);
+            controls_handler_key(key[side], CONTROLS_ACTION_DOWN);
         } else {
             g_shoulder_down[side] = 1;
             controls_handler_key(side == 0 ? AKEYCODE_BUTTON_L1 : AKEYCODE_BUTTON_R1,
@@ -1938,6 +2045,10 @@ void controls_shoulder_level_sync(int left_down, int right_down) {
 }
 
 void controls_handler_key(int32_t keycode, ControlsAction action) {
+    if(keycode==AKEYCODE_BUTTON_SELECT) {
+        return;
+    }
+    if(mcsm_settings_blocks_input() && action==CONTROLS_ACTION_DOWN)return;
 #ifdef DEBUG_SOLOADER
     static unsigned log_count = 0;
     static unsigned gated_log_count = 0;
@@ -1973,28 +2084,24 @@ void controls_handler_key(int32_t keycode, ControlsAction action) {
      *
      * SELECT is still consumed rather than forwarded: Circle/O already maps to
      * ESCAPE for back/cancel, so the engine has no binding for it. */
-    if (keycode == AKEYCODE_BUTTON_SELECT) {
-        return;
-    }
-
     const int vita_platform_code = controls_vita_platform_code_for_keycode(keycode);
     const int generic_input_code = controls_generic_input_code_for_keycode(keycode);
     const int abstract_input_code = controls_abstract_input_code_for_keycode(keycode);
     const int sdl_pad_candidate = is_android_sdl_pad_keycode(keycode);
     int engine_key_sent __attribute__((unused)) = 0;
     int sdl_pad_sent = 0;
-    /* The Vita has ONE shoulder pair -> dedicate physical L1/R1 to console L2/R2.
-     * The fight ButtonMash QTE reads L2/R2 ONLY as SDL trigger axes, so route the
-     * shoulders to the trigger axes (controls_emit_sdl_trigger) — NOT the platform
-     * mapper queue (which that QTE never samples) and NOT the generic route (below,
-     * suppressed) which would inject a spurious second InputMapper event. */
     const int is_shoulder_remap =
         (keycode == AKEYCODE_BUTTON_L1 || keycode == AKEYCODE_BUTTON_R1);
+    if (keycode == AKEYCODE_BUTTON_L2 || keycode == AKEYCODE_BUTTON_R2) {
+        if (!controls_emit_sdl_trigger(keycode, action))
+            controls_queue_engine_input(g_platform_input_queue, "rear-trigger",
+                keycode == AKEYCODE_BUTTON_L2 ? MCSM_VITA_L2 : MCSM_VITA_R2,
+                action, 0.0f, 0.0f);
+        return;
+    }
 
     if (is_shoulder_remap) {
-        /* One physical edge fans out to both console identities below, and the
-         * pad table now reports each shoulder under either of its two possible
-         * bits, so collapse duplicate DOWN/DOWN or UP/UP deliveries. */
+        /* Keep one level across either physical shoulder encoding. */
         const int side = (keycode == AKEYCODE_BUTTON_L1) ? 0 : 1;
         const unsigned char next = (action == CONTROLS_ACTION_DOWN) ? 1U : 0U;
         if (action != CONTROLS_ACTION_DOWN && action != CONTROLS_ACTION_UP) return;
@@ -2005,46 +2112,15 @@ void controls_handler_key(int32_t keycode, ControlsAction action) {
     sdl_pad_sent = controls_emit_sdl_pad_button(keycode, action);
 
     if (is_shoulder_remap) {
-        /* SHOULDER FIX (2026-07-23): "L and R are very inconsistent". MCSM binds
-         * shoulder actions to L1/R1 on some screens and L2/R2 on others, and reads
-         * them over THREE routes: SDL shoulder buttons, SDL trigger axes, and
-         * Telltale's own native platform queue. Previously L/R drove only the two
-         * SDL routes and were excluded from the native queue entirely, so any
-         * screen reading the native mapper saw nothing -> worked in some places,
-         * dead in others. Now one physical shoulder press reports BOTH identities
-         * on BOTH stacks: SDL button (L1/R1) + SDL trigger axis (L2/R2), plus the
-         * native platform codes for L1 AND L2 (R1 AND R2).
-         * NOTE: the generic InputMapper route is deliberately NOT used here --
-         * it has no L2/R2 codes (MCSM_INPUT_BUTTON_6/7 are aliased to BACK/START,
-         * so emitting them would fire back/start), and it duplicates the same
-         * shoulder identity SDL already delivers. */
-        controls_emit_sdl_trigger(keycode, action);
-        const int is_left = (keycode == AKEYCODE_BUTTON_L1);
-        controls_queue_engine_input(g_platform_input_queue,
-                                    "platform-shoulder-1",
-                                    is_left ? MCSM_VITA_L1 : MCSM_VITA_R1,
-                                    action,
-                                    0.0f,
-                                    0.0f);
-        controls_queue_engine_input(g_platform_input_queue,
-                                    "platform-shoulder-2",
-                                    is_left ? MCSM_VITA_L2 : MCSM_VITA_R2,
-                                    action,
-                                    0.0f,
-                                    0.0f);
+        /* SDL carries the full controller mapping. The native Vita mapper has
+         * handheld-specific bindings and must not receive a second copy of the
+         * same press (that can execute the trigger action too). */
+        if (!sdl_pad_sent)
+            controls_queue_engine_input(g_input_mapper_queue, "physical-shoulder-fallback",
+                generic_input_code, action, 0.0f, 0.0f);
     }
-    /* Stick clicks (rear touchpad). Same reasoning as the shoulders: SDL takes the
-     * pad event, which would otherwise skip Telltale's native queue entirely and
-     * leave L3/R3 dead on any screen that reads the native mapper. Emit both. */
-    else if (keycode == AKEYCODE_BUTTON_THUMBL || keycode == AKEYCODE_BUTTON_THUMBR) {
-        controls_queue_engine_input(g_platform_input_queue,
-                                    "platform-stickclick",
-                                    (keycode == AKEYCODE_BUTTON_THUMBL) ? MCSM_VITA_L3
-                                                                        : MCSM_VITA_R3,
-                                    action,
-                                    0.0f,
-                                    0.0f);
-    }
+    /* Rear stick clicks use SDL's real L3/R3 buttons. Native Vita codes 0x1506
+     * and 0x1509 are undefined in this engine, not spare stick-click slots. */
     /* SDL is the primary controller route. Queue Telltale's native mapper only
      * if SDL could not take the pad event; double-delivery makes menu focus move
      * multiple times per physical press. */
@@ -2096,6 +2172,7 @@ void controls_handler_key(int32_t keycode, ControlsAction action) {
 }
 
 void controls_handler_touch(int32_t id, float x, float y, ControlsAction action) {
+    if(mcsm_settings_blocks_input() && action!=CONTROLS_ACTION_UP)return;
 #ifdef DEBUG_SOLOADER
     static unsigned log_count = 0;
     static unsigned gated_log_count = 0;
@@ -2174,6 +2251,7 @@ void controls_handler_touch(int32_t id, float x, float y, ControlsAction action)
 }
 
 void controls_handler_analog(ControlsStickId which, float x, float y, ControlsAction action) {
+    if(mcsm_settings_blocks_input() && action!=CONTROLS_ACTION_UP)return;
 #ifdef DEBUG_SOLOADER
     static unsigned log_count = 0;
 #endif

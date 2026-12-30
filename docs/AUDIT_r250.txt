@@ -1,0 +1,115 @@
+MCSM 1.50 / r250 local fidelity and choice-save candidate
+2026-10-13
+======================================================
+
+Scope and device boundary
+-------------------------
+The user reported blurry textures and missing content and requested a renewed
+choice-saving audit. The user explicitly deferred ALL Vita tests. This revision
+uses local source inspection, host filesystem faults and linked ARM execution.
+No Vita connection, observation, telemetry query, transfer, launch, installation,
+SDK modification or boot-plugin change was performed for this local phase.
+Earlier r249 device evidence is historical and does not validate r250.
+
+Rendering defects corrected in source
+------------------------------------
+The prior fixed defaults suppressed outlines and shadows, scaled brush detail to
+600/1000, clamped camera far planes to2500 and advertised the lower SGX540 GPU.
+r250 allows authored outline/shadow decisions, full brush detail, the original
+camera far plane and SGX543MP identity. Native960x544 and30 FPS cap are retained.
+No new FPS or resolution controls were introduced.
+
+The prior material-selection hook removed normal/detail-normal, specular,
+environment and subsurface features to select a cheaper ready program. That
+replacement hook, cache and feature stripping are removed; native GetProgram
+selects the original material even when a cheaper program is ready.
+
+The prior texture-pressure check used the LOWER of free VRAM/RAM. A nearly full
+VRAM pool could halve1024 textures despite96MiB of free fallback RAM. The corrected
+check only reduces art when BOTH pools are low. Routine size-based reduction is
+disabled for supported texture dimensions. Emergency downsampling still exists
+below16MiB in BOTH mapped pools; empty FBO/stream storage stays full size.
+This is protection against allocation exhaustion, not a guarantee of full detail
+under every possible memory load. The collector/allocator lifetimes are retained.
+
+Explicit NEAREST/LINEAR filtering is preserved across uploads. Complete authored
+PVRTC chains retain the exact requested mip filter, including trilinear. Incomplete
+chains remove only the unavailable mip component, preserving nearest vs linear.
+The prior resolver could force bilinear/mip sampling over explicit non-mip art.
+
+Failed compressed uploads no longer publish a black1x1 replacement and report
+success. Upload OOM remains observable through glGetError. Failed compressed/color
+redefinitions retain prior POT/wrap/depth/conversion metadata. Successful uploads
+publish their metadata afterward. Allocation failure is still a runtime risk:
+exposing it does not prove the native scene-load path will recover on hardware.
+
+Depth-dependent DOF remains disabled: the pinned driver does not expose a sampleable
+depth texture for its renderbuffer substitute. Tone/final-color passes and other
+native render-feature results remain. This limitation must be assessed on Vita;
+the revision does not promise restoration of every unsupported effect.
+
+Choice-save fixes and audit
+--------------------------
+Save-slot parsing now matches the whole filename component, optionally prefixed
+with one underscore, rather than finding saveslotN inside an unrelated string.
+Bare save-resource redirection uses the same case-insensitive identity parser.
+Explicit Save File Select is authoritative; enumeration does not select a slot.
+Oversized resource names are left intact instead of truncating/merging identities.
+Unknown or contradictory identities are not silently assigned to save1.
+
+Missing-anchor delete-after protection now fails closed if all16 thread guards
+are occupied. It no longer calls native deletion unguarded. Found anchors retain
+normal rewind behavior; explicit four-argument deletion from0 remains allowed.
+Per-thread nesting/cleanup and later table reuse are verified locally.
+
+O_TRUNC itself marks a save fd dirty even if no write follows, ensuring the close
+durability barrier covers truncation-only edits. Ownership follows descriptor reuse.
+The rename fallback retains the previous .old generation through destination fsync;
+post-publication failure cannot discard it before durability is established.
+
+Boot recovery recognizes engine .tmp stages beside loader .new/.old files. It
+selects newer eligible stages, ignores partial candidates and preserves generations
+on failed publication/rollback. Distinct .tmp/.new candidates with identical coarse
+timestamps are kept untouched instead of guessing which save is newer. Equal live/
+backup timestamps still trigger a byte comparison. Existing backup-size heuristics,
+native serializers and opaque save formats remain; this is not a proof of every
+possible semantically corrupt save or interrupted native-game serialization.
+
+Verification
+------------
+Production and diagnostic builds complete without compiler warnings. The34-suite
+gate covers8 host suites and13 linked ARM suites for EACH final ELF. New coverage:
+real host-disk staged-generation recovery/truncation durability; exact slot/choice
+hooks,48 slot/chapter identity cases, path spellings, rewind and concurrent guard
+failure; full-size texture pressure/filter/upload-error policy. Existing shader,
+JNI, audio, animation, streaming, IO, state and lifecycle suites remain.
+
+All64 C compilation units were analyzed in each configuration. Existing reviewed
+warnings are compared with the prior audit, without new suppressions. Supplemental
+tests cover12 collector rotations/614 buffer ranges,16 save fault cases,7 audio
+teardown cases, square/rectangular mip/subimage layouts and8 native quality-setter
+contracts. Data-builder smoke tests were rerun, including complete/partial chapters,
+choice-data preparation and hash-bound optional archive application.
+
+SDK/vitaGL and original libGameEngine hashes are checked unchanged. VPK CRC, SELF,
+SFO, payload identity, final ELF/test hashes and source snapshot are checked by the
+local packaging gate. Detailed receipts are in:
+_AI_OUTPUTS/Codex/reviews/r250-local-fidelity/
+
+Artifacts and release limits
+----------------------------
+Build stamp:2026-10-13-r250-FIDELITY-SAVES-1.5; APP_VER01.50.
+Source/builds:MCSM_VITA_RELEASE/build_local and build_diagnostics_r250.
+Frozen local candidates:_AI_OUTPUTS/Codex/vpk/r250/.
+Finished local copies:D:\Мой диск\MCSM VITA.
+
+This is a local candidate, not a hardware-accepted release. Physical sharpness,
+shader/shadow/effect coverage, per-chapter scene entry, end-to-end choice carryover,
+save reload, memory residency and crash freedom require the later authorized Vita
+phase. Restored fidelity increases draw/memory cost; prior FPS measurements do not
+apply. The earlier mapped-heap-corruption writer remains unidentified.
+
+The separate 00-r247-Menu-GPU-TEST mod previously enabled on the device was NOT
+changed. It is not embedded in this VPK and still needs comparison with original
+menu data during later hardware testing. Original game archives and player saves
+were not modified by this local revision. Do not claim the port is perfected.

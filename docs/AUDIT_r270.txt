@@ -1,0 +1,71 @@
+MCSM r270 — bounded FP32 array packing
+2026-10-20
+====================================
+
+Purpose
+Extend the r268/r269 verified uniform-write plan to FP32 vec4 arrays and
+short stages. Keep the readable, centered r269 interface and boot behavior.
+
+Product scope
+Only source/utils/uniform_pack.c and two revision stamps change from r269.
+720x408 / 30 cap, authored materials, audio, animation, GPU allocations,
+ring reservations, buffer binding, submission and retirement remain unchanged.
+No proprietary native function/hook or native dirty flag changes.
+
+Packing rules
+At first use, require F32 / UNIFORM / four components, array size1..512,
+nonzero count and offset/count within both array and current reservation.
+All written scalar ranges must be disjoint and the stage stays <=8192 bytes.
+Verify actual native writes on bounded CPU scratch using three distinct bit
+patterns, including signed zero, infinities, denormals and NaN payloads.
+Each vector differs, exposing array replication/reordering. Verify every byte
+inside the written range and every untouched byte outside it. Scratch <=16KiB.
+Failed allocation, packing disagreement or invalid descriptors stay native.
+
+A verified cached plan stores destination bytes plus the original native
+offset/count. Every direct array call checks the current buffer, parameter,
+offset and count before copying CURRENT input bytes. NEON64/16-byte loops and
+bounded byte tails never copy padding. Source/destination overlap falls back
+to native. Changed sequences preserve completed writes and forward only the
+remaining calls in order. A shortened sequence leaves untouched bytes alone.
+Size/lifecycle changes invalidate plans; cache/spares retain the same256KiB cap.
+
+Performance evidence and limits
+The common separate-vec4 path keeps its original small wrapper and an inline
+stage boundary. Two attempted generalized wrappers regressed ARM instruction
+counts and were rejected. Final production is required to match or improve
+frozen r269 on static, partly changed and fully animated64-register sequences.
+The r267 comparison retains57.40% /61.90% /9.05% routine instruction savings.
+These are actual linked ARM loader counts with modeled native endpoints.
+
+New single-call arrays (4/64/336/1024/2048 scalars) eliminate16/16 generic GXM
+setters after a verified cold draw. Array copy instructions now run in the
+loader and are counted; firmware packer internals are not counted in either
+baseline. Therefore those counts DO NOT prove total array upload speedup.
+There is no physical FPS, GPU timing, graphical-fix or no-crash claim.
+
+Verification
+All103 fresh local source/final-ARM suites pass; two focused C-unit analyses
+pass with no warnings. Results are recorded in release-gate.json, bound to
+exact product inputs and both ELF hashes.
+Array suite covers144 changing stage/helper cases,360 bounded/aligned copy
+cases, five sequence changes, nine source aliases,16 invalid/disagreeing
+layouts, failed allocation, size changes and linked shader lifecycle hooks.
+Full current component suites cover existing ownership, save, startup/input,
+render-buffer/texture/buffer lifetimes, UI readability and packing safety.
+Only changed uniform_pack.c is reanalyzed in both configurations.
+Unchanged r269 UI sources retain their original30 sanitizer runs/four C-unit
+analyses at their original source/ELF identities, authenticated by frozen269.
+Experiment/focused logs are not fresh final acceptance evidence.
+
+Runtime acceptance
+No current Vita, emulator or Drive operation. The unexplained graphical issue
+has not been reproduced or diagnosed. Sustained physical FPS and long-session
+stability remain pending. Release gate stays BLOCKED for full-game acceptance.
+The performance goal remains active, pending current runtime profiling.
+
+Outputs
+_AI_OUTPUTS/Codex/vpk/r270/
+_AI_OUTPUTS/Codex/reviews/r270-uniform-arrays/
+Production and separate diagnostic VPK, ELF, SELF, sourceZIP and checksums.
+Frozen269 is retained for exact before/after device comparisons and rollback.

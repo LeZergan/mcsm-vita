@@ -20,6 +20,10 @@
 #define SOLOADER_AUDIO_GAIN_H
 
 #include <stdint.h>
+#include <string.h>
+#ifdef __ARM_NEON
+#include <arm_neon.h>
+#endif
 
 #ifdef __cplusplus
 extern "C" {
@@ -49,6 +53,47 @@ static inline int16_t audio_apply_gain_i16(int16_t sample, int gain_q8) {
     }
     return (int16_t)value;
 }
+
+/* Source and destination may be identical. VQDMULH computes the signed
+ * product shifted right by 15. Scaling the fractional Q8 gain by 128
+ * gives exactly the scalar >> 8, including for negative samples.
+ * For boosts, add the integral sample back with saturation. */
+static inline void audio_gain_block(int16_t *dst, const int16_t *src,
+                                    unsigned samples, int gain_q8) {
+    if (!samples) return;
+    if (gain_q8 == 256) {
+        if (dst != src) memmove(dst, src, (size_t)samples * sizeof(*dst));
+        return;
+    }
+    unsigned i = 0;
+#ifdef __ARM_NEON
+    if ((unsigned)gain_q8 < 256u) {
+        const int16_t scale = (int16_t)(gain_q8 * 128);
+        for (; samples - i >= 8; i += 8) {
+            int16x8_t v = vld1q_s16(src + i);
+            vst1q_s16(dst + i, vqdmulhq_n_s16(v, scale));
+        }
+    } else if (gain_q8 > 256 && gain_q8 < 512) {
+        const int16_t scale = (int16_t)((gain_q8 - 256) * 128);
+        for (; samples - i >= 8; i += 8) {
+            int16x8_t v = vld1q_s16(src + i);
+            vst1q_s16(dst + i, vqaddq_s16(v, vqdmulhq_n_s16(v, scale)));
+        }
+    } else if (gain_q8 == 512) {
+        for (; samples - i >= 8; i += 8) {
+            int16x8_t v = vld1q_s16(src + i);
+            vst1q_s16(dst + i, vqaddq_s16(v, v));
+        }
+    }
+#endif
+    for (; i < samples; ++i) dst[i] = audio_apply_gain_i16(src[i], gain_q8);
+}
+
+/* Hardware port accessors implemented by the existing Java audio bridge. */
+int audio_open_port(int sample_rate, int channels, int desired_frames);
+int mcsm_audio_port_id(void);
+int mcsm_audio_port_rate(void);
+void audio_close_port(void);
 
 #ifdef __cplusplus
 }

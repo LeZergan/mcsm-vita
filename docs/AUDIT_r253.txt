@@ -1,0 +1,99 @@
+MCSM 1.50 / r253 SELECT boot settings
+2026-10-14
+==================================
+
+User scope: improve the MCSM settings UI, use Minecraft font/colors, make it fast
+and reliable, open only by holding SELECT during boot, and keep native960x544/30.
+No visual-performance controls are exposed. Existing game fidelity/crash/save fixes
+remain. No Vita access/testing or device/mod/settings changes occurred locally.
+Original engines, archives, boot plugins and pinned SDK/vitaGL remain unchanged.
+
+Settings behavior
+-----------------
+SELECT is the sole loader-settings trigger. The launch sample is captured directly
+before the optional16ms watcher starts. Failed watcher creation/start does not lose
+the held launch key. Exactly one early check consumes the request before game data,
+mods and cached language initialization. Cancel/Apply cannot reopen settings while
+SELECT remains held; late loading/render/gameplay checks cannot open the menu.
+There is no automatic first-boot settings prompt or new runtime pause-menu entry.
+
+General contains Game language, Load installed mods and Choose mod folders.
+Mods contains the bounded folder list with scrolling and saved folder switches.
+Native960x544/30 is displayed read-only. D-pad/left stick navigate, L/R switch tabs,
+Cross edits/opens/applies a focused item, Circle cancels the General draft and
+closes settings, and START applies from either tab. Individual folder switches
+save immediately; that behavior is explicitly labeled in the UI.
+Apply now continues the SAME boot instead of exiting, waiting500ms and requiring
+a relaunch. It executes before data/mod preparation and cached native language.
+
+Confirmed reliability fixes
+---------------------------
+1. The prior saved mods_enabled field was never consulted by mcsm_prepare_mods.
+   OFF now skips discovery and clears the generated override descriptor; ON retains
+   native folder selection. Unselected contents are not scanned by this gate.
+2. Runtime save requests intentionally remain pending after IO failure, but reusing
+   that API in the boot UI let failed Apply + Cancel leave edited options queued for
+   a later automatic save. The boot-only Apply transaction now publishes preference
+   state only after a successful durable write. A failed Apply retains the original
+   state and draft; retry or Cancel remains possible. The runtime language-save
+   retry contract is unchanged. The same persistence gate protects the transaction.
+3. Setup close previously freed its4MiB framebuffer allocation after a blank request
+   without checking whether scanout still referenced it. Rejected blank requests or
+   unreadable scanout now retain it. Existing queue-completion retirement reclaims
+   it after the actual game framebuffer replaces both UI buffers.
+4. Display submission failure is reported to the event loop, permitting a paced
+   retry. A failed frame cannot silently become a cached successful UI state.
+5. Initial held actions must release before acting. Empty/128-folder lists, boundary
+   wrap, long/UTF-8 folder titles and failed/idempotent toggles are covered locally.
+
+Font, palette and responsiveness
+-------------------------------
+The CPU renderer uses the pinned OFL Minecraft face by Idrees Hassan:
+https://github.com/IdreesInc/Minecraft-Font
+Upstream identity/hash: third_party/minecraft_font/SOURCE.json.
+tools/bake_boot_font.py verifies that input and bakes224 fixed bitmap glyphs into
+source/utils/boot_font.h. Typeface pixels, proportional advances, lower-case and
+Latin-1 forms are retained. Unsupported Unicode uses a visible fallback without
+changing the actual filename. Font lookup is direct, glyph rows draw contiguous
+runs, and all pixels use integer scaling with hard shadows. No font parse, font
+disk IO, image decode, GL texture or shader allocation occurs in settings.
+The screen uses stone-gray panels, dirt-brown sidebar, grass-green accents and
+block-style switches/beveled action button. Full redraws occur on actual state/input
+changes or failed presentation, not on idle polls. Input changes bypass the added
+16ms sleep before redraw; idle polling and repeat limits stay bounded. No native
+Vita latency or unchanged-game-FPS measurement is claimed.
+The VPK adds only licenses/minecraft-font-OFL.txt beside its existing unchanged
+non-executable payload. No original Minecraft game font/asset is added to the VPK.
+
+Verification
+------------
+Warning-free production and diagnostic builds;44 suite runs (12host and16 linked
+ARM suites in EACH final build). New host suites execute the actual settings C,
+including200 idle polls with one redraw/no save, failed Apply + Cancel, watcher
+failures, held-key release, save continuation, mods/navigation and failed display.
+The actual CPU rasterizer generates960x544 General/Mods/error/empty-list previews;
+buffer slack canaries, long-label clipping, typography/button bounds, end scrolling
+and scanout retention/reclamation are checked. The rendered previews were inspected.
+New final-ELF ARM tests independently cover SELECT-only entry, failed watcher startup,
+no reentry, failed Apply cancellation, actual mods-off routing and both framebuffer
+scanout pointers. OS/controller/filesystem/renderer endpoints are explicitly modeled.
+All64 C units in each build are freshly analyzed; the same five previously reviewed
+ownership/path warnings remain with no new suppression. Supplemental collector/buffer,
+save-fault, audio, texture/mip/subimage, native quality ABI and data-builder tests pass.
+Final ARM reports bind to ELF hashes. Package gates validate CRC/SELF/SFO, original
+payload equality plus the exact new font license, source snapshot and pinned hashes.
+
+Stamp:2026-10-14-r253-SELECT-SETTINGS-1.5; APP_VER01.50.
+Evidence:_AI_OUTPUTS/Codex/reviews/r253-select-settings/.
+Frozen artifacts:_AI_OUTPUTS/Codex/vpk/r253/.
+Finished local destination:D:\Мой диск\MCSM VITA.
+
+Limits
+------
+Native960x544/30 is fixed, not a promise that every scene reaches30fps. No further
+game graphics tuning is introduced. r250 authored-detail/full-size texture policy
+and r251/r252 crash/save guards remain. The previously installed Menu GPU test mod
+is untouched/outside the VPK. Hardware settings entry, real scanout/input/storage,
+chapter visuals/crashes, choice reload/carryover and OOM recovery remain deferred.
+Whole-scene recovery after an empty failed job and the old memory-corruption writer
+remain unproved. This is a validated local candidate, not hardware release acceptance.

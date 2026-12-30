@@ -1,0 +1,39 @@
+r349 (2026-12-23): work the game thread did for every character in every frame. No Vita used.
+
+WHERE IT CAME FROM
+- The r348 recording of the EnderCon market (mods off, game thread 34.6 ms): notes of use 1.25 ms, shadow
+  boxes 1.32 ms, copying bone tables about 0.64 ms.
+- ESTIMATE from those shares: about 3 ms less on the game thread. NOT MEASURED on a Vita. Part of the
+  bone-table time moves to the skinning threads, it does not vanish.
+
+CHANGED (source/utils/crowd_perf.c)
+- Notes of use. Every buffer drawn got the frame number written into it. The only reader is
+  T3RenderResource::DeletePendingFromRenderThread, which destroys a buffer that was given up once the last
+  frame that used it is done. Now one number holds the newest frame anything was used in, and a buffer gets it
+  when it is given up (_QueueForDestruction). That is never before its own last use. A buffer may stay a frame
+  or two longer than before.
+- Shadow boxes. The box around a posed character is only read by the shadow code
+  (GetWorldBoundingBoxCorners). After 120 frames in which nobody asked, it is no longer made. When the shadow
+  code asks again, that model is updated in full on the spot, so the answer is the same.
+- Bone tables. The copy loop in DoSoftwareSkinning (64 bytes for each bone of each mesh) is left to the thread
+  that skins the mesh. Built at once as before: meshes with vertex animation (they need the table right away)
+  and with the skinning threads switched off.
+- Characters can share a skeleton, and it can be posed again while the frame is being drawn. Before that, all
+  tables that still need the old pose are finished. The pose helpers do not start while tables are waiting.
+- Diagnostics build: folder ux0:data/mcsm/tune/lazy_<n> leaves parts out: 1 notes, 2 boxes, 4 bone tables
+  (add them up; 7 = as r348).
+
+CHECKED IN THE BINARY
+- One AsyncExecute call in DoSoftwareSkinning, always reached; the direct path before it only with vertex
+  animation. The note made while binding (0xb235b4) is for a permanent buffer.
+
+TESTS
+- New: arm_lazy_work_revision.py, the engine's own code beside ours. Bone tables byte for byte, with poses
+  that change in between; 203 buffers given up; 240 shadow questions after pauses. With the guard taken out,
+  or the frame number lost, it fails, as it should. Also run with every patch installed.
+- offline_crowd: the bone table must be there before the first vertex, with real threads.
+
+RESULT
+- 204/204 on both builds, 0 warnings, package check passes.
+- releases/local-2.0/MCSM-2.0.vpk sha256 2fe1f9c4184f13564cf28045bec1727d94fb01e9a8ae9ff613981ed06b6fcaf5
+- r348 kept in releases/local-2.0-r348. Tester kit not changed: still r325.

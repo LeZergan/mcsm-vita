@@ -1,0 +1,232 @@
+r279 — rebindable controls, earned-trophy ledger, logging in the shipped build
+       (builds on the r278 render policy and settings work), 2026-11-01
+
+Settings policy
+SELECT at boot is the ONLY settings surface, and it offers exactly two things:
+game language and mods. There is no settings file. An earlier draft of this
+revision read ux0:data/mcsm/graphics.txt, and a later one put a Graphics
+section in the menu; both were withdrawn on request. The render policy is
+therefore fixed in source/utils/config.c, and arm_fidelity_revision asserts
+both that policy and that config.c contains no fopen and no "graphics.txt" --
+so a settings file cannot reappear as a second, undocumented surface.
+
+Change 1: cast shadows off
+The shadow pass renders scene geometry a SECOND time and costs CPU in
+Scene::PrepareToRenderShadows -- device-measured as a large share of the
+488k-vert frames that sat at ~20fps. Its lever is the safest one the loader
+owns: LightInstance::IsShadowLight @0x89533c is a leaf predicate
+(cmp/cmp/mov/mov/bx, no calls) and IsContributingShadowLight calls it, so both
+become a constant 0 with no live-code rewriting, no SO_CONTINUE and no float
+argument. Objects lose cast shadows. Toon outlines are KEPT: they are the art
+style, and the outline lever costs a per-mesh hook.
+
+Change 2: switch the expensive post passes off, without a shader recompile
+The engine gates its optional render features on the GL_RENDERER string:
+RenderDevice::SetGPUType @0xaaacb8 maps it through a 22-entry table @0xfe5bf0
+to a RenderGPUType, and RenderConfiguration::Initialize @0xaa9968 ladders on
+the result -- type <= 9 enables none, 10..14 adds normalmap, 15..18 adds glow
+and (with one device cap bit) dof, > 18 adds shadows and shadowshq. We report
+"PowerVR SGX 543MP" = type 15, so a 222MHz GPU sat in the second-highest
+bracket the engine knows. The table was decoded programmatically: SGX 544MP=16,
+543MP=15, 544=13, 543=12, 542=8, 541=7, 540=6, Adreno 330=17, Adreno 30=11,
+Adreno 320=10, Adreno 305=4, Adreno 2=3, Mali-400=5, Tegra 3=2, GC1000=1,
+NVIDIA X1=19. Order matters: the match is strstr, and "PowerVR SGX 543MP"
+precedes "PowerVR SGX 543".
+
+An earlier draft reported a weaker part to drop into the low bracket. That was
+withdrawn: it also turns NORMALMAP off, which changes the shader permutations
+the engine asks for, so the baked extras/shadercache/programs.bin stops
+matching and those programs recompile during the first session. The GPU
+identity is therefore left exactly as it was.
+
+What actually costs frame time in that bracket is not normalmap but glow --
+T3PostEffectUtil::DrawGlow, a four-level full-screen blur chain -- and dof.
+Those are post passes with their own shaders, so switching them off asks the
+engine for FEWER programs and never for a new one: nothing recompiles.
+
+RenderConfiguration::SetFeatureEnabled @0xaa9e9c is the engine's own switch for
+exactly this. It sets a bit in the force-off mask at singleton+8, which
+TestFeature @0xaa9ef8 reads as (~forced_off) & enabled[quality], then tail-calls
+Scene::SetRenderDirtyAll. One call each at startup for dof, glow and motionblur;
+nothing per frame, no hot-path hook, no poking engine fields by offset, and it
+returns harmlessly while the singleton is still null.
+
+The indices are not guessed. GetFeatureByName compares the Symbols at
+singleton+16, +24, +32 ... and returns 0, 1, 2 ... (confirmed from its own
+return constants), and Initialize builds those Symbols from string literals in
+this order: 0 normalmap, 1 shadows, 2 shadowshq, 3 dof, 4 glow, 5 motionblur,
+6 brush, 7 lowresalpha, 8 lineardepth, 9 shadowlineardepth,
+10 particlelineardepth.
+
+Initialize is called once, from startup, on one thread -- the only situation
+where SO_CONTINUE is safe. Both functions are pinned by address and instruction
+fingerprint; on any mismatch nothing is hooked and the engine keeps its own
+configuration.
+
+Change 3: the settings touch hit-test lands on the control that was drawn
+The General page treated its whole 120..252 card as ONE left/right band split
+at x=592, so a tap on the "Game language" heading -- or on any blank pixel
+beside it -- changed the language, and the direction depended on which half of
+the card was hit. The row geometry now lives in setup_screen.h, shared by the
+drawing code and the hit-test, and a tap is only a change when it lands on the
+left arrow, the right arrow, or the value box between them. Anything else
+selects the row. The sidebar tab bands are derived from the same constants
+instead of being open-coded (they were correct; they are now provably so).
+
+The page also says what the setting does ("Changes spoken dialogue and
+subtitles.") instead of leaving a mostly empty card, and the heading sits above
+its control rather than being a tap target.
+
+In-game touch: no defect found, and nothing changed. The path was traced end to
+end -- poll_touch scales the 1920x1088 panel to 960x544, rs_map_px_x/y scale
+that to the render-scale size, and force_native_render_dimensions sets the
+engine's own width/height to that SAME render-scale size, so the pixel
+coordinates and the engine's hit-testing space agree; normalized finger
+coordinates are resolution-independent. The engine-direct delivery path is
+deliberate and documented. Changing a verified path on a guess is how this
+project has regressed input before, so this needs a concrete symptom or a
+device log first.
+
+Change 4: a durable save closes the game
+Settings are read during startup, and some of them -- the mod set above all --
+are consumed by work that has already begun by the time the menu closes. Rather
+than reason about which can still be applied safely part-way through a startup,
+anything durable now ends the process after a short confirmation page, and the
+next launch reads one consistent record from the first line of main(). Nothing
+is lost: the record is committed and read back before the exit.
+
+Only a DURABLE write triggers it. "Discard & play" changes nothing and
+continues into the game, and so does opening the menu and backing out of it. A
+failed or unverifiable save keeps the menu open, exactly as before. Mod folder
+switches are durable the moment they are toggled, so they count even if Save is
+never pressed, and the Mods status line says so. The General button is now
+"Save & close" and both page hints say that saving closes the game, so the exit
+is expected rather than looking like a crash.
+
+A FIRST run is exempt, so the one-time setup screen appears on the launch that
+builds the data rather than after an apparent crash on the next one. Nothing
+has been consumed at that point, so a first-run save applies by carrying on.
+Both gates cover it, and they caught a real bug in the first version of this
+change: settings_saved_exit() returns on a first run, and the code fell through
+from a SUCCESSFUL save into the failure status -- telling the user the save had
+failed and leaving the menu open forever.
+
+Change 5: the platinum could never unlock
+The engine fires AchievementManager_Unlock once, at the story beat that earns
+it, and never again. If sceNpTrophy refuses that unlock -- set not registered
+yet, NoTrpDrm absent on that boot, context dropped after a suspend -- the
+achievement is lost for good, because nothing re-sends it. The device log of
+2026-08-06 records a whole session where every unlock returned 0x80551612.
+Finish the game with one such boot in the middle and the system is permanently
+short a trophy, and Sony awards the platinum only when every other trophy is
+held: unreachable. The loader kept no record of what the game had awarded, only
+two marker files describing registration state.
+
+trophy_earned_<commid>.bin is that record: magic, version, a 128-bit map and a
+CRC, beside the existing markers and keyed the same way. The worker writes an
+id down BEFORE attempting the unlock -- doing it on success would fail to
+record exactly the ids that need re-pushing. trophy_reconcile() then re-sends
+everything the system does not hold, at boot and again the moment a
+registration succeeds. The system's own bitmap is folded into the ledger on
+load, so it is a superset by construction and nothing is re-sent needlessly.
+Trophy 0 is never pushed: the system awards the platinum itself.
+
+Ruled out, not fixed: music cutting out mid-session is NOT the asset fd cache
+evicting the stream. The trim closes raw_fd but keeps the slot and reopens
+lazily, every read is a pread with an absolute offset so there is no cursor to
+lose, and entries with busy != 0 are skipped. That hypothesis is dead; the
+symptom needs a diagnostic log.
+
+Change 6: every control is rebindable
+A binding is just which Android key code a physical control sends, because the
+key code is all the engine ever sees. Sixteen sources cover everything the Vita
+offers that is not an analog stick: four face buttons, both shoulders, START,
+SELECT, the four d-pad directions and the four rear-touch quadrants. Each maps
+to one of seventeen actions, including "Not used".
+
+They live in their own checksummed file, assets/runtime/controls.bin, not in
+the boot preference record -- that record packs its fields into a single atomic
+word and sixteen five-bit values do not belong there. Read once from
+soloader_init_all before any worker, so the input poll only ever does array
+reads. A save is published only after it reads back byte-identical, exactly as
+the preference record does, and the settings screen closes the game afterwards
+-- which also means a binding can never change under a running engine.
+
+Three delivery routes had to follow the binding rather than a fixed table:
+  - Pad buttons: the old ButtonMapping table became a source->pad-bit table and
+    the action is looked up per edge.
+  - Shoulders: controls_shoulder_level_sync keeps its per-side latch (it exists
+    to recover an edge missed across a suspend) but now takes the key codes. A
+    negative code means that side is unbound or is an axis, and the latch
+    stands down for it.
+  - L2/R2: these reach the engine as SDL trigger AXES, not key edges. Any
+    source bound to them contributes a level instead of an edge, the levels are
+    collected from the rear quadrants and the shoulders, and poll_pad publishes
+    them once per poll -- after every contributor, since poll_touch_back runs
+    first inside the same controls_poll.
+
+The page is a scrolling list in the new Controls tab, with a reset row,
+Save & close and Discard. Covered by the render gate (two goldens, and the list
+must stay inside its card) and by the behaviour gate (rebind, reset, commit on
+save, and a refused save that must NOT close the game).
+
+Change 7: the shipped build can produce a log
+Logging was already the right shape and this revision only had to use it: the
+l_info/l_warn family is compiled into every build and gated at RUNTIME on
+mcsm_logging_enabled(), which latches on whether ux0:data/mcsm/logging/ exists.
+The heavy instrumentation behind DEBUG_SOLOADER is gated the same way --
+mcsm_perf_begin returns 0 after one relaxed atomic load when the reporter never
+started, and the hot-path diagnostic counters are plain non-atomic increments.
+So the telemetry build costs essentially nothing with the folder absent, and
+the release VPK is now built from it. Create the folder to get loader.log and
+performance.log; delete it to turn them off. The perf log header said r277 and
+now reports the real revision, because a log that misidentifies its own build
+has caused a wrong diagnosis here before.
+
+Load time: measured plan, nothing shipped
+The large mechanical wins are already in the tree and were re-checked rather
+than redone: a 16-window 64KiB sequential read-ahead cache over the mounted
+packs (pack_read_cache.c), libdeflate with four independent contexts replacing
+the engine's miniz raw-DEFLATE (asset_decompress.c), batched job-pool semaphore
+posts and pooled job allocations (job_dispatch.c), a baked shader program cache
+in the VPK, and the earlier pread syscall reduction.
+
+One structural cost remains and is worth the next pass. Every packed-asset
+access pays a DOOMED card syscall first: mcsm_data_stat and mcsm_data_fopen
+call stat()/fopen() on the real path, and only on ENOENT consult the in-memory
+asset index (game_data.c:863, :888). That ordering is deliberate -- a loose file
+must override its packed copy, which is how mods and chapter imports work -- so
+it cannot simply be reversed. The fix is a boot-time snapshot, taken at mount
+beside the existing loose-file walk, of the loose regular files actually present
+under assets/, excluding assets/runtime/ (the only subtree written during a
+session). A binary search over that set then answers "is there a loose
+override?" with no syscall, and the card is touched only when the answer is yes.
+Any enumeration failure, or exceeding the entry cap, must disable the
+optimisation and keep today's behaviour. It needs a host gate proving loose
+precedence survives, and a device run to show the win, before it ships: this is
+the asset resolution critical path.
+
+Verification
+Fresh production and diagnostic builds, zero warnings in BOTH -- the logging
+build is compiled separately on purpose, because "0 warnings" has previously
+been true only for the production one. The full local suite passes for r278.
+arm_fidelity_revision caught both default changes on its first run, which is
+what it is for: it calls mcsm_cfg() on the linked ARM ELF and pins the first
+twelve policy fields. Its expected tuple was updated to the r278 values rather
+than relaxed, and it now also asserts that config.c reads no settings file.
+
+Limits
+No device ran this build. The frame-rate effect of both default changes is
+UNMEASURED: each is argued from the shipped binary's own code, not from a frame
+time. Nothing recompiles shaders: the GPU identity is unchanged and the three
+disabled features only remove post passes, so the baked program cache keeps
+matching. No device log was available this session. The settings touch fix and the
+new General layout have not been seen on a panel. Everything the earlier audits
+list as unproved -- physical crashes, sustained FPS, all chapters, save and
+suspend acceptance -- remains unproved.
+
+Outputs
+Production VPK: build_local/MCSM-1.50.vpk
+Diagnostic ELF: build_diagnostics_r278/so_loader
+Audit: _AI_OUTPUTS/Codex/reviews/r278-perf-graphics
+Full local suite: tools/tests/run_local_r276.py r278 <audit-directory>

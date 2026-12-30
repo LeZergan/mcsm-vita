@@ -47,6 +47,11 @@ uint64_t current_timestamp_ms();
  */
 bool file_copy(const char * path, const char * destination);
 
+/* Serialize deterministic .new/.old transactions across native save commits and
+ * loader mirrors. Release before invoking a mirror that starts another save. */
+void mcsm_save_transaction_lock(void);
+void mcsm_save_transaction_unlock(void);
+
 /**
  * Check whether a file exists.
  *
@@ -70,14 +75,57 @@ bool file_exists(const char * path);
 long long file_size(const char * path);
 
 /**
- * Open a user tunable from the canonical ux0:data/mcsm/settings/ directory.
+ * Open a user tunable, preferring ux0:data/mcsm/settings/ and falling back to the
+ * data root ux0:data/mcsm/.
  *
- * @param basename Bare file name inside ux0:data/mcsm/settings/.
+ * ★ THE FALLBACK IS NOT OPTIONAL. It was removed once on the reasoning that "two
+ * locations create invisible precedence", and the result was the exact opposite of
+ * what that was meant to prevent: a player who dropped graphics.txt in
+ * ux0:data/mcsm/ -- the folder every other instruction in this project calls "the
+ * data folder", and where all the pre-consolidation tunables used to live -- got a
+ * file that was never opened, no warning, and a game that ignored every setting.
+ * Precedence is settings/ first, root second, and mcsm_setting_source() reports
+ * which one actually answered so it can be read out of the log.
+ *
+ * @param basename Bare file name (graphics.txt / game.txt).
  * @param mode     fopen mode (these tunables are read-only in practice).
  *
- * @return open FILE*, or NULL when the settings/ file does not exist.
+ * @return open FILE*, or NULL when neither location has the file.
  */
 FILE * mcsm_open_setting(const char * basename, const char * mode);
+
+/**
+ * Build the `slot`-th candidate path for a settings file, in search order:
+ * 0 = ux0:data/mcsm/settings/<basename>, 1 = ux0:data/mcsm/<basename>.
+ *
+ * This is the ONLY definition of where settings live. Callers that cannot use
+ * mcsm_open_setting() (config.c mcsm_flag_raw uses sceIoOpen so it can run before the
+ * logger exists) loop over it rather than rebuilding the paths, because the two
+ * hand-written copies of this rule had already drifted apart once.
+ *
+ * @return 1 if `slot` names a candidate and `out` was filled, 0 once past the last one.
+ */
+int mcsm_setting_path(const char * basename, int slot, char * out, size_t out_sz);
+
+/**
+ * Full path of the file mcsm_open_setting() most recently opened, or "" if the last
+ * lookup found nothing. Purely for logging.
+ *
+ * ☠ Valid only until the next mcsm_open_setting() call — copy it if you need it later.
+ */
+const char * mcsm_setting_source(void);
+
+/**
+ * Create ux0:data/mcsm/settings/{graphics.txt,game.txt} with documented, commented
+ * defaults when neither settings/ nor the data root already has them.
+ *
+ * A player cannot edit a settings file that does not exist, and an install produced
+ * by anything other than the data-builder has none -- which reads from the outside as
+ * "the txt settings do nothing", indistinguishable from a parser that ignores them.
+ * Writing them once, at boot, means the knobs are always discoverable. Existing files
+ * are NEVER touched.
+ */
+void mcsm_write_default_settings(void);
 
 /*
  * Clock + governor bounds, DERIVED FROM graphics.txt. Not a file of its own.

@@ -17,6 +17,8 @@
 #include "utils/utils.h"
 #include "utils/audio_gain.h"
 #include "utils/config.h"
+#include "utils/boot_settings.h"
+#include "utils/display_layout.h"
 #include "reimpl/controls.h"
 
 enum mcsm_method_ids {
@@ -101,21 +103,10 @@ enum mcsm_method_ids {
     MID_GET_GENERIC_TEXT_DIALOG_VALUE = 1069,
 };
 
-/* Battery/perf default (2026-07-20): 720x408 = ~3/4 of native 960x544 (aspect
- * ~16:9). Stepped DOWN one notch from the previous 800x452 readability default:
- * the engine is FRAGMENT-BOUND, so this ~19%-fewer-pixels drop cuts GPU fill and
- * power in every scene (better battery + more 30fps headroom so the ARM-clock
- * governor can downclock further) while staying WELL above the old unreadable
- * 480x272 potato — text/UI at 720 wide is only ~10% smaller than at 800 and
- * still comfortably legible. The engine sizes its intermediate render targets
- * from this at boot, so it drives text/UI sharpness. Tunable via graphics.txt (resolution):
- * 960x544 = native (sharpest, heaviest), 800x452 = the old sharper default,
- * 640x360 = lighter still, 480x272 = max fps. Height kept EVEN (408) — GXM render
- * targets want even dims, and that is now the ONLY thing the fb_override sanitizer
- * enforces, so this compile-time default really is what a graphics.txt `resolution`
- * of "720x408" produces. (It was not: the sanitizer used to snap it to 720x404.) */
-#define MCSM_DEFAULT_RENDER_W 720
-#define MCSM_DEFAULT_RENDER_H 408
+/* 720x408 is exactly three quarters of both native display dimensions.
+ * JNI metrics, SDL input and the screen FBO share this fixed policy. */
+#define MCSM_DEFAULT_RENDER_W MCSM_RENDER_WIDTH
+#define MCSM_DEFAULT_RENDER_H MCSM_RENDER_HEIGHT
 
 static int g_fb_width = MCSM_DEFAULT_RENDER_W;
 static int g_fb_height = MCSM_DEFAULT_RENDER_H;
@@ -164,27 +155,7 @@ static void ensure_runtime_fields(void) {
     sync_runtime_field_objects();
 }
 
-/* Force an EVEN height, and nothing else.
- *
- * ☠ This used to also snap any height within 4 of a 16:9 height to exactly 16:9
- * whenever width <= 720, and that quietly rewrote FOUR OF THE FIVE PROFILES:
- *     default/auto 720x408 -> 720x404      performance 576x326 -> 576x324
- *     battery      480x272 -> 480x270
- * so the resolutions documented in graphics.txt were never the ones rendered.
- *
- * It was also correcting toward the WRONG aspect. This panel is 960x544, which is
- * 1.7647 -- not 16:9 (1.7778). Snapping to 16:9 therefore introduced a 0.7-1.0%
- * vertical stretch on the upscale in every profile it touched, i.e. the "cleanup"
- * was the only thing making the picture geometrically wrong.
- *
- * It did the most damage to `battery`, whose entire stated reason for 480x272 is
- * that it is EXACTLY half of 960x544 and so upscales by clean pixel doubling with
- * no resampling. 480x270 is half of nothing and resamples.
- *
- * Even dimensions are the real GXM constraint, and every profile height (544, 408,
- * 326, 272) is already even -- so with the 16:9 snap gone nothing is rewritten,
- * each profile renders exactly what it advertises, and a hand-typed odd height is
- * still corrected. */
+/* Keep even render-target dimensions without silently changing aspect ratio. */
 static void sanitize_framebuffer_override(int *w, int *h, int *sanitized) {
     if (!w || !h || !sanitized || *w <= 0 || *h <= 0) return;
 
@@ -209,9 +180,9 @@ static void ensure_framebuffer_override_loaded(void) {
         g_fb_width = w;
         g_fb_height = h;
         if (sanitized) {
-            l_info("Render-scale: %dx%d (from graphics.txt, requested=%dx%d sanitized)", w, h, requested_w, requested_h);
+            l_info("Render-scale: %dx%d (requested=%dx%d sanitized)", w, h, requested_w, requested_h);
         } else {
-            l_info("Render-scale: %dx%d (from graphics.txt)", w, h);
+            l_info("Render-scale: %dx%d (fixed render policy)", w, h);
         }
     } else {
         l_info("Render-scale: %dx%d (engine default)", g_fb_width, g_fb_height);
@@ -238,7 +209,9 @@ static int clamp_audio_frames(int frames) {
     return frames;
 }
 
-#define AUDIO_GAIN_Q8_DEFAULT 320 /* 1.25x. Vita hardware volume is already 0 dB. */
+/* The master-gain DEFAULT lives in config.c (McsmGame.audio_gain, percent).
+ * AUDIO_GAIN_Q8_DEFAULT used to be here and was dead code -- audio_gain_q8() has always
+ * read the config value -- so it was removed rather than left to disagree with it. */
 
 /* Non-static: the FMOD output plugin applies the same master gain, so the
  * audio_gain.txt lever keeps working now that the OpenSL path is gone.
@@ -287,6 +260,11 @@ static int audio_ensure_scratch(int samples) {
 /* Exposed so the FMOD output plugin can hand the port to sceAudioOutOutput from
  * its own drain thread; the port itself stays owned by this file. */
 int mcsm_audio_port_id(void) { return g_audio_port; }
+/* The rate the port ACTUALLY opened at, which is not always the rate that was
+ * requested -- audio_open_port() falls back on failure. A caller that mixes at the
+ * requested rate while the hardware runs at another plays everything at the wrong
+ * pitch and speed, so the fallback has to be observable. */
+int mcsm_audio_port_rate(void) { return g_audio_port_rate; }
 
 int audio_open_port(int sample_rate, int channels, int desired_frames) {
     const int rate = clamp_audio_rate(sample_rate);
@@ -305,7 +283,16 @@ int audio_open_port(int sample_rate, int channels, int desired_frames) {
         port = sceAudioOutOpenPort(SCE_AUDIO_OUT_PORT_TYPE_BGM, frames, actual_rate, mode);
     }
     if (port < 0) {
-        l_warn("AUDIO BGM port failed rate=%d frames=%d ch=%d rc=0x%08X; retrying MAIN.", actual_rate, frames, out_channels, (unsigned)port);
+        /* ☠ THE MAIN PORT IS 48000-ONLY. vitasdk's audioout.h states it outright for
+         * SCE_AUDIO_OUT_PORT_TYPE_MAIN: "freq must be set to 48000 Hz". (BGM and VOICE
+         * carry no such restriction, which is why the BGM attempts above may use any of
+         * the nine supported rates.) This fallback used to pass `actual_rate` straight
+         * through, so a BGM failure at 44100 opened MAIN at 44100 -- out of spec, and
+         * the kind of thing that produces pitched, garbled output rather than an honest
+         * error. Force the documented rate. */
+        l_warn("AUDIO BGM port failed rate=%d frames=%d ch=%d rc=0x%08X; retrying MAIN at "
+               "48000 (MAIN accepts no other rate).", actual_rate, frames, out_channels, (unsigned)port);
+        actual_rate = 48000;
         port = sceAudioOutOpenPort(SCE_AUDIO_OUT_PORT_TYPE_MAIN, frames, actual_rate, mode);
     }
     if (port < 0) { l_error("AUDIO open failed rate=%d frames=%d ch=%d rc=0x%08X.", actual_rate, frames, out_channels, (unsigned)port); return frames; }
@@ -355,13 +342,7 @@ void audio_output_i16_frames(const int16_t *samples, int frames, int channels) {
         const int gain_q8 = audio_gain_q8();
         if (chunk_frames != g_audio_port_frames || gain_q8 != 256) {
             if (!audio_ensure_scratch(full_samples)) { audio_write_sleep_us(chunk_frames * channels * 2); return; }
-            if (gain_q8 == 256) {
-                memcpy(g_audio_scratch, out, (size_t)samples_per_chunk * sizeof(int16_t));
-            } else {
-                for (int i = 0; i < samples_per_chunk; ++i) {
-                    g_audio_scratch[i] = audio_apply_gain_i16(out[i], gain_q8);
-                }
-            }
+            audio_gain_block(g_audio_scratch, out, (unsigned)samples_per_chunk, gain_q8);
             memset(g_audio_scratch + samples_per_chunk, 0, (size_t)(full_samples - samples_per_chunk) * sizeof(int16_t));
             out = g_audio_scratch;
         }
@@ -472,18 +453,13 @@ static void UpdatePurchases(jmethodID id, va_list args) {
 
 static jboolean IsNetworkAvailable(jmethodID id, va_list args) {
     (void)id; (void)args;
-    /* CROWD-CHOICE STATS (2026-07-22): the end-of-episode "how your choices
-     * compare" screen shows "you are offline" when this returns false, even though
-     * the crowd data is shipped as a pre-baked choice.prop and served via the
-     * <User>->Temp redirect. Report "available" ONCE A SCENE IS LIVE so that flow
-     * runs and reads the local stats; stay false during pure boot (pre-scene) so
-     * the DLC verification sequence is unchanged. The Lua internet/license checks
-     * stay false regardless, so the documented DLC boot-loop can't trigger. */
-    jboolean avail = launch_state_scene_active() ? JNI_TRUE : JNI_FALSE;
+    /* Match both Lua connectivity gates. A rendered title screen is still boot;
+     * only the script handoff enables the later locally served crowd stats. */
+    jboolean avail = launch_state_local_content_ready() ? JNI_TRUE : JNI_FALSE;
 #ifdef DEBUG_SOLOADER
     static unsigned log_count = 0;
     if (log_count < 16U) {
-        l_info("DLC isNetworkAvailable -> %s", avail ? "true (scene live: crowd-stats path)"
+        l_info("DLC isNetworkAvailable -> %s", avail ? "true (boot complete: local stats)"
                                                      : "false (boot / offline)");
         log_count++;
     }
@@ -632,6 +608,7 @@ extern void        mcsm_ime_begin_vkbd(const char *title, const char *initial);
 static int s_text_dialog_open = 0;
 extern int         mcsm_vkbd_finished(void);
 extern const char *mcsm_vkbd_result(int *cancelled);
+extern void        mcsm_vkbd_reset(void);
 
 static jboolean OpenGenericTextDialog(jmethodID id, va_list args) {
     (void)id;
@@ -676,7 +653,10 @@ static jboolean GetGenericTextDialogCancelled(jmethodID id, va_list args) {
      * getGenericTextDialogFinished poll (before any new open) would answer TRUE
      * immediately and hand back the previous dialog's text. A rename to a stale name,
      * with nothing logged. */
-    if (cancelled) s_text_dialog_open = 0;
+    if (cancelled) {
+        s_text_dialog_open = 0;
+        mcsm_vkbd_reset();
+    }
     return cancelled ? JNI_TRUE : JNI_FALSE;
 }
 
@@ -691,7 +671,9 @@ static jobject GetGenericTextDialogValue(jmethodID id, va_list args) {
     const char *s = mcsm_vkbd_result(&cancelled);
     l_info("KEYBOARD: getGenericTextDialogValue -> \"%s\" (cancelled=%d)", s ? s : "", cancelled);
     s_text_dialog_open = 0;   /* consumed; the next rename must open again */
-    return ret_string(s ? s : "");
+    jobject result = ret_string(s ? s : "");
+    mcsm_vkbd_reset();
+    return result;
 }
 
 static jboolean HasFeature(jmethodID id, va_list args) {
@@ -746,26 +728,9 @@ static jobject GetAssetManager(jmethodID id, va_list args) { (void)id; (void)arg
 static jobject FmodAudioDeviceInit(jmethodID id, va_list args) { (void)id; (void)args; return ret_string("fmod_audio_device"); }
 static jobject GetLocale(jmethodID id, va_list args) {
     (void)id; (void)args;
-    /* Language toggle: settings/language.txt holds a locale the engine maps to one
-     * of the shipped packs, e.g. en_US, fr_FR, de_DE, ru_RU, zh_CN, es_ES, pt_BR.
-     * Absent/empty -> English. Read once, cached. */
-    static char loc[16] = "";
+    /* Stable locale strings follow the current selection without filesystem IO. */
     static int logged = 0;
-    if (!loc[0]) {
-        const char *code = mcsm_game()->language;
-        static const struct { const char *code; const char *locale; } locales[] = {
-            { "en", "en_US" }, { "ru", "ru_RU" }, { "fr", "fr_FR" },
-            { "de", "de_DE" }, { "es", "es_ES" }, { "pt", "pt_BR" },
-            { "zh", "zh_CN" },
-        };
-        for (unsigned i = 0; i < sizeof(locales) / sizeof(locales[0]); ++i) {
-            if (strncmp(code, locales[i].code, 2) == 0) {
-                strcpy(loc, locales[i].locale);
-                break;
-            }
-        }
-        if (!loc[0]) strcpy(loc, "en_US");
-    }
+    const char *loc=mcsm_language_locale();
     if (!logged) { logged = 1; l_info("LANG: getLocale -> \"%s\"", loc); }
     return ret_string(loc);
 }

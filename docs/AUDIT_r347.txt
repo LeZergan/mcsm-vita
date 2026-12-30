@@ -1,0 +1,35 @@
+r347 (2026-12-23): the script engine's garbage collector does less, not only waits less. No Vita used,
+nothing measured on one.
+
+WHY
+- r345 fetched the next objects ahead, but looked at every object twice to do so (once to fetch, once in
+  the engine): 55% more instructions, and up to 110000 fetches in a burst. A processor that drops
+  fetches when four are under way would have lost a third of the gain.
+
+CHANGED (source/utils/script_gc.c)
+- Compiled functions and plain tables, nearly all there is to go through, are now marked here in one pass
+  that fetches six entries ahead, evenly spaced. Strings are marked directly, without a call. Threads,
+  closures, weak tables and tables with a table of their own are still done by the engine.
+- The sweep gives living objects their new mark itself. Dead objects and threads go to the engine, one
+  at a time; the other kind of collector is left to the engine altogether.
+- Model, one full collection, three speeds of the memory (time less than the engine's own):
+    a fetch waits when four are under way    29, 38, 41%    (r345: 24, 36, 43%)
+    it is dropped when four are under way    28, 35, 39%    (r345: 15, 26, 32%)
+    it is dropped when two are under way     21, 26, 29%    (r345:  7, 17, 22%)
+  So the gain hangs much less on how the processor treats fetches. Real numbers only from a Vita. It
+  concerns pauses at scene changes, not the frame rate.
+- Same switch in the diagnostics build: ux0:data/mcsm/tune/gcahead_0. The function that marks one object
+  is now checked byte for byte as well before anything is put in.
+
+TESTS
+- arm_script_gc_revision.py got scripts with functions of every size (0 to 23 outer variables, inner
+  functions, variables; long strings) and tables with entries whose value is gone: the first version of
+  the test never reached them. 89 steps, the whole 5 MB heap the same byte for byte after each.
+- Which instructions the test runs was counted. Not reached: a name or constant that is no string, an
+  inner function that is one (neither exists in a compiled script), and places that only guard.
+- Each of the 43 writes and calls in the marking code the test reaches was taken out, one at a time: 42 are
+  refused, with the last one (step to the next object) the clean-up never ends.
+- The trial of r346 (engine functions side by side) is in this diagnostics build too, off as before.
+
+FOR THE NEXT SESSION ON A VITA
+- As in AUDIT_r345.txt and AUDIT_r346.txt, with this build.

@@ -1,0 +1,80 @@
+MCSM 1.50 / r260 runtime settings and texture retirement guards
+2026-10-14
+============================================================
+
+This local pass repairs six reproduced frozen-r259 texture/retirement failures
+and replaces the preload settings popup with a render-owner runtime menu.
+Native 960x544/30 and authored fidelity remain. Original engine, assets, saves,
+plugins and pinned VitaGL SDK archive are unchanged. Earlier frozen revisions
+remain immutable. No Vita/device access, testing or transfer occurred.
+
+Confirmed failures and fixes
+----------------------------
+Frozen-r259 linked ARM reproduces: zero-count glGenTextures writes an output and
+claims a slot; full texture pool leaves an invalid output without an error;
+invalid active texture unit writes outside the unit array; invalid bound texture
+name faults on parameter access; data+palette deletion at a full pixel-retirement
+bucket overwrites the next bucket; framebuffer deletion overflows a full target
+bucket. These modeled native-driver reproductions do not identify the earlier
+chapter-load corruption writer or prove the engine issued invalid requests.
+
+Texture wrappers validate active/client units, binding/name bounds, deleted
+names, bound parameter access and batch-generation capacity. Zero-count
+generation is a no-op; failed generation publishes zero outputs without claiming
+partial slots. Valid calls still use the pinned native constructors and storage.
+
+Texture deletion preflights the whole batch and accounts for data, palette and
+affected framebuffer retirement. Full pixel/target queues return OUT_OF_MEMORY
+and retain objects for retry. Framebuffer attachment/deletion paths reserve
+capacity before native retirement. Saturated renderbuffer deletion hides the
+public name, retains planes and slot, and retries through the existing collector.
+The four-bucket native collection horizon is unchanged; no GPU fence or early
+free was introduced. New wrappers reset stale empty-storage metadata on reused
+texture names. Existing framebuffer depth ownership remains intact.
+
+Runtime settings
+----------------
+Startup settings checks no longer display a popup or spawn a button-watcher.
+After game rendering begins, release SELECT then press it to open settings.
+Pending/active settings capture game input. The GL owner drains display callbacks
+before allocating CPU UI scanout. IME/trophy conflicts prevent entry. Allocation
+or queue-drain failure leaves the game running. Existing live-scanout retention
+prevents freeing a framebuffer still displayed by the system.
+
+General has Language, Load mods, Mod folders, Save and restart, Return to game.
+Navigation is bounded; vertical/diagonal movement cannot edit a newly selected
+row. Mods has an explicit Back row for empty through 128-folder lists. Runtime
+catalog refresh only enumerates; it never migrates loaded folders or rebuilds
+resource descriptors, and failed allocation/IO preserves the previous catalog.
+Folder toggles save immediately and explicitly require restart to apply.
+
+SELECT or Circle closes General without committing draft language/mod changes.
+START or Save and restart performs atomic persistence, opens preferences.bin,
+checks exact record length/content/read errors, and only then requests
+sceAppMgrLoadExec("app0:/eboot.bin", NULL, NULL). Failed writes/readback prevent
+restart/publication, and restore the prior durable record when available.
+Failed exec retains a usable menu with a retry message. Successful exec calls
+process exit zero. Physical platform exec/reboot acceptance remains untested.
+
+Validation and evidence
+-----------------------
+Freeze requires 60 host/final-linked-ARM suites across production/diagnostic,
+both 64-C-unit analyzers with the same reviewed baseline warnings, supplemental
+save/audio/texture/retirement/quality tests, actual catalog filesystem/fault
+checks, data-builder smoke tests, and SELF/SFO/VPK/source integrity verification.
+Settings tests cover failed write/corrupt/unreadable readback, reload, exec failure
+and success, held launch SELECT, reentry, dialog/scanout/OOM guards, bounded input,
+idle redraw/write avoidance and empty/128-folder Back. Actual CPU rasterizer
+previews verify native dimensions, text, long titles, framebuffer canaries and
+allocation/base-pointer failure recovery. ARM texture tests cover all six fault
+families, partial generation, duplicate deletion, retry and deferred-plane frees.
+Evidence: _AI_OUTPUTS/Codex/reviews/r260-runtime-crash-audit.
+Frozen deliverables: _AI_OUTPUTS/Codex/vpk/r260.
+
+Limits
+------
+This pass is locally verified, not an all-crashes-fixed guarantee. Physical GPU
+lifetime, scheduling, chapter playthrough, end-to-end save carryover and device
+settings/reboot behavior remain unproved. Empty cube/higher-mip/depth-zero paths,
+whole-scene OOM recovery and original core writer still require further evidence.
+The installed Menu GPU test mod remains untouched.

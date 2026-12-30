@@ -25,16 +25,32 @@
 #ifdef __cplusplus
 extern "C" {
 #endif
+void glBlendFunc_soloader(GLenum source,GLenum destination);
+void glBlendFuncSeparate_soloader(GLenum src_rgb,GLenum dst_rgb,GLenum src_alpha,GLenum dst_alpha);
+void glBlendEquation_soloader(GLenum equation);
+void glBlendEquationSeparate_soloader(GLenum rgb,GLenum alpha);
+void glColorMask_soloader(GLboolean r,GLboolean g,GLboolean b,GLboolean a);
+unsigned mcsm_gl_blend_identity_elisions(void);
 
 void gl_init();
+void glDeleteProgram_soloader(GLuint program);
 
 void gl_preload();
+/* Stops with a fix-it message if libshacccg.suprx is missing or damaged. */
+void mcsm_check_shader_compiler(void);
+/* Settings -> Plugins: 1 a good libshacccg.suprx, -1 damaged, 0 missing. */
+int mcsm_shader_compiler_state(void);
 
 void gl_swap();
 
 /* Queue a render-thread reset of all present/vblank deadlines. Call whenever
  * returning from LiveArea or system suspend before SDL resumes the engine. */
 void mcsm_present_timing_reset(void);
+
+/* Mean of the last 30 real present-to-present intervals.  This is intentionally
+ * separate from Metrics::mAverageFrameTime, which measures the engine loop and can
+ * report the configured cadence while queued presents are missing vblanks. */
+float mcsm_present_average_frame_time(void);
 
 /* (mcsm_gl_state_invalidate() was declared here for the redundant-call dedups. All
  * three were retired on 2026-07-30/31 after their counters measured them dead on
@@ -49,10 +65,10 @@ void glBindTexture_soloader(GLenum target, GLuint texture);
 /* Clears the loader's per-texture-NAME state (POT / wrap intent / downsample
  * mark) before the real delete, so a recycled GL id cannot inherit it. */
 void glDeleteTextures_soloader(GLsizei n, const GLuint *textures);
-/* Wraps glDeleteBuffers ONLY to invalidate the loader's per-buffer size cache before
- * the name is recycled by GL. See mcsm_vb_forget_gl_buffer() in patch.c. */
+/* Shared native buffer name/reference lifetime, plus loader size-cache cleanup. */
 void glDeleteBuffers_soloader(GLsizei n, const GLuint *buffers);
 void glCompileShader_soloader(GLuint shader);
+GLuint glCreateShader_soloader(GLenum type);
 void glLinkProgram_soloader(GLuint program);
 
 void glShaderSource_soloader(GLuint shader, GLsizei count,
@@ -70,6 +86,7 @@ void glDisable_soloader(GLenum cap);
 void glFinish_soloader(void);
 void glFlush_soloader(void);
 void glPixelStorei_soloader(GLenum pname, GLint param);
+void glGetIntegerv_soloader(GLenum pname, GLint *value);
 void glBindFramebuffer_soloader(GLenum target, GLuint framebuffer);
 void glFramebufferTexture2D_soloader(GLenum target, GLenum attachment,
                                      GLenum textarget, GLuint texture, GLint level);
@@ -93,12 +110,15 @@ void glTexParameteriv_soloader(GLenum target, GLenum pname, const GLint *params)
 void glTexParameterfv_soloader(GLenum target, GLenum pname, const GLfloat *params);
 void glTexParameterx_soloader(GLenum target, GLenum pname, GLfixed param);
 void glTexParameterxv_soloader(GLenum target, GLenum pname, const GLfixed *params);
+void glGenerateMipmap_soloader(GLenum target);
 void glTexImage2D_soloader(GLenum target, GLint level, GLint internalformat,
                            GLsizei width, GLsizei height, GLint border,
                            GLenum format, GLenum type, const void *pixels);
 void glTexSubImage2D_soloader(GLenum target, GLint level, GLint xoffset,
                               GLint yoffset, GLsizei width, GLsizei height,
                               GLenum format, GLenum type, const void *pixels);
+void mcsm_texture_conversion_snapshot(unsigned values[3]);
+void mcsm_texture_safety_snapshot(unsigned values[3]);
 GLint glGetUniformLocation_soloader(GLuint program, const GLchar *name);
 void glUniform1f_soloader(GLint location, GLfloat v0);
 void glUniform1fv_soloader(GLint location, GLsizei count, const GLfloat *value);
@@ -127,6 +147,8 @@ GLsync glFenceSync_soloader(GLenum condition, GLbitfield flags);
 void glDeleteSync_soloader(GLsync sync);
 GLenum glClientWaitSync_soloader(GLsync sync, GLbitfield flags, GLuint64 timeout);
 void glWaitSync_soloader(GLsync sync, GLbitfield flags, GLuint64 timeout);
+GLboolean glIsSync_soloader(GLsync sync);
+void glGetSynciv_soloader(GLsync sync,GLenum pname,GLsizei size,GLsizei *length,GLint *values);
 
 #ifdef __cplusplus
 };

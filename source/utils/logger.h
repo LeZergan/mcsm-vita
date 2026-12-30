@@ -47,6 +47,15 @@ extern "C" {
  * side effects are not evaluated -- exactly as before, when the whole call vanished. */
 #define MCSM_LOG_DISCARD(...) do { if (0) _log_print(LT_DEBUG, __VA_ARGS__); } while (0)
 
+/* A compiled-out counter is zero, which makes first-N/periodic tests true.
+ * Routine trace guards must themselves disappear in production. Keep printf
+ * checks and error/boot logging; do not reintroduce per-call counters there. */
+#ifdef DEBUG_SOLOADER
+#define MCSM_DIAG_LOG(condition) (condition)
+#else
+#define MCSM_DIAG_LOG(condition) (0 && (condition))
+#endif
+
 #ifdef DEBUG_SOLOADER
 /* PRODUCTION (2026-07-02): DEBUG-level lines are per-syscall spam (every
  * stat/open/fstat/readdir/AAsset op formats a line -- thousands during
@@ -58,17 +67,17 @@ extern "C" {
 #else
 #define l_debug(...)   MCSM_LOG_DISCARD(__VA_ARGS__)
 #endif
-#define l_info(...)    _log_print(LT_INFO,    __VA_ARGS__)
-#define l_warn(...)    _log_print(LT_WARN,    __VA_ARGS__)
-#define l_success(...) _log_print(LT_SUCCESS, __VA_ARGS__)
-#define l_wait(...)    _log_print(LT_WAIT,    __VA_ARGS__)
 #else
 #define l_debug(...)   MCSM_LOG_DISCARD(__VA_ARGS__)
-#define l_info(...)    MCSM_LOG_DISCARD(__VA_ARGS__)
-#define l_warn(...)    MCSM_LOG_DISCARD(__VA_ARGS__)
-#define l_success(...) MCSM_LOG_DISCARD(__VA_ARGS__)
-#define l_wait(...)    MCSM_LOG_DISCARD(__VA_ARGS__)
 #endif
+
+/* Existing logging/ enables useful production logs. Disabled calls do not even
+ * evaluate arguments; the getter is a latched atomic, never filesystem IO. */
+#define MCSM_LOG_OPTIONAL(level, ...) do { if (mcsm_logging_enabled()) _log_print(level, __VA_ARGS__); } while (0)
+#define l_info(...)    MCSM_LOG_OPTIONAL(LT_INFO, __VA_ARGS__)
+#define l_warn(...)    MCSM_LOG_OPTIONAL(LT_WARN, __VA_ARGS__)
+#define l_success(...) MCSM_LOG_OPTIONAL(LT_SUCCESS, __VA_ARGS__)
+#define l_wait(...)    MCSM_LOG_OPTIONAL(LT_WAIT, __VA_ARGS__)
 
 #define l_error(...)   _log_print(LT_ERROR,   __VA_ARGS__)
 #define l_fatal(...)   _log_print(LT_FATAL,   __VA_ARGS__)
@@ -77,6 +86,11 @@ void _log_print(int t, const char* fmt, ...)
                 __attribute__ ((format (printf, 2, 3)));
 
 void log_reset_file(void);
+/* Latched from ux0:data/mcsm/logging/ directory before workers start. No IO in getter. */
+void mcsm_logging_init(void);
+int mcsm_logging_enabled(void);
+void mcsm_logging_start(void);
+void mcsm_logging_flush(void);
 
 #ifdef __cplusplus
 };

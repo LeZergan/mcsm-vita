@@ -1,0 +1,60 @@
+r334 (2026-12-23): safer saves, no false read errors, shorter load waits. No Vita used.
+
+FIXED (found by an independent review of the older loader code; each one checked in the code)
+- Saves: a checkpoint is written twice, first as an empty bundle of 40 bytes, 0.5-1.4 s later as
+  the real one. Closing the game in between left the empty one. It passed the size check (40), so
+  it was not repaired, and a boot later it could replace the good backup. Now it is repaired from
+  the backup and never becomes one.
+- Saves: every file the engine writes this way states its own length (20 bytes, 12 per type, three
+  sections). 788 saves, event pages and settings files from old tests were checked: none is
+  shorter than it says. A file that is was cut off, and is now treated like an empty one: repaired
+  from the backup, never copied over it, never chosen as the newer settings file. The size check
+  before caught only files under 40 or 64 bytes. Bytes behind the stated end are left from an older,
+  longer save (since saves are written over in place); the engine does not read them.
+- Saves: if the first write to a save failed, closing it emptied the old one. It now stays whole.
+- Reading chapter archives: if opening an archive, or a read right behind it, took the card longer
+  than 0.1 s, other loading threads got a read error instead of waiting. They now wait (30 s at
+  most). An archive that was just opened can no longer be closed before its first read, and the
+  limit of 24 open archives is kept when several threads read (it could creep up).
+- Online: two first requests at the same moment could have sent half a console number.
+
+CHANGED (part of routines=-2147483648)
+- Waiting for loads: the engine looks 1000 times, then sleeps 1 ms between looks. An object that
+  needs the game thread, and every object behind it, stood still that long. Now 0.25 ms. Same for
+  messages to the sound thread. In a model with the engine's own loops: 200 loads of 0.3 ms
+  198 -> 100 ms, 40 of 1.7 ms 80 -> 70 ms, 100 of 0.9 ms no change. In the Episode 5 recording
+  (r317e) the game thread slept 0.9 of 18 seconds here; how much of that goes away is not measured.
+- Handle counter (HandleObjectInfo::ModifyHandleCount): two function calls less for each copy of a
+  handle. 61% of the instructions.
+
+TRIED, LEFT OUT
+- Marking meshes and parameter groups as used in this frame, written anew: exact, but more
+  instructions than the engine's own (20889 -> 23845 and 120814 -> 137887).
+
+LOOKED AT, NOT CHANGED
+- The engine's job queue: file reads run one at a time (right for one card), and a reader already
+  does the work itself when it can.
+- patch.c, vertex mirror: a buffer updated both whole and in part within four frames could show old
+  vertices once. Only visual, needs an unusual buffer, never seen on a Vita.
+- A power loss in the middle of a single write to a save that gets shorter or keeps its length
+  cannot be told from a finished one.
+
+RELEASE CHECK
+- Issue #13 (Episode 4 diamond tools): R alone opens the recipes, R2 crafts. By default L/R are
+  only L1/R1 now and R2 is the rear pad's top right corner, so nobody gets stuck; README says so.
+- Issue #12 (Gabriel instead of Petra): the first load after a start is fixed, not confirmed on a Vita.
+- Personal paths and an address removed from old documents. An old hand-over note left the repo.
+
+TESTS
+- New: arm_handle_count_revision.py, arm_load_pause_revision.py (both builds),
+  offline_pack_reopen_revision.py (real files and threads; also shows the old limit failing).
+- offline_prefs_recovery_revision.py: 65 damaged and whole files in the engine's own form, the
+  40-byte checkpoint over two boots. offline_save_admission_revision.py: failed first write.
+
+RESULT
+- 169/169 on both builds, 0 warnings, package check passes.
+- releases/local-2.0/MCSM-2.0.vpk sha256 39751521a08f45debdd7b68afc858c76337efda70f38b7c07b85e216a1924f3d
+- r333 kept in releases/local-2.0-r333. Tester kit not changed: still r325.
+- Clean copy of the files a commit would hold (424, without mods and trophy pack): builds, 0
+  warnings, no personal paths. For that, trophies.c silences "unused" when built without the pack;
+  the game file is byte for byte the tested one.

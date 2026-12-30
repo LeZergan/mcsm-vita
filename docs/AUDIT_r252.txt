@@ -1,0 +1,94 @@
+MCSM 1.50 / r252 save ownership and transaction audit
+2026-10-14
+==================================================
+
+Local work only. The user's no-Vita-testing boundary remains in force: no device
+connection, observation, polling, launch, transfer, installation or settings change.
+Original engines, SDK/vitaGL, boot plugins, archives and player saves are unchanged.
+Frozen r250 and r251 artifacts remain immutable. No FPS/GPU measurement is claimed.
+
+New confirmed defects and fixes
+------------------------------
+1. Tracking capacity was still a durability failure: after64 native descriptors or
+   32 stdio streams, the old wrappers accepted another save without recording it.
+   A subsequent close skipped the save barrier. Raising the table limit previously
+   delayed the failure without making it safe. r252 reserves tracking before libc
+   open/fopen can truncate a save, and before fdopen can transfer its ownership.
+   Exhaustion returns EMFILE before mutation/adoption; the caller retains its old
+   descriptor/stream and tracking record. Failed opens release their reservations.
+   Reservations include concurrent in-flight opens, rather than just live handles.
+   Ordinary asset opens do not reserve save tracking or enter its lock.
+
+2. freopen previously continued after its old stream failed fflush/fsync, potentially
+   closing or truncating the only live generation and reporting success. A real-host
+   reproduction using the frozen r251 source loses the original bytes despite the
+   injected durability failure. r252 cancels before libc freopen, preserves the
+   original stream and tracking, and reports the durability error. Successful reopen,
+   mode-only reopen, close ownership and preference mirroring remain covered.
+
+3. Native rename commits and loader preference mirrors used different transaction
+   protection. A loader .new mirror could publish between native live->old and
+   tmp->live; the native commit then failed and left unresolved .tmp/.old copies.
+   The deterministic frozen-r251 interleaving reproduces this. r252 shares one gate
+   across native save rename/sync/rollback and complete file_save_atomic transactions.
+   Both writers complete under the same interleaving. The native commit releases
+   the gate before calling a preference mirror, preventing recursive acquisition.
+   Failure and non-save namespace behavior remain covered by the existing suites.
+
+Retained previous fixes and rendering policy
+-------------------------------------------
+r251's ordinary/dependency generic-job OOM guards, fingerprinted startup publication,
+pose admission epoch, invalid decompression-pointer rejection, visible streaming GL
+errors and diagnostic IEEE guards remain. Healthy optimization paths remain enabled.
+r250's authored materials, outlines/shadows, brush detail, native camera far plane,
+SGX543MP identity, full-size textures unless BOTH mapped pools are low, exact authored
+filters and complete mip handling remain. Failed uploads never become black1x1
+successes. Fixed960x544/30 remains; unsupported depth-dependent DOF stays disabled.
+Slot identity, missing rewind-anchor protection and .tmp/.new/.old recovery remain.
+
+Additional review
+-----------------
+Reviewed private shader-writer descriptor and append cursor, recognized lost-fd retry
+at the same offset, committed-tail checks, GL-owner index publication, queued binary
+ownership, cache checksum fallback and background sync/reopen exclusion. Failed
+records do not publish partial metadata; existing entries remain available. Cache
+sync failures may require recompilation after interruption, not a shader-byte rewrite.
+Existing allocation/buffer/GPU retirement, uniform/state, animation, archive-reader,
+decompression, thread/JNI, audio teardown and lifecycle gates are exercised again.
+
+Read-only local core-archive inventory finds all five chapter1 core files in mcsm/assets
+and all five cores for each chapter2-8 in chapters_vita_ready. Prepared inputs are
+separate reference data. This is presence/size/header evidence, not proof of Vita
+installation, resource precedence, complete scene output or every archive payload.
+The existing full source/engine/Lua inventory remains reference evidence; closed
+engine/firmware internals and every possible concurrent schedule are not proved.
+
+Validation and artifacts
+------------------------
+Production and diagnostic builds are warning-free.40 suite runs:10 host suites plus
+15 linked ARM suites in EACH final configuration. New host suites compare frozen
+r251/current C, use real files and32 concurrent reserved opens, and inject deterministic
+transaction overlap. Final ARM wrappers independently cover full tables, adoption,
+failed pre-reopen flush, successful/mode-only reopen and reservation cleanup.
+All64 C compile units are freshly analyzed in both configurations. The same five
+previously reviewed analyzer ownership/path warnings remain; no new suppression.
+Supplemental retirement/buffer,16 save-fault,7 audio-teardown, mip/subimage and8 native
+quality-setter checks and the data-builder smoke suite pass. Each ARM report is
+bound to its final ELF hash. Packaging verifies CRC/SELF/SFO, pinned SDK/engine hashes,
+unchanged non-executable VPK payload and exact source snapshot contents.
+
+Stamp:2026-10-14-r252-SAVE-OWNERSHIP-1.5; APP_VER01.50.
+Evidence:_AI_OUTPUTS/Codex/reviews/r252-save-ownership/.
+Frozen artifacts:_AI_OUTPUTS/Codex/vpk/r252/.
+Finished local copy destination:D:\Мой диск\MCSM VITA.
+
+Remaining release acceptance
+----------------------------
+This is a tested local candidate. Main-menu scrolling, entry into all eight chapters,
+missing/blurry scene elements, shadows/effects, save reload and cross-chapter choices,
+real scheduling, memory pressure and GPU lifetimes require the user's later Vita phase.
+Restored visual fidelity may increase memory/GPU cost; no unchanged-FPS promise.
+The previously installed Menu GPU test mod remains untouched and outside the VPK.
+An empty failed generic job does not complete its callback; whole-scene recovery from
+OOM remains unproved. The earlier mapped-heap-corruption writer remains unidentified.
+No claim that every crash or missing visual has been fixed, or that the port is perfect.

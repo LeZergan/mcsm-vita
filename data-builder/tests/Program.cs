@@ -1,5 +1,7 @@
 using System.IO.Compression;
 using System.Text;
+using System.Text.Json;
+using System.Security.Cryptography;
 using McsmVitaDataBuilder;
 
 if (args.Length == 2 && args[0].Equals("--inspect-apk", StringComparison.OrdinalIgnoreCase))
@@ -129,7 +131,7 @@ if (args.Length == 2 && args[0].Equals("--render-profiles", StringComparison.Ord
     return 0;
 }
 
-string root = Path.Combine(Path.GetTempPath(), $"mcsm-data-builder-smoke-{Guid.NewGuid():N}");
+string root = Path.Combine(AppContext.BaseDirectory, $"mcsm-data-builder-smoke-{Guid.NewGuid():N}");
 try
 {
     Directory.CreateDirectory(root);
@@ -255,9 +257,7 @@ try
 
     string episode2 = Path.Combine(inputs, "episode2", "com.telltalegames.minecraft100", "files", "Net");
     Directory.CreateDirectory(episode2);
-    await File.WriteAllTextAsync(
-        Path.Combine(episode2, "MCSM_android_Minecraft102_data.ttarch2"),
-        "episode 2 marker");
+    await WriteChapterFolderAsync(episode2, 2);
     await File.WriteAllTextAsync(
         Path.Combine(episode2, "_resdesc_50_Minecraft102_android-pvr.lua"),
         "episode 2 descriptor");
@@ -269,7 +269,7 @@ try
     string episode3Zip = Path.Combine(inputs, "episode3.zip");
     using (ZipArchive zip = ZipFile.Open(episode3Zip, ZipArchiveMode.Create))
     {
-        WriteEntry(zip, "nested/Net/MCSM_android_Minecraft103_data.ttarch2", "episode 3 marker");
+        WriteChapterZip(zip, "nested/Net/", 3);
         WriteEntry(zip, "nested/Net/_resdesc_50_Minecraft103_android-pvr.lua", "episode 3 descriptor");
         WriteEntry(zip, "nested/Net/readme.txt", "ignored");
     }
@@ -277,7 +277,7 @@ try
     string episode4Obb = Path.Combine(inputs, "chapter-episode4-powervr.obb");
     using (ZipArchive obb = ZipFile.Open(episode4Obb, ZipArchiveMode.Create))
     {
-        WriteEntry(obb, "files/Net/MCSM_android_Minecraft104_data.ttarch2", "episode 4 marker");
+        WriteChapterZip(obb, "files/Net/", 4);
         WriteEntry(obb, "files/Net/_resdesc_50_Minecraft104_android-pvr.lua", "episode 4 descriptor");
         WriteEntry(obb, "files/Net/MCSM_android_Minecraft104_mali.ttarch2", "wrong renderer ignored");
     }
@@ -285,7 +285,7 @@ try
     string nestedEpisode5 = Path.Combine(root, "nested-episode5.obb");
     using (ZipArchive obb = ZipFile.Open(nestedEpisode5, ZipArchiveMode.Create))
     {
-        WriteEntry(obb, "deep/Net/MCSM_android_Minecraft105_data.ttarch2", "episode 5 marker");
+        WriteChapterZip(obb, "deep/Net/", 5);
         WriteEntry(obb, "deep/Net/_resdesc_50_Minecraft105_android-pvr.lua", "episode 5 descriptor");
     }
     string fullChapterZip = Path.Combine(inputs, "full-chapters.zip");
@@ -304,9 +304,7 @@ try
 
     string episode6 = Path.Combine(root, "episode6-powervr", "Net");
     Directory.CreateDirectory(episode6);
-    await File.WriteAllTextAsync(
-        Path.Combine(episode6, "MCSM_android_Minecraft106_data.ttarch2"),
-        "episode 6 marker");
+    await WriteChapterFolderAsync(episode6, 6);
     await File.WriteAllTextAsync(
         Path.Combine(episode6, "_resdesc_50_Minecraft106_android-pvr.lua"),
         "episode 6 descriptor");
@@ -450,8 +448,10 @@ try
     Assert(!File.Exists(Path.Combine(output, DataBuilderService.PatchObbName)), "Temporary patch OBB was retained.");
     Assert(File.Exists(Path.Combine(output, "cpuinfo")), "Working-layout cpuinfo seed is missing.");
     Assert(File.Exists(Path.Combine(output, "meminfo")), "Working-layout meminfo seed is missing.");
-    Assert(File.Exists(Path.Combine(output, "prefs.prop")), "Working-layout prefs seed is missing.");
-    Assert(File.Exists(Path.Combine(output, "Temp", "prefs.prop")), "Working-layout Temp prefs seed is missing.");
+    Assert(!File.Exists(Path.Combine(output, "prefs.prop")), "Builder created a poisoned zero-byte prefs seed.");
+    Assert(!File.Exists(Path.Combine(output, "Temp", "prefs.prop")), "Builder created a poisoned Temp prefs seed.");
+    Assert(!File.Exists(Path.Combine(output, "user.prop")), "Builder created a poisoned zero-byte user seed.");
+    Assert(!File.Exists(Path.Combine(output, "Temp", "user.prop")), "Builder created a poisoned Temp user seed.");
     Assert(File.Exists(Path.Combine(output, "assets", "feedInfo.dat")), "APK asset is missing.");
     Assert(File.Exists(Path.Combine(output, "assets", "nested", "config.bin")), "Nested APK asset is missing.");
     Assert(File.Exists(Path.Combine(output, "assets", "MCSM_android_Minecraft102_data.ttarch2")), "Episode 2 marker is missing.");
@@ -477,6 +477,8 @@ try
     Assert(Directory.Exists(Path.Combine(output, "Temp")), "Temp runtime folder is missing.");
     Assert(Directory.Exists(Path.Combine(output, "User")), "User runtime folder is missing.");
 
+    string language = await File.ReadAllTextAsync(Path.Combine(output, "settings", "language.txt"));
+    Assert(language.Split('\n').Any(line => line.Trim() == "ru"), "Selected language was not written.");
     string graphics = await File.ReadAllTextAsync(Path.Combine(output, "settings", "graphics.txt"));
     string game = await File.ReadAllTextAsync(Path.Combine(output, "settings", "game.txt"));
     Assert(graphics.Contains("profile = custom"), "Selected custom graphics profile was not written.");
@@ -492,6 +494,20 @@ try
     Assert(!graphics.Contains("toon", StringComparison.OrdinalIgnoreCase), "Removed wording returned.");
     Assert(game.Contains("language = ru"), "Selected language was not written.");
     Assert(game.Contains("chapters = auto"), "Episode auto-detection is not enabled.");
+
+    // Reject partial/empty chapters without finalizing them or changing the full output.
+    string voicePath = Path.Combine(episode2, "MCSM_android_Minecraft102_voice.ttarch2");
+    foreach (bool empty in new[] { false, true })
+    {
+        if (empty) await File.WriteAllBytesAsync(voicePath, []); else File.Delete(voicePath);
+        bool incompleteRejected = false;
+        string incompleteOutput = Path.Combine(root, "incomplete", "mcsm");
+        try { _ = await builder.BuildChaptersAsync(new ChapterBuildRequest(incompleteOutput, [source2])); }
+        catch (InvalidDataException) { incompleteRejected = true; }
+        Assert(incompleteRejected && !Directory.Exists(incompleteOutput), "An incomplete chapter pack was finalized.");
+        Assert(File.Exists(Path.Combine(output, "DATA_FOLDER_READY.txt")), "Rejected chapter build changed the working full output.");
+        await File.WriteAllTextAsync(voicePath, "synthetic complete voice archive payload");
+    }
 
     string chapterPack = Path.Combine(root, "chapter-pack", "mcsm");
     BuildResult chapterResult = await builder.BuildChaptersAsync(
@@ -517,11 +533,17 @@ try
     ButtonFixBundle? embeddedFix = DataBuilderService.InspectBundledButtonFix();
     BuildRequest embeddedRequest = request with
     {
+        LanguageCode = "auto",
         GraphicsProfile = "balanced",
         ButtonFixPath = null,
         DataAddons = []
     };
     BuildResult second = await builder.BuildAsync(embeddedRequest);
+    string automaticGame = await File.ReadAllTextAsync(Path.Combine(output, "settings", "game.txt"));
+    string automaticLegacy = await File.ReadAllTextAsync(Path.Combine(output, "settings", "language.txt"));
+    Assert(automaticGame.Split('\n').Any(line => line.Trim() == "language = auto") &&
+           automaticLegacy.Split('\n').Any(line => line.Trim() == "auto"),
+           "Automatic language must follow the Vita in both settings files.");
     Assert(second.BackupDirectory is not null && Directory.Exists(second.BackupDirectory), "Existing output was not preserved as a backup.");
     Assert(second.ButtonFixFileCount == (embeddedFix?.FileCount ?? 0), "Built-in controller fix count is wrong.");
     string balancedGraphics = await File.ReadAllTextAsync(Path.Combine(output, "settings", "graphics.txt"));
@@ -532,7 +554,52 @@ try
     }
     Assert(File.Exists(Path.Combine(output, "DATA_FOLDER_READY.txt")), "Final ready marker is missing.");
 
-    Console.WriteLine("PASS: folder discovery, PowerVR/version checks, profiles, full builds, safe chapter-only copy packs, renderer filtering, controller fixes, choice data, add-ons, settings, and backups.");
+    // Hash-bound optimization add-ons apply only to present, matching archives.
+    string optimization = Path.Combine(root, "optimized-data", "mcsm");
+    Directory.CreateDirectory(Path.Combine(optimization, "assets"));
+    string meshName = "MCSM_android-pvr_Minecraft102_txmesh.ttarch2";
+    string baselineFile = Path.Combine(output, "assets", meshName);
+    byte[] baselineBytes = await File.ReadAllBytesAsync(baselineFile);
+    byte[] candidateBytes = Encoding.UTF8.GetBytes("synthetic optimized mesh archive");
+    string missingName = "MCSM_android-pvr_Minecraft108_txmesh.ttarch2";
+    string candidateFile = Path.Combine(optimization, "assets", meshName);
+    await File.WriteAllBytesAsync(candidateFile, candidateBytes);
+    await File.WriteAllBytesAsync(Path.Combine(optimization, "assets", missingName), candidateBytes);
+    string Hash(byte[] bytes) => Convert.ToHexString(SHA256.HashData(bytes));
+    await File.WriteAllTextAsync(Path.Combine(optimization, "optimization-manifest.json"), JsonSerializer.Serialize(new
+    {
+        format = "MCSM-OPTIMIZED-DATA-1",
+        files = new[]
+        {
+            new { path = "assets/" + meshName, source_sha256 = Hash(baselineBytes), destination_sha256 = Hash(candidateBytes) },
+            new { path = "assets/" + missingName, source_sha256 = Hash(baselineBytes), destination_sha256 = Hash(candidateBytes) }
+        }
+    }));
+    BuildRequest optimizedRequest = embeddedRequest with { DataAddons = [DataAddonScanner.Inspect(optimization)] };
+    BuildResult optimized = await builder.BuildAsync(optimizedRequest);
+    Assert(optimized.DataAddonFileCount == 1 && optimized.DataAddonOverwriteCount == 1, "Optimization add-on did not apply only the installed chapter.");
+    Assert((await File.ReadAllBytesAsync(baselineFile)).SequenceEqual(candidateBytes), "Optimized payload differs.");
+    Assert(!File.Exists(Path.Combine(output, "assets", missingName)), "Optimization created an incomplete chapter.");
+    Assert((await File.ReadAllBytesAsync(Path.Combine(optimized.BackupDirectory!, "assets", meshName))).SequenceEqual(baselineBytes), "Original archive was not preserved in the complete data backup.");
+    // A modified candidate fails before replacing the user's live data folder.
+    await File.WriteAllTextAsync(candidateFile, "tampered candidate");
+    bool modifiedRejected = false;
+    try { _ = await builder.BuildAsync(optimizedRequest); }
+    catch (InvalidDataException) { modifiedRejected = true; }
+    Assert(modifiedRejected && (await File.ReadAllBytesAsync(baselineFile)).SequenceEqual(candidateBytes), "Modified optimization replaced live data.");
+    await File.WriteAllBytesAsync(candidateFile, candidateBytes);
+    string missingPayload = Path.Combine(optimization, "assets", missingName);
+    File.Delete(missingPayload);
+    bool missingPayloadRejected = false;
+    try { _ = await builder.BuildAsync(optimizedRequest); }
+    catch (InvalidDataException) { missingPayloadRejected = true; }
+    Assert(missingPayloadRejected && (await File.ReadAllBytesAsync(baselineFile)).SequenceEqual(candidateBytes), "Incomplete optimization manifest replaced live data.");
+    await File.WriteAllBytesAsync(missingPayload, candidateBytes);
+    string optimizationZip = Path.Combine(root, "optimized-data.zip");
+    ZipFile.CreateFromDirectory(Path.GetDirectoryName(optimization)!, optimizationZip);
+    BuildResult zippedOptimization = await builder.BuildAsync(embeddedRequest with { DataAddons = [DataAddonScanner.Inspect(optimizationZip)] });
+    Assert(zippedOptimization.DataAddonFileCount == 1 && (await File.ReadAllBytesAsync(baselineFile)).SequenceEqual(candidateBytes), "ZIP optimization workflow failed.");
+    Console.WriteLine("PASS: folder discovery, PowerVR/version checks, complete and rejected partial chapters, full builds, safe chapter-only copy packs, renderer filtering, controller fixes, choice data, add-ons, settings, backups, and hash-bound optimization folder/ZIP application.");
     return 0;
 }
 catch (Exception exception)
@@ -546,6 +613,26 @@ finally
     {
         Directory.Delete(root, recursive: true);
     }
+}
+
+static IEnumerable<string> ChapterNames(int episode) => new[] {
+    $"MCSM_android_Minecraft10{episode}_data.ttarch2",
+    $"MCSM_android-pvr_Minecraft10{episode}_txmesh.ttarch2",
+    $"MCSM_android_Minecraft10{episode}_anichore.ttarch2",
+    $"MCSM_android_Minecraft10{episode}_ms.ttarch2",
+    $"MCSM_android_Minecraft10{episode}_voice.ttarch2"
+};
+
+static async Task WriteChapterFolderAsync(string directory, int episode)
+{
+    foreach (string name in ChapterNames(episode))
+        await File.WriteAllTextAsync(Path.Combine(directory, name), $"synthetic complete archive payload: {name}");
+}
+
+static void WriteChapterZip(ZipArchive archive, string prefix, int episode)
+{
+    foreach (string name in ChapterNames(episode))
+        WriteEntry(archive, prefix + name, $"synthetic complete archive payload: {name}");
 }
 
 static void WriteEntry(ZipArchive archive, string path, string content)

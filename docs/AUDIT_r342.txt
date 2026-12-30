@@ -1,0 +1,45 @@
+r342 (2026-12-23): the engine changes tested all together, and a measurement prepared for the next
+session on a Vita. No Vita used, nothing measured on one.
+
+WHY
+- r341 had a change that never switched on, because an earlier patch rewrote the same function. Each
+  comparison with the engine had only its own part installed. In the game all of them are in.
+
+CHANGED
+- engine_all.py, MCSM_ALL_HOOKS=1: the comparisons run with all 21 patches installed in the order of
+  start-up, and every part switched on that the test does not switch itself.
+- arm_together_revision.py (new, both builds): all 14 of them that way. All 14 match.
+- keep_waiting (crowd_perf.c), found by this: in its very first wait after the start the render
+  thread drew once more where the engine would have kept waiting. Harmless, now as in the engine.
+
+PREPARED, NOT ANSWERED
+- What is left in the crowd is spread over hundreds of functions and is mostly waiting for memory.
+  The samples of 18 seconds alone touch 350 different 4 KB pages of code; the processor remembers
+  about 128 pages. If the system maps contiguous memory (PHYCONT) in larger pages, moving the
+  engine's small objects there would make all of it faster.
+- CORRECTION (written after the package): an earlier version of this text called those 16 MB unused.
+  They are in most recordings, but in two heavy ones (r317c, r317e) textures fill them completely.
+  Nothing documents that, and it cannot be seen on a PC.
+- page_probe.c, diagnostics build only: with the folder ux0:data/mcsm/tune/pages it measures once at
+  start, in some milliseconds, and writes four lines "PAGES:" to the log. If "contiguous block, one
+  per 4 KB" is clearly faster than "engine heap", the move is worth building. If not, it is closed.
+
+LOOKED AT, NOT CHANGED
+- ObjOwner::GetObjData (3.0% of the crowd in the old recording): its barriers went in r326.
+- Playback controllers, movers, models: fetched ahead since r333 to r336, after the recording.
+
+
+RESULT
+- 191/191 on both builds, 0 warnings, package check passes.
+- releases/local-2.0/MCSM-2.0.vpk sha256 03516d16cc6cfdbc1c36f9f0bb48b0bc0a09c66107dbd1c6fe0e8e9d210439d0
+- r341 kept in releases/local-2.0-r341. Tester kit not changed: still r325.
+
+AFTER THE PACKAGE (diagnostics build r343 only; the release is still r342, its code is the same)
+- The move itself, as a trial: page_probe.c, folder ux0:data/mcsm/tune/pools_<MB>. The engine has 32
+  pools for nodes, property sets, keys, models and controllers; their first pages take 10.3 MB, all
+  through one call and back through one other. Whatever does not fit stays in the engine's heap.
+- arm_pool_trial_revision.py: the engine's own pool code on both sides, 9500 objects, blocks too small
+  and large enough, pools tidied and destroyed: same pages and fill, no overlap, all given back.
+- Vita session: tune/pages first. If contiguous memory is clearly faster: tune/pools_12 against none in
+  the crowd, then the heaviest scene with an eye on the VGLfree lines (textures lose what the pools
+  take; the engine's heap gains it, so it may have to shrink by the same amount).

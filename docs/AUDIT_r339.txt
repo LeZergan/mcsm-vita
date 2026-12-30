@@ -1,0 +1,41 @@
+r339 (2026-12-23): what was learned about loads survives a new episode. No Vita used, nothing
+measured on one.
+
+HOW THE WORK WAS CHOSEN
+- Card reads inside freezes, read by read (slowread.py, seekcost.py, joined.py in r316-tools), and a
+  replay of 50 recorded freezes through the real load_memory.c in virtual time, with a card that
+  serves one read at a time (r339/sim.py, sweep.py).
+
+FOUND
+- The card is busy during 96 of an average 207 ms of a freeze, but mostly for work in the background.
+  The game itself waits 25 ms for packed data.
+- Reading ahead from the memory of earlier loads takes the replayed freezes from 416 to 271 ms. A scene
+  seen for the first time has no memory, so most players get the longer time.
+- The memory was thrown away as a whole when any game file was added, removed or replaced.
+
+CHANGED
+- load_memory.c: files are recognised by their size when the set of files has changed, and the loads
+  keep their pieces under the new numbers. Pieces of files that are gone, or that cannot be told
+  apart, are left out; a load that loses more than half of them is forgotten.
+  The format of the file on the card is the same.
+
+LOOKED AT, NOT CHANGED
+- Jumping far in a large file costs no more than reading on (5 recordings).
+- Fetching the joined parts in steps of 64 KB, so that the game gets the first bytes sooner: written,
+  replayed and dropped. The longest single wait gets a little shorter, the freeze longer (276 ms),
+  because each step costs the card a new start.
+- Other settings of the reading ahead (gap, size of a part, votes, trust): within 3 % of today's, and
+  the better ones start on weaker evidence.
+
+NEXT
+- A memory that comes with the release would give the first visit the short time. It has to be
+  recorded on a console that has seen the episodes: ux0:data/mcsm/load_memory.bin.
+
+TESTS
+- offline_load_memory_revision.py: an episode added in front, a file removed, two files of one size,
+  the old set again, and 400 files with random damage.
+
+RESULT
+- 182/182 on both builds, 0 warnings, package check passes.
+- releases/local-2.0/MCSM-2.0.vpk sha256 3527e950991280e80c4eaf7a8d435aeea90a33dba767dddf0434e3c10c400ea0
+- r338 kept in releases/local-2.0-r338. Tester kit not changed: still r325.

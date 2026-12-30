@@ -1,0 +1,128 @@
+MCSM 1.50 / r242 graphics revision — 2026-10-01
+================================================
+
+Scope and result
+----------------
+Canonical source: MCSM_VITA_RELEASE. Builds, packaging and local regression
+checks only. No Vita/Vita3K connection, install, upload, launch, polling or
+hardware validation was performed. Finished packages go to the requested
+D:\Мой диск\MCSM VITA folder. The cloud folder was separately inspected:
+https://drive.google.com/drive/folders/14U3dNFKvA2SkFpEjBprZ7NHs3DpELYZU
+r241 production/diagnostic files were confirmed there, as well as locally.
+
+r242 adds two graphics optimizations for repeated material/character work.
+These reduce CPU graphics submission and uniform packing. Whether GXM's native
+driver also emits fewer hardware command packets is unmeasured; setter-call
+counts are not GPU busy-time, fragment/vertex instruction counts or FPS gains.
+No resolution, geometry, draw order, animation rate, shader math/precision,
+sampling, lighting, shadows, outlines, culling policy or frame cap is changed.
+All r241 loader/logging/ownership fixes and r240 engine removals are retained.
+Read AUDIT_r241.txt and AUDIT_r240.txt for those changes and remaining risks.
+
+Exact GXM scalar-state reuse
+---------------------------
+New source/utils/gxm_state.c caches 13 scalar/tuple state groups in 108 bytes of
+CPU static state. No heap/GPU allocation or per-setter clock/counter exists in
+production. It compares the actual final GXM arguments, so all original GL
+functions continue updating vitaGL's own logical state. This differs from the
+retired GL enable/disable shadow whose old device logs showed zero hits.
+
+Groups: front/back depth function, depth write enable, stencil reference,
+polygon mode, depth bias, complete stencil function/op/mask tuple and cull mode.
+Only exact repetitions inside one successfully begun native vitaGL scene may
+be omitted. Before a scene begins and after it ends, calls always pass through.
+Every begin/end, failed begin, two-sided mode call and external common-dialog
+update clears cached validity. Foreign/null contexts and unknown enum values
+also pass through. Common-dialog internal calls cannot leave stale state.
+Pinned vitaGL uses immediate scenes, with no begin/execute command-list calls.
+No dead DestroyContext wrapper is added: it has no caller in this archive.
+
+Shader programs, textures, streams, uniform buffers, GPU pointers and draws
+are never deduplicated. Native clears/blits/restores route through the same
+link-wrapped scalar APIs; GPU completion notifications and retirement policy
+remain native. Scene/dialog wrappers preserve the original argument/return ABI.
+Their performance timers exist only in diagnostics.
+
+Diagnostic GXM_STATE_SESSION emitted/avoided/invalidations counters publish at
+present and join the existing performance logger. They are absent in production.
+They enable a later real-scene hit-rate check without putting observers in the
+normal build. No new logging folder is created.
+
+Sparse animated uniform packing
+-------------------------------
+The previous cache reused only an unchanged prefix and then replayed the entire
+suffix. Character bones/world registers can change in the middle while later
+material/light registers remain identical. r242 permits sparse reuse ONLY when
+the complete stage consists of independent non-array FP32 vec4 parameters.
+
+For every setter: category uniform, type FP32, component count four, array size
+one, offset zero, count four, range within the exact native reservation, and no
+overlap with ANY other setter. It then checks the current SDK's actual writes
+once per new layout: finite vec4 values are packed into bounded CPU scratch;
+the predicted 16 bytes must match and every byte outside that range must stay
+unchanged. Unexpected packing, failed native setter or allocation failure keeps
+the existing ordered path. Verified and rejected verdicts are reused only while
+all parameter pointers/offsets/counts/packed sizes still match. Relink, binary
+replacement, shader changes and deletion retain the existing invalidation.
+
+Each draw compares current input bytes, including NaN payloads and signed zeros.
+A proven layout with at least four matches copies the cached complete packed
+stage and replays every changed native setter in original order. Unchanged
+registers anywhere in the bank can be omitted. Unknown, aliased, matrix, array,
+offset or non-FP32 layouts retain prefix-only reuse and full ordered suffix.
+
+The 256 KiB payload budget, native ring allocations, buffer binds, draw order,
+program dirty flags and GPU lifetime are preserved. The temporary proof buffer
+is at most 8192 CPU bytes and is freed before cache commit. Extra pending bitmap
+and match-count storage is 20 CPU bytes. No GPU buffer survives a draw in a cache.
+This is not the r235 managed dirty-flag experiment which caused black screens.
+
+Local evidence
+--------------
+tools/tests/arm_gxm_revision.py executes the final linked ARM/Thumb code, with
+GXM endpoints explicitly modeled. It also executes the original pinned GL
+state bodies from both r241 and r242. Both final builds pass:
+
+- 35 scalar/tuple cases, repetitions, failed/ended/new scenes, foreign/null
+  contexts, invalid enums, dialog and two-sided mode invalidation.
+- 960 synthetic crowded-scene draw boundaries: native GXM state and GL errors
+  match at EVERY boundary. Setter calls: r241 16,992; r242 1,566; avoided 15,426.
+  This is a constructed operation-count workload, not recorded gameplay or FPS.
+- Both shader stages and draw helpers: a 16-register layout with changes in
+  slots 0/7/14 has identical full packed bytes while live native setters go
+  from 16 to three. Ring reservation, bind and changed-write order remain.
+- Eight unsupported/overlapping layouts retain all 16 ordered native writes
+  when the first value changes. Unexpected actual native packing rejects reuse.
+- 64 animated register patterns preserve complete packed bytes, NaN payloads,
+  signed zeros and infinities. Program deletion invalidates layout/value state.
+
+All five linked ARM suites pass against each final ELF hash: existing crash/
+buffer/ABI guards, JNI/statfs, engine hooks, loader/EGL/mapping and new graphics.
+Current-source host suites pass for archive/import/ELF/texture bounds, system/
+JNI/IO/threading and loader/logger lifetimes. Supplemental tests pass for 614
+buffer ranges/12 collector rotations, native texture updates, 16 save faults,
+383 starter cache records/malformed seeds, seven audio teardown cases, and the
+Windows data-builder smoke tests. All 61 C units are analyzed in both builds;
+the changed graphics units have zero analyzer warnings. The same two documented
+ownership false positives remain in glutil.c and FalsoJNI_ImplBridge.c.
+
+Production and diagnostic builds are warning-free. Packaging requires all five
+ARM reports to match the exact final ELF hashes, checks VPK CRC/SELF/SFO/title/
+version and verifies every non-eboot payload is byte-identical to frozen r236.
+The SDK and pinned libvitaGL.a are unchanged; source/symbols/packages/hashes are
+frozen under _AI_OUTPUTS/Codex/vpk/r242. Full evidence is under
+_AI_OUTPUTS/Codex/reviews/r242-gpu-audit.
+
+Limits
+------
+No r242 GPU utilization, hardware frame time, visual output or stable 30 FPS
+claim is established. The supplied performance.log is still r236; CPU timing
+scopes overlap and include waits/loads. It does not prove the crowded scene's
+GPU bottleneck or quantify what fraction is skinning versus pixel/vertex work.
+The light-probe index crash is guarded; the separate mapped-heap crash's earlier
+corrupting writer is still unknown. These changes do not establish all-crash
+elimination. Hardware-specific results require a later exact-build comparison
+when the user permits validation; none is requested or performed in this pass.
+
+Primary API reference: https://docs.vitasdk.org/group__SceGxmUser.html
+The exact shipped driver was audited via the pinned local archive disassembly.

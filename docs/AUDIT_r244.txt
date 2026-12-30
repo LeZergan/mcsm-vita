@@ -1,0 +1,121 @@
+MCSM 1.50 / r244 cache and allocation revision - 2026-10-01
+=========================================================
+
+Scope and delivery
+------------------
+Canonical workspace source only; pinned SDK/vitaGL archive unchanged.
+No Vita, Vita3K, device connection, installation, launch or hardware validation.
+Finished production and diagnostic VPKs: D:\Мой диск\MCSM VITA.
+Frozen binaries, source and hashes: _AI_OUTPUTS/Codex/vpk/r244.
+Evidence: _AI_OUTPUTS/Codex/reviews/r244-async-cache.
+Earlier frozen packages/audits remain available for rollback. Existing r237-r243
+loader, engine-hook, rendering, save and choice-persistence fixes are retained.
+
+Implemented performance changes
+-------------------------------
+1. Shader writes: program_writer.c owns up to 16 immutable binary copies within
+   a combined 256 KiB CPU-memory limit. The existing 64 KiB cache worker becomes
+   the IO consumer; no second worker is added on the normal path. Its private
+   descriptor, checksum, append cursor and result fields never share GL-owned
+   mutable state. Checksum calculation and packed-record writes move off GL.
+   Release/acquire completion precedes GL-owned index/resident publication and
+   reclamation. Resident publication does not allocate or grow storage on GL.
+   Disk records retain exactly the existing format and binary payloads.
+
+   Loads prefer the latest pending copy, including A/B/A replacements of the
+   same key; allocation failure cannot silently return an older cached binary.
+   Queued duplicates allocate/write nothing even when the queue is full.
+   Short transfers loop; recognized lost-descriptor errors retry the complete
+   record at its original offset after checking the committed prefix. A torn
+   append is never indexed; earlier records remain readable. On reported cache
+   failure the GL owner stops allocating further queued copies for this launch.
+   Existing boot tail repair remains. Queued records already accepted may finish.
+
+   Sync retains a five-second interval, avoiding a sync for every shader wake.
+   Success from cache_store means an owned copy was accepted, not that it is
+   durable. A full queue, exhausted byte budget, binary larger than 256 KiB, or
+   allocation failure skips optional cache persistence; shader rendering still
+   proceeds. Such shaders may compile again on a later boot. Startup seeding
+   precedes the worker and keeps synchronous writes. If worker startup fails,
+   the original synchronous cache path remains. No runtime cache shutdown or
+   descriptor teardown is introduced while a worker could still be using it.
+
+2. Missing loose shaders: a 256-entry, direct-mapped CPU table remembers only
+   definitive ENOENT/ENOTDIR misses for 250 ms. Key identity is always checked.
+   Stores invalidate the relevant miss; corrupt/existing files, OOM and transient
+   errors are retried normally. Starter lookup still runs on a remembered miss.
+   Newly created loose files can remain unseen for this bounded interval.
+   Metadata adds 4 KiB; negative results are never permanently cached.
+
+3. Uniform payloads: deleted, resized or evicted payload allocations can enter
+   an eight-slot spare pool, capped at 64 KiB. Active and spare storage together
+   stay within the original 256 KiB budget. Best-fit reuse avoids malloc/free
+   churn; pressure trims unused allocations and evicts active owners using the
+   existing LRU. Each new owner invalidates/overwrites old layout and data before
+   use. Spares retain CPU allocations only, with no GPU buffer/program lifetime.
+   Native circular-buffer reservation, binding and changed setter order remain.
+
+4. Production diagnostics: job-post batch counters and decoder counters/storage
+   compile only into diagnostics; production decoding no longer queries logging
+   state. Functional installed flags and decoder ownership atomics remain.
+   Counted job wakeups, single-post error fallback, decompressed bytes, native
+   decoder fallback and existing optional basic production logging are retained.
+
+5. Streaming lookup: a 256-entry atomic routing table adds 1 KiB. A route is a
+   window index, not copied metadata. Readers try-lock the real window and check
+   its identity and range before copying. Collisions, stale routes and lock
+   contention fall back to the original scan/native read. Observed continuation,
+   bounded read-ahead, header continuation markers and the 1 MiB window budget
+   remain. Routing requires no per-read allocation or physical cursor mutation.
+
+Local evidence
+--------------
+- Five host suites and six final linked ARM suites pass for BOTH ELF hashes.
+  The new local runner records every result. Packaging rejects stale ARM reports
+  and requires async/streaming and bounded-uniform evidence.
+- Real current-source queue with a host worker: 1,017 exact packed records,
+  concurrent ring reuse, caller-buffer mutation, duplicate/newest-key precedence,
+  slot/byte caps, OOM, oversized binaries, short writes, lost-descriptor retry,
+  torn append, startup failures and five-second sync cadence.
+- Real current-source miss/load code: TTL boundary and timer wrap, invalidation,
+  starter precedence and corrupt/OOM/transient-error retry behavior.
+- Frozen r243 versus current streaming source: 1,000 identical contained reads
+  take 8,000 versus 1,000 metadata probes in the fixture. This is lookup work,
+  not a device-time measurement. Each version also passes 4,800 concurrent reads,
+  exact returned bytes/ranges, collision/stale hints, header continuation,
+  short native reads, errors and boundary contracts.
+- Final ARM executes store/load/worker/publication glue: no append on GL with
+  an active worker, private worker fd, newest queued payload, OOM, full queue,
+  full-queue duplicate, resident/disk byte identity, reclamation and failed-writer
+  copy suppression. Exact native raw-DEFLATE output and contended native fallback
+  pass; production never queries logging state. Job-post/failure semantics pass.
+- Final ARM uniform packing checks deletion/growth reuse, 186-program pressure,
+  combined byte cap, eight-spare reuse and OOM fallback. Full packed bytes and
+  native setter order are retained in supported and rejected sparse layouts.
+- Existing preference/save readback and fault tests pass, including all 224
+  options combinations. Supplemental save faults, 383 starter lookups, audio
+  teardown, GPU-buffer retirement and texture checks pass. Data-builder smoke
+  tests pass. These checks do not execute native-game choice deserialization.
+- Both normal builds have no compiler warnings. GCC analyzer covers all 62 C
+  compilation units in both configurations. Its two prior ownership warnings
+  remain (glsl_replace_alloc and jda_alloc). Diagnostics also report a cache_init
+  allocation leak at the calloc null check after assuming success: the static
+  index remains reachable, initialized prevents repeated allocation, and only
+  one assignment publishes it. This is a reviewed analyzer path-merge warning,
+  not evidence of a lost allocation. No warning was suppressed in source.
+
+Limits and unchanged behavior
+-----------------------------
+No resolution, geometry, draw order, sampling, shader precision/math, lighting,
+animation rate, authored timing or cap change is introduced. No further engine
+policy overwrite is added. Original Android libraries and packaged artwork,
+runtime defaults and starter bytes are unchanged. Optional logging behavior from
+r241 remains: an existing data/mcsm/logging folder enables basic loader logs;
+performance observers require the separately labeled diagnostic build.
+
+These changes remove CPU graphics/IO/allocation overhead; they do not reduce
+the submitted scene's vertex/pixel work. Actual GPU usage, gameplay visual
+equivalence, loading-time savings and stable 30 FPS without drops are unmeasured.
+The earlier heap-corrupting writer remains unidentified; no all-crashes-fixed
+claim is established. GPU fences, Vita scheduler/filesystem behavior and native
+game choice reload still require a later authorized exact-build device check.

@@ -1,0 +1,84 @@
+MCSM 1.50 / r257 empty textures and vertex-array lifetime
+2026-10-14
+======================================================
+
+Scope: ongoing local crash/visual fixes. No Vita access or hardware testing.
+Native 960x544/30 FPS, SELECT-only Minecraft-font settings, authored fidelity and
+earlier save protections retained. Original engines/assets/saves/plugins and
+pinned SDK/vitaGL unchanged. Frozen r250-r256 revisions remain immutable.
+
+Independently reproduced frozen-r256 defects
+------------------------------------------
+1. Level-zero 2D definitions of 0x64, 64x0 and 0x0 request zero-byte allocations,
+   then native dimension-minus-one encoding describes up to 4096x4096 storage.
+   A modeled non-null zero-byte allocation yields no GL error. Empty BGRA with
+   non-null data incorrectly reports OOM in the old conversion path.
+2. Deleting the bound native VAO leaves cur_vao aimed at its freed CPU object.
+   A later element-buffer bind writes through this dangling pointer, damaging
+   allocator/free-list bytes. Repeated deletion queues its attribute pool twice
+   and attempts a second object free.
+3. Deletion can detach a bound texture from an FBO without invalidating cached
+   completeness. r257 invalidates affected caches before native texture deletion.
+
+Repairs
+-------
+Empty 2D base images keep their logical dimensions separate from the native GXM
+descriptor. A privately allocated 32-byte, eight-pixel linear row provides a valid
+1x1 opaque-black image; incomplete texture access requires RGBA(0,0,0,1). This is
+only for explicitly zero-sized images, never replacement of failed positive-size
+authored uploads. Format/type/internalformat/border checks precede mutation.
+Both mapped-heap failure, descriptor failure or full retirement queue preserve
+the previous texture, framebuffer references and logical state. Native age-based
+four-phase retirement is retained. Empty attached FBOs report incomplete and GPU
+draw/clear/read paths reject them. Nonzero subupdates reject. Pending texture-name
+deletion retains logical emptiness while surviving unbound FBOs hold its storage.
+Successful positive redefinition clears the empty state and refreshes references.
+RED/RG and R8/RG8 byte sizes also repack padded positive upload rows correctly.
+
+Primary API reference, sections 3.7.1 and 3.8.2:
+https://registry.khronos.org/OpenGL/specs/es/2.0/es_full_spec_2.0.pdf
+
+VAO creation retains the native 424-byte prefix/resetVao constructor and appends
+one intrusive registry link (428 bytes total on ARM). 1024 hash-bucket heads have
+no fixed live-object ceiling and need no second allocation. Private batch failure
+rolls back without publication. Binding validates names against live objects before
+native access; stale/unknown names report INVALID_OPERATION. Deletion restores
+the default when current, removes registry ownership before native destruction,
+ignores duplicate/unknown/zero names and retains native GPU-pool retirement.
+A full retirement queue reports OOM and keeps the object live/bound for retry.
+
+Local gates and evidence
+------------------------
+tools/tests/arm_empty_texture_revision.py executes actual frozen/current ARM
+loader/descriptor/FBO/collector paths: dimension underflow, eight formats across
+three zero-dimension combinations, invalid source pointers without reads, exact
+32-byte opaque-black storage, failure preservation, incomplete target rejection,
+pending references, busy retirement, valid redefinition and invalid parameters.
+tools/tests/arm_vertex_lifetime_revision.py executes native/current creation,
+binding, deletion, later element-buffer mutation and four-phase collection:
+dangling-pointer write and duplicate free reproductions, corrected bindings,
+stale names, duplicate batches, forty live objects and queue-saturation retry.
+arm_optimization_revision.py additionally verifies padded RED/RG/R8/RG8 rows.
+The final ELF hashes are bound into each report and required by packaging.
+
+Required freeze gates: both builds, 54 host/final-ARM suites, both 64-C-unit
+analyzers with the same five reviewed baseline warnings, supplemental save/audio/
+texture/retirement/quality tests, data-builder smoke tests and SELF/SFO/VPK/source
+integrity checks. Evidence: _AI_OUTPUTS/Codex/reviews/r257-empty-texture.
+OS/allocator/GXM endpoints are modeled. No GPU sampling or device acceptance.
+
+Remaining work / active goal
+---------------------------
+Only base level-zero 2D empty images are repaired here; cube/higher-mip/depth-zero
+paths and remaining vertex-buffer deletion/reference lifetimes need audit.
+next-buffer-delete-evidence.json now confirms that native ARRAY/ELEMENT/UNIFORM
+buffer deletion keeps each binding aimed at a freed CPU object. Modeled allocator
+reuse makes the existing subdata guard accept new bytes and write retired storage.
+This remaining defect is not fixed in r257; binding and surviving VAO references
+must be repaired together before this path is considered safe.
+The original chapter-load core's earlier corrupting writer remains unidentified.
+These are independently reproduced hazards, not conclusive attribution to that
+dump. Whole chapter/main-menu playthrough, GPU visual inspection, end-to-end
+choice reload/carryover, complete-scene OOM recovery and FPS remain unproved.
+Installed external Menu GPU test mod remains untouched. No never-crash or
+release-readiness claim. The user goal remains active; hardware testing deferred.

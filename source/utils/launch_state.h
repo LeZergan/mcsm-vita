@@ -50,11 +50,17 @@ uint64_t launch_state_last_present_age_ms(void);
 
 void launch_state_mark_scene_active(void);
 int launch_state_scene_active(void);
+/* The animated title is a scene too. Content checks stay offline until the
+ * boot script actually hands off through ResetGame to the menu/game. */
+void launch_state_note_script_reset(const char *first_script);
+int launch_state_local_content_ready(void);
 
 /* Marks which (potentially blocking) GL call is in progress so a render-thread
  * freeze can be pinpointed from the watchdog snapshot.
  * 0=idle 1=vglSwapBuffers 2=glLinkProgram 3=glCompileShader */
 #ifdef DEBUG_SOLOADER
+/* Watchdog-only64-byte diagnostic record; independent of formatted logging. */
+int launch_state_write_probe(void);
 void launch_state_mark_gl_phase(int phase);
 
 /* Records the in-flight draw (sets phase=3). If a GPU hang makes the draw block,

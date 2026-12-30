@@ -1,0 +1,26 @@
+AUDIT r322 (2026-12-18) - setup uses one folder
+
+USER DECISIONS
+- Setup must not pull files from around the Vita: only ux0:data/mcsm.
+- OBBs and chapter OBBs stay. They are streamed, never copied; deleting them
+  deletes the game (the user first asked to delete them, then chose to keep them).
+
+CHANGED
+- game_data.c: gather_downloads() -> unpack_downloads(), ZIPs in ux0:data/mcsm only,
+  not ones named save/backup. Nothing outside the folder is read or moved.
+- The folder is made before anything else. All three base files are checked before
+  the APK is installed; guide_missing_files() lists found/missing, note_wrong_files()
+  names wrong or half-copied files, mcsm_setup_guide() shows the two pages.
+- Loose episode 1 files still count as the base data (no OBBs needed).
+- "PUT GAME FILES HERE.txt" is written with the guide, removed after setup.
+
+TESTS
+- offline_downloads_revision rewritten (real unpacker + translations, all seven
+  languages, 511-byte dialog limit). Four deliberate breaks are all caught.
+- Suite 140/140 on both builds, 0 warnings, package check passes.
+- VPK  3c8d64ea40a5c5f05d3ce6fafea91f952b28ef2b02186e14a218f33d7dcd9490
+- Diag 5037e5f72254897c8befae80396a50f74eea9951b9ca23409a5d7a60afd0b8e1
+
+STILL OPEN
+- r322 has not run on a Vita: guide pages, Cross on them, new LiveArea, built-in
+  mods' first install. Otherwise as in AUDIT_r321.txt.

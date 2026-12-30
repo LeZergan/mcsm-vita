@@ -1,0 +1,82 @@
+MCSM 1.50 / r254 chapter resource and font fixes
+2026-10-14
+=============================================
+
+Scope: supplied offline pre-settings chapter-load crash, settings typography,
+continued concrete crash/visual fixes. Zero device access/testing/transfers. Keep
+native960x544/30, SELECT-only boot menu, prior fidelity/save protections and original
+engine/assets/saves/SDK/plugins. Frozen r250-r253 remain immutable.
+
+Offline crash evidence
+----------------------
+Input SHA25669D8F430F65532DB172FD5816B3695A7E1E4EB2D5BA11FACCB39E911E7A871E1.
+Gzip CRC passed. All mapped pages and thread/module/register notes are present;
+late system notes are truncated. Bounded parser retains only complete notes.
+The converted r252 diagnostic SELF load sizes131694/8d5b80 match so_loader exactly.
+The user identified latest pre-settings. Raw ELF size differences are conversion
+metadata, not evidence of another revision. Installed binary hash remains unavailable.
+
+Fault thread40010461 stop30004 PC e000ea36 LR e000f887 (kernel mspace free).
+Loader return810595f1 normalizes to __wrap_sceKernelSignalSema+99 immediately
+following vgl_free; cursor8198b938 is frame_purge_list+20008 (bucket2, second entry).
+Free argument62785000; the stack contains gl_swap and eglSwapBuffers.
+Allocator free-list links point into pixel-like data; corruption predates this free.
+The core cannot identify the earlier producer/write or prove the exact root cause.
+Do not call the fixes below conclusive attribution or all-chapter crash freedom.
+Evidence/reproducer: reviews/r254-chapter-crash/analyze_chapter_dump.py and JSON.
+
+Confirmed renderbuffer fixes
+---------------------------
+The pinned vitaGL driver uses256 permanent28-byte renderbuffer slots. Native delete
+queues depth/stencil storage but leaves ownership at+24 and pixels at+8/+12; native
+Gen only sets active. Duplicate deletion and slot reuse can therefore retire stale
+allocations again. Native Storage queues prior storage before validating format.
+All three are reproduced by executing frozen r252 ARM instructions.
+
+Link wrappers now validate slot/liveness, ignore repeated dead deletion and clear
+all slot fields only after native detachment/queue handoff. Generation initializes
+slots and fails an exhausted batch with zero IDs and GL_OUT_OF_MEMORY; count0
+leaves memory untouched. Bind checks target and current live slot.
+Storage validates target/format/dimensions before mutation and uses the SAME pinned
+native depth initializer/allocator off to the side. Both depth/stencil allocations
+must succeed before publishing; failed private candidates are freed directly while
+the old attachment stays live. Success transfers old pixels to the SAME four-phase
+retirement queue then publishes the new inline GXM surface. Queue saturation fails
+without an out-of-bounds write or changing the old surface. Native GPU retirement
+and allocator policy are retained. No fake success, skipped legitimate free or SDK
+code edit is introduced. Build-local metadata also exports renderbuffers only.
+
+The depth-texture shim consumed storage failure with glGetError and returned as if
+upload had succeeded. Failure now survives to the engine once; existing mapping and
+size remain intact after a failed resize. Missing binding/table exhaustion report
+errors. ARM regression also reproduces the old swallowed error and verifies retry
+ownership. These tests mock allocation and OS endpoints, not GPU execution.
+
+Font fix
+--------
+The r253 8px FreeType bake scaled an18-UPM bitmap font off its native2-unit grid,
+clipping strokes and dot/baseline geometry. The baker now samples original closed
+outline polygons at exact cell centres (nonzero winding), with integer advances,
+original counters, lowercase, accents and descenders. No hinting or antialiasing.
+Input remains the pinned OFL face/hash in third_party/minecraft_font/SOURCE.json.
+224 static glyphs and integer run rendering remain: no runtime font parsing/IO.
+The old r253 font fails source-grid goldens; current !/A/i/g/Latin-1 and224-glyph
+bounds pass. Actual current-C native960x544 General/Mods/error/empty-list previews
+were rendered and visually inspected. SELECT-only settings behavior, immediate
+Apply within the same boot, Cancel/save transactions and idle redraw suppression
+are retained. Local font regeneration uses isolated fonttools4.60.1 only.
+
+Validation / limits
+-------------------
+Production and diagnostic softfp builds,46 host/linked-ARM suites, both64-C-unit
+analyzers (the same five reviewed warnings), supplemental save/audio/texture/
+retirement/quality tests and data-builder smoke checks are required before freeze.
+Package gates bind ARM reports to exact final ELF hashes and validate SELF, SFO,
+VPK/source payloads and original SDK/engine hashes. Final evidence is in
+_AI_OUTPUTS/Codex/reviews/r254-chapter-crash. VPKs are local candidates.
+
+Still unproved: the exact earlier corruption writer in this core, complete native
+chapter/main-menu/choice-save carryover acceptance, GPU visual quality, OOM scene
+recovery, device font scanout/latency and sustained performance. No claim of perfect
+release readiness, unchanged FPS or impossible never-crash guarantee. Hardware
+validation remains deferred per user; installed external Menu GPU test mod untouched.

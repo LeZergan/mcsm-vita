@@ -48,7 +48,7 @@ int __system_property_get_soloader(const char *name, char *value);
 
 long syscall_soloader(long c, ...);
 
-void __stack_chk_fail_soloader();
+void __stack_chk_fail_soloader(void) __attribute__((noreturn));
 
 void abort_soloader();
 
@@ -70,6 +70,8 @@ int getpagesize(void);
 long sysconf_soloader(int name);
 int __isinf_soloader(double x);
 
+extern int g_mcsm_game_tid;
+int sched_yield_soloader(void);
 int setpriority_soloader(int which, int who, int prio);
 unsigned long getauxval_soloader(unsigned long type);
 
@@ -102,7 +104,7 @@ int statfs_soloader(const char *path, void *buf);
 
 ssize_t writev_soloader(int fd, const struct iovec *iov, int iovcnt);
 
-int sigsetjmp_soloader(void *env, int savemask);
+int sigsetjmp_soloader(void *env, int savemask) __attribute__((returns_twice));
 void siglongjmp_soloader(void *env, int val);
 
 #ifdef __cplusplus

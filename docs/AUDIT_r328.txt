@@ -1,0 +1,38 @@
+r328 (2026-12-22) - leaner chore values, and a correction to r327
+PC only. NOT measured on a Vita.
+
+CORRECTED (r327 fault, never released)
+- r327 left out the second script collection of a scene change whenever it was in the same
+  frame. Scene::UpdateScenes can start the scenes it adds between the two (ScriptManager::
+  Execute), and then shut another one down: that collection has work to do. Now the second
+  is left out only while the script heap has the exact size the first one left behind and
+  it is the same script engine. The diagnostics log says when both were kept.
+- On a full scene change UpdateScenes closes the script engine first, so the second one was
+  already empty there. The saving is left for SaveLoadManager::Update and for scenes removed
+  with nothing added. Of the 27-36 ms per hitch noted in AUDIT_r327, only part may remain.
+
+CHANGED (part of the chore bits 8 / 268435456)
+- The loader works out steps and straight lines between two keys itself (curves, mixed and
+  unsorted values stay with the engine), and sets a controller directly when it has no
+  children or mixers to tell. One comparison of the lists instead of two.
+- Instructions, engine / whole walk / moving values only (release build):
+    1 moving            152 /  333 / 212
+    1 fixed, 1 moving   237 /  433 / 212
+    4 fixed, 4 moving   894 / 1151 / 519   (r327: 1492 whole, 715 moving)
+    8 fixed, 2 moving  1022 / 1307 / 317   (r327: 1555, 417)
+    8 moving           1034 / 1302 / 935   (r327: 1875, 1303)
+  The whole walk still runs more instructions than the engine; it fetches memory ahead and
+  is only needed when a value reaches or leaves a key. A chore with one value stays dearer.
+
+TESTS
+- arm_frame_walk_revision.py now also covers looping, muted and active controllers, parents,
+  children, every key type, values outside 0..1, and scripts running between collections.
+- arm_chore_hold_revision.py: its stand-in controllers now always need the engine's setter.
+
+REVIEWED
+- r326 resource lookup and barriers, r327 list fetch-ahead: read again, nothing found.
+
+RESULT
+- 148/148 on both builds, 0 warnings, package check passes.
+- releases/local-2.0/MCSM-2.0.vpk sha256 e74da761eaf9f9a6f4e4af1e390ad2b28fa739558488b857431a552f562c9b96
+- r327 kept in releases/local-2.0-r327. Tester kit not changed: still r325.

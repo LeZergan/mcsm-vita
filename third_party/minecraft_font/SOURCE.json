@@ -1,0 +1,9 @@
+{
+  "repository": "https://github.com/IdreesInc/Minecraft-Font",
+  "revision": "261ac77fbf28796ca09c22eb83ecdfe386c4b838",
+  "sha256": {
+    "Minecraft.otf": "EBC7A7BE9F69479F02875AF1FE79A2B93CC868B83BE4F6369ECCEB45FABE5EE6",
+    "LICENSE": "5BF787B21C1A2CDEE6050D5A676B5A4E5EBE9CA630A43E5ADE8E8B05FE584A58"
+  },
+  "runtime": "Offline-baked bitmap subset; no OTF parsing or disk IO in the settings screen."
+}

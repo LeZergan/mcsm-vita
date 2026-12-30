@@ -1,0 +1,64 @@
+r345 (2026-12-23): the script engine's garbage collector waits less for memory. No Vita used, nothing
+measured on one.
+
+WHY
+- In the old recordings the script engine is 5% of the game thread in r317e, nearly all of it full
+  collections in the seconds of a scene change (up to a third of such a second). r332 made most of
+  them unnecessary; each of those left took about 28 ms.
+- New: a model of one collection on a PC. The engine's own script code runs in an emulator with the
+  game's own scripts loaded, and every memory access goes through a model of the caches (32 KB, and
+  1 MB of the shared 2 MB). It gives 17 to 23 ms, close to the recording, and three quarters of
+  that is waiting: small objects all over a heap that is larger than the cache.
+
+CHANGED
+- source/utils/script_gc.c: the collector does its work as before, in the same order. In front of its
+  two basic functions the loader fetches what comes next:
+    mark: everything an object refers to, and the arrays of the object after it;
+    sweep: strings from the lists further on; all other objects from the order written down in the
+    last sweep, because that one long list tells only one object at a time. 512 KB of memory.
+  Empty string lists (half of them) are not looked at by the engine any more.
+- Model, one full collection, for three speeds of the memory: 12.0 -> 9.2 ms, 17.3 -> 11.1 ms,
+  22.8 -> 13.0 ms (24 to 43% less), if a fetch waits when four are under way. If the processor
+  drops it instead: 15, 26 and 32% less. If only one could be under way there would be nothing to
+  gain (3% slower to 9% faster). The real gain is only known on a Vita. It concerns pauses at scene
+  changes, not the frame rate.
+- Put in only if both functions are byte for byte the known ones. Diagnostics build: the folder
+  ux0:data/mcsm/tune/gcahead_0 leaves it out.
+
+TESTS
+- arm_script_gc_revision.py (new, both builds): two engines side by side, 153 game scripts and a
+  script with tables, weak tables, finalizers, functions and coroutines; steps, full collections,
+  the other kind of collector, engine closed and opened again. After each of 76 steps the whole
+  5 MB heap is the same byte for byte.
+
+RELEASE CHECK
+- data-builder/ThirdParty/ttarchext holds a commercial DLL (Oodle), in oodle_dll.h and inside
+  ttarchext.exe; both are already in the public repository. 2.0 does not need them: the game's OBB
+  files are of the uncompressed kind. Nothing changed; to be decided by the owner.
+
+FOR THE NEXT SESSION ON A VITA
+- Log line "SCRIPTGC: next objects are fetched ahead". Compare a scene change with and without the
+  folder.
+
+RESULT
+- 198/198 on both builds, 0 warnings, package check passes.
+- releases/local-2.0/MCSM-2.0.vpk sha256 6d90a42c3d18e52d4e66aa8615fc85e40cde06915724737b7164e46355751c1e
+- r344 kept in releases/local-2.0-r344. Tester kit not changed: still r325.
+
+AFTER THE PACKAGE: SEARCHED AGAIN, NOTHING CHANGED
+The old recordings (r317c, r317c4, r317e) once more, by single instruction, with everything that r345
+replaces taken out.
+- 40 to 45% of the game thread is engine code nobody has changed, over hundreds of functions; the
+  largest is 2.7%. 15 to 17% of the game thread stands at or right after a read from memory.
+- Memory barriers, the one slow read in _ResolveSkeleton, the pools and the refresh rounds were at the
+  top; all were dealt with in r326 to r336. A refresh round has some 2 ms left to gain.
+- Time inside the system: 37% in the crowd is the 30 fps limit; in the storm mostly helper jobs of a load.
+- Page look-ups, modelled from the recorded samples (128 entries, oldest out; data pages were not
+  recorded, so assumed as many as code pages, or twice as many). How long one look-up takes on a Vita is
+  not known, so none of this can be turned into time yet:
+    the loader's busy functions side by side, 40 pages -> 11: 3 to 6% fewer misses. Not worth it: even
+    if look-ups took a tenth of a frame, some 0.2 ms at most, and the order of the linker has no switch.
+    the engine's busy functions side by side (800 functions, 400 KB, order learned from other scenes):
+    13 to 27% fewer in the crowd, 7 to 16% in the storm. This is the larger lever. It means moving
+    engine code that every patch here checks at its old place, so only after tune/pages has shown that
+    a look-up is expensive. (Built since, as a trial in the diagnostics build only: AUDIT_r346.txt.)

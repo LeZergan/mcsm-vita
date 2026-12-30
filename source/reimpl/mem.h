@@ -29,11 +29,16 @@ void free_soloader(void *ptr);
 void *malloc_soloader(size_t size);
 void *memalign_soloader(size_t alignment, size_t size);
 void *mmap(void *addr, size_t length, int prot, int flags, int fd, off_t offs);
+void *mmap2_soloader(void *addr, size_t length, int prot, int flags, int fd, unsigned pages);
 int munmap(void *addr, size_t length);
 void *realloc_soloader(void *ptr, size_t size);
 void *valloc_soloader(size_t size);
 
 void mem_stats_snapshot(char *out, size_t out_size);
+
+/* Failure-only recovery. Releases idle CPU staging, never live leases or GPU
+ * storage. Nonblocking metadata acquisition; returns bytes actually freed. */
+size_t mcsm_reclaim_idle_staging(void);
 
 #ifdef __cplusplus
 };

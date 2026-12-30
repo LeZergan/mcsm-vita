@@ -1,0 +1,54 @@
+r344 (2026-12-23): less work for the sound, and three rare faults from a review of r338 to r340.
+No Vita used, nothing measured on one.
+
+WHY
+- The sound threads run ahead of the game's helpers. By their own processor time they use about 22%
+  of a core in one old recording (r317c), 2 to 6% in two others (r317c4, r317e).
+  The log line "AUDIOMIX avg" (15 to 31 ms of 42.7) looks like far more, but it is time from start
+  to end: in most stretches only 9 to 19% of the slow mixes was work, the rest waiting. In one
+  stretch of r317c4 it was 87%.
+- 1674 samples of the sound threads during slow frames: 37% in the three-band equalizer, 17% in the
+  transform of the Vorbis decoder. Both work out one number at a time.
+
+CHANGED
+- source/utils/sound_fast.c, both in NEON, written from the mathematics:
+    equalizer, 24 dB setting: two channels at a time. 276 -> 83 instructions for a stereo sample;
+      estimated 390 -> 150 cycles with the waits. The settings 12 and 48 dB stay with the library.
+    transform: 72,400 -> 19,800 instructions for 1024 numbers, 6,800 -> 2,100 for 128.
+  If the shares of the samples hold, the sound needs about a third less work: at most some 7% of a
+  core, usually 1 to 2%. An estimate, from slow frames of old recordings. No big gain in frame rate.
+- Exactness: held against the same sums in double precision. Equalizer 1.3e-4 of the loudest sample
+  for ours, 1.2e-4 for the library's; transform 2.7e-7 against 5.2e-7. Not the same bits, no
+  difference to hear.
+- Both are put in only if the library is byte for byte the known one. Diagnostics build: the
+  folders ux0:data/mcsm/tune/soundeq_0 and soundturn_0 leave them out.
+
+REVIEW OF r338 TO r340 (independent). Nothing that damages saves. Three rare faults, fixed:
+- Out of files (about 60 may be open), the loader's own writes gave up where the engine's make room.
+  file_save now closes game files kept open for speed and tries again.
+  The list of earned trophies was not written again after a refused write: a trophy could be
+  forgotten if the console refused it too. The worker now tries again after 5 seconds, then 10, up
+  to about 5 minutes.
+- Out of memory, the kept pictures were not given back if another thread was busy with them at that
+  moment. It is now waited for, 20 ms at most.
+- Out of files, the file the helper thread was just closing did not count. It is waited for, 100 ms
+  at most.
+
+LOOKED AT, NOT CHANGED
+- Limiter (6%) and compressor (3%): each sample depends on the one before.
+
+- All threads together keep 1.3 to 1.4 of the 3 cores busy; the game thread alone runs 61 to 80% of
+  the time. Only less work on that thread makes a frame shorter.
+
+TESTS
+- new: arm_sound_fast (both builds; the library's own code beside ours), offline_ledger.
+- extended: offline_kept_reads, offline_save_endurance, arm_late_close.
+
+FOR THE NEXT SESSION ON A VITA
+- Log line "SOUND: faster parts in use=3". In the diagnostics build compare the processor time of the
+  sound threads (prof.log, cpu_us) with and without the two folders. Listen once to a scene with music and many voices.
+
+RESULT
+- 196/196 on both builds, 0 warnings, package check passes.
+- releases/local-2.0/MCSM-2.0.vpk sha256 5faa2c8077774907bb5304ddf325e901c5945a52db41827b42d5fcf2773d99e9
+- r342 kept in releases/local-2.0-r342. Tester kit not changed: still r325.

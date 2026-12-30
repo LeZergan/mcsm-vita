@@ -1,0 +1,154 @@
+MCSM 1.5 / r241 - loader lifecycle revision, 2026-10-01
+
+Result and scope
+----------------
+Production and diagnostic VPKs are built from the canonical MCSM_VITA_RELEASE.
+Finished packages go to D:\Мой диск\MCSM VITA and the workspace's frozen r241
+output directory. Local tests use host mocks and linked ARM instruction emulation.
+No Vita, Vita3K, device upload/install/launch, or device polling was performed.
+The SDK and pinned vitaGL archive were not modified. Older releases remain frozen.
+
+No visual changes were requested. Existing render resolution choices/defaults,
+shader sources/math/precision, sampling, effects, geometry, skinning, draw distance,
+native uniform allocation, draw order, synchronization and retirement remain intact.
+The successful render-FBO path is unchanged. EGL reports square pixel aspect at
+every existing boot resolution, matching the previous result for those resolutions.
+
+Confirmed fixes
+---------------
+1. Logging directory actually enables production INFO/WARN/OK/WAIT messages.
+   Previously these calls were compiled out even when logging/ existed.
+   DEBUG syscall spam stays compiled out. Folder absence avoids argument
+   evaluation, formatting, file IO, queue allocation and the logging worker.
+2. Small batches no longer sit indefinitely in RAM. A single low-priority worker
+   flushes every 250 ms. Routine producers do not hold the file IO lock. WARN
+   stays asynchronous; ERROR/FATAL explicitly flush. Worker creation/start failure
+   uses synchronous fallback. Writer startup is idempotent.
+3. Short writes, failed writes and failed reopen attempts retain the exact pending
+   tail. Bounded overload is reported. A reserved queue slot and whole-line eviction
+   retain the newest error/fatal message. Persistent card failure cannot guarantee
+   disk durability; queue capacity is 64 KiB when enabled, zero when disabled.
+4. Telemetry uses the same queue/fd instead of truncating/reopening loader.log
+   independently. Early startup messages survive telemetry_reset. Severity prefix
+   and message format are compiled separately; truncation cannot damage a printf
+   conversion. Android's disabled printf path skips formatting as well.
+5. Diagnostic Android recent-log slots and snapshots are synchronized. Atomic slot
+   assignment alone did not protect entry bytes or the saturating count from races.
+6. __mmap2 now converts Android's 4096-byte page offset to a checked byte offset;
+   it was incorrectly mapped directly to mmap. Actual ARM tests cover signed
+   32-bit off_t overflow. Anonymous mappings ignore fd/offset and are zeroed.
+   File mappings reject invalid fds and unaligned offsets, retain descriptor
+   position, finish short/EINTR reads, and zero an EOF tail. Returned addresses
+   have 4096-byte alignment.
+7. A bounded mapping registry prevents invalid/double munmap from reaching free.
+   A partial range can no longer free the surviving part of a live allocation.
+   Page-rounded full releases work. Partial heap-backed releases report ENOTSUP
+   and retain storage. This remains a compatibility mapper, not a full virtual
+   memory implementation: protection/fixed-address/shared-write semantics are
+   not implemented; the existing 24 MiB cap remains. Registry limit: 128 mappings.
+8. EGL config queries return one stable opaque config without a leaked strdup.
+   Zero-sized arrays are not overwritten; negative sizes/null outputs return
+   errors. Unknown query attributes now publish EGL_BAD_ATTRIBUTE.
+9. EGL context/surface tokens are tracked without caller-pointer dereferences or
+   free. Invalid, wrong-type, stale and double-destroy handles return EGL errors;
+   recycled slots receive new tokens. Exhaustion reports EGL_BAD_ALLOC. Limit:
+   64 live fake handles. Unbound error-free thread records can be reclaimed;
+   live bindings and pending errors are not evicted. This is the existing singleton
+   vitaGL compatibility layer, not independent hardware EGL contexts.
+10. Repeated eglInitialize no longer reallocates native pools/FBOs or starts more
+    maintenance workers. One initializer runs gl_init; concurrent callers wait.
+11. Failed render-FBO setup releases its framebuffer, depth/stencil and color
+    allocations. The normal 720x408 RGBA/depth-stencil/linear path is unchanged.
+12. Known missing-file lstat/access fallbacks avoid a second native stat probe.
+    Permission errors such as EACCES remain failures instead of turning into
+    success after a metadata query. Virtual st_blocks rounding uses 64-bit
+    arithmetic, including the signed 2 GiB boundary. Expected optional-file open
+    misses no longer flood WARN output.
+13. Runtime cleanup requires the verified pack to match the mounted generation.
+    A different fully valid generation cannot authorize removal of old-generation
+    sources or cleanup markers. Complete payload CRC verification is retained.
+14. Boot/performance log identity now says r241. Render-scale comments no longer
+    falsely claim graphics.txt controls the current loader: config.c uses fixed
+    defaults plus the boot menu's resolution/FPS/language choices.
+
+Engine overwrites and GPU audit
+------------------------------
+r240's 15 removed overrides and two removed production traces remain removed.
+source/patch.c is byte-identical to frozen r240. Named installer candidates remain
+101 production / 158 diagnostic, including conditional candidates, not observed
+runtime counts. Retained groups are inventoried in retained-engine-hook-groups.json.
+Save/resource redirects, offline services, Vita input, buffer lifetime, timing and
+existing quality policy cannot be removed merely because their implementations
+look large. No replacement quality policy was introduced.
+
+The supplied performance.log identifies r236, not r241. Its two whole-session
+CPU submission intervals average 41.62 and 36.83 ms. In session two, simulation
+averages 41.80 ms, render-inclusive 23.17 ms, swap 0.21 ms, and BeginScene 0.029 ms.
+These include loading/outliers and overlapping wall-time scopes. They are not
+steady gameplay benchmarks or GPU utilization. Short asynchronous submission
+calls do not prove GPU headroom; the logged 222 MHz GPU clock is not busy time.
+The final session already records 2,561,199 avoided uniform packing setters.
+
+Pinned-driver disassembly was checked for program/texture/uniform binding,
+depth/stencil/cull state, draw helpers and display blit. Native draw submissions,
+uniform reservation, scene boundaries, texture/program binds and fences remain.
+No speculative GXM state cache, draw skip, shader rewrite, lower resolution,
+effect removal or animation simplification was added. There is no new measured
+GPU-workload or FPS improvement claim. Exact source/hash evidence is gpu-evidence.json.
+
+Coverage and verification
+-------------------------
+Both production and diagnostic builds are warning-free; all 61 compilation units
+(60 C plus the C++ asset adapter) compile. GCC -fanalyzer ran on all 60 C units in
+both configurations with real include paths/defines and the softfp toolchain.
+Two ownership warnings in each configuration were reviewed: GLSL rewriters publish
+the new buffer to the caller, which frees it; Java arrays publish payload through
+their descriptor and are destroyed by jda_free/reference teardown. No warning
+suppression was added. Static analysis is not a proof that every bug is eliminated.
+
+Manual follow-up concentrated on module/startup lifetime, memory, EGL, asset/file
+fallbacks and cleanup, cache/descriptor ownership, native rendering/state/uniform
+packing and GPU retirement, logging/threading and engine installer groups. Source
+inventory and coverage records distinguish compiled/analyzed sources, the manually
+reviewed C++ adapter, tested C# builder and catalogued headers/noncompiled files.
+Legacy project copies remain references; their code was not rewritten.
+
+Passed current-source host suites: logger disabled/async/short-write/partial-write/
+reopen/allocation/worker failure, overload/crash tail and 400 concurrent producers;
+8000 concurrent Android history writes/snapshots; mmap offset/EOF/EINTR/error/
+alignment/128-slot exhaustion and unmap lifetime; permission-preserving virtual
+metadata probes and 2 GiB rounding; generation-safe cleanup; failed/successful
+render-FBO mock lifetimes. Existing archive cache, ELF/import, texture/PVRTC,
+pthread/descriptor concurrency, system/semaphore/writev/time64/JNI and shader
+source/ref-ownership suites also pass.
+
+All four linked ARM suites pass against BOTH final ELF hashes: crash/buffer/ABI
+guards, JNI/signature/array/statfs, native engine values/permanent continuations,
+and new EGL/mmap behavior. External OS/GL endpoints are explicitly mocked. Also
+passed: 614 linked ARM buffer-range cases and 12 collector rotations, pinned-driver
+texture mip/subimage regressions, 16 save IO fault cases, 383 starter-cache records
+and malformed seeds, seven audio teardown cases, and Windows data-builder smoke
+tests. None exercises the Vita GPU or actual target thread scheduler.
+
+Packaging verifies VPK CRC, SELF/SFO/title/version, pinned SDK archive and exact
+tested ELF hashes. Every non-eboot payload must match frozen r236 byte-for-byte.
+Source, symbols, packages, validation JSON and SHA256SUMS are frozen under r241.
+
+Use and remaining evidence
+--------------------------
+Use the production VPK for the usual build. Existing ux0:data/mcsm/logging/ enables
+logging/loader.log; the loader never creates that directory. The diagnostic VPK
+also writes logging/performance.log and enables optional observers/timers. Its
+instrumentation has overhead. Absence of logging/ disables both loggers.
+
+Local checks establish the listed fixes and operation-count/memory reductions.
+They do not establish hardware frame pacing, zero frame drops, visual equivalence
+on a Vita, or complete crash elimination. The original bad light-probe index is
+guarded; the separate mapped-heap crash's corrupting writer remains unidentified.
+No source evidence proves that the new mapping/ownership fixes caused that old
+crash. The r235 managed-uniform experiment and r233 matrix rewriting stay retired.
+When target validation is allowed again, useful evidence is the exact installed
+package hash plus warm/cold heavy scenes, transitions and save/load logs/dumps.
+
+Current paths: PROJECT_LAYOUT.txt / root PROJECT_MAP.txt / root AI_START_HERE.md.
+Evidence: _AI_OUTPUTS/Codex/reviews/r241-full-loader.

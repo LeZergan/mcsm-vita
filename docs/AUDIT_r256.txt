@@ -1,0 +1,82 @@
+MCSM 1.50 / r256 framebuffer lifetime and VAO failures
+2026-10-14
+===================================================
+
+Scope: continued crash/visual bug fixes under the active user goal. Local only;
+Vita testing stays deferred. Native960x544/30, SELECT-only Minecraft-font settings,
+authored fidelity and earlier save/resource guards stay. Original engines, archives,
+saves, plugins and pinned SDK/vitaGL unchanged; frozen r250-r255 immutable.
+
+Five frozen-r255 defect groups reproduced
+----------------------------------------
+1. Deleting a renderbuffer with an unbound FBO still referencing its inline surface
+   queues the live pixels and clears/recycles that slot. A new smaller renderbuffer
+   changes the old FBO's surviving surface pointer without updating its color size.
+2. Native framebuffer status checks only whether a color reference exists. They
+   return COMPLETE for unallocated color, empty/mismatched depth and an invalid
+   query target. These can reach writes with missing/undersized storage.
+3. Unsupported compressed color attachment sets GL_INVALID_ENUM but still retains
+   a color reference and returns COMPLETE. Native fallback RGBA output is larger
+   than compressed storage, making a later write unsafe.
+4. Native VAO creation passes failed vglMalloc(424) directly to resetVao, which writes
+   through NULL. There is no CPU-allocation check in either native batch arm.
+5. A failed native VAO GPU attribute-pool allocation still returns a nonzero object
+   whose attribute pointers refer to NULL/near-zero storage.
+
+Fixes and preserved behavior
+----------------------------
+Renderbuffer public-name deletion now removes its binding and detaches bound read/
+draw FBOs. Surviving unbound native FBO references retain its actual surface and
+slot. A pending object is not bindable/IsRenderbuffer-visible/recyclable; repeated
+name deletion is harmless. Last FBO detach/replacement/destruction calls the same
+native deletion and retirement exactly once. Native four-phase collector horizon
+and physical one-depth/stencil-surface-per-FBO model are retained. No earlier GPU
+free is introduced. Valid objects and pointer-name ABI remain native.
+
+Cached framebuffer completeness validates real color allocation, the exact pinned
+native color-format mapping, and live depth storage/dimensions. Invalid target
+returns0 plus GL_INVALID_ENUM; compressed/non-renderable formats report UNSUPPORTED;
+empty and mismatched attachments report their incomplete status. Mutations invalidate
+the cache, including same-address renderbuffer resize, texture relocation and FBO
+reference changes. Default display framebuffer stays complete. Draw/clear/read/blit
+and internal custom-shader draws reject incomplete targets BEFORE native access,
+reporting GL_INVALID_FRAMEBUFFER_OPERATION. Valid dimensions/formats remain enabled;
+no rendering feature or visual/performance selector is removed. Cached valid checks
+are bounded CPU lookups, not GXM queries or scans on every draw.
+
+VAO generation validates count/output, checks the424-byte CPU object allocation,
+runs the SAME native resetVao constructor and checks its GPU pool at+412. Failure
+frees only unpublished private objects/pools, zeroes batch outputs and reports OOM;
+it preserves current VAO and does not queue phantom GPU work. Nine-object batch,
+zero/negative counts, first/partial CPU failure and GPU pool failure are covered.
+
+Evidence and required freeze gates
+----------------------------------
+tools/tests/arm_framebuffer_lifetime_revision.py compares frozen-r255 with final
+linked r256. It executes native generation/storage/attachment/resetVao and actual
+wrapper bodies. Shared unbound references, bound deletion, duplicate deletion,
+pending names, slot reuse, final detach/FBO delete and four-phase free-once checks
+pass. Completeness cache changes, unsupported compressed output, incomplete draw/
+clear/read/blit rejection and valid/display forwarding pass. Native constructor
+metadata, binding preservation and partial/private batch cleanup pass.
+Allocator/kernel/GXM endpoints are modeled; GPU execution is not acceptance.
+Required: both softfp builds,50 host/final-ARM suites, both64-C-unit analyzers with
+the same five reviewed baseline warnings, supplemental save/audio/texture/collector/
+quality tests and data-builder smoke tests. Final reports bind exact ELF hashes;
+package verifies SELF/SFO/VPK/source contents plus original SDK/engine identities.
+Evidence: _AI_OUTPUTS/Codex/reviews/r256-framebuffer-lifetime.
+
+Goal remains active / remaining work
+-----------------------------------
+No main/chapter playthrough, GPU visual inspection, end-to-end choice reload/carryover,
+whole-scene OOM recovery or FPS measurement occurred. The supplied earlier core's
+originating corruption operation remains unidentified; fixes are independently
+reproduced hazards, not conclusive dump-writer attribution. No never-crash or final
+release-readiness claim. Installed external Menu GPU test mod remains untouched.
+
+Additional next-audit evidence: next-empty-texture-evidence.json executes frozen
+r255 glTexImage2D with requested0x64 and modeled non-NULL zero-byte allocation. It
+publishes a descriptor decoding as4096x64 with no GL error. This zero-width texture
+path is not repaired by r256. Empty texture definition/sampling and remaining vertex
+object deletion/binding lifetimes need further work. This is an incremental local
+candidate, not completion of the user's ongoing bug-fixing objective.

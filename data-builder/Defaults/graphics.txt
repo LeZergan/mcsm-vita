@@ -84,6 +84,20 @@ advanced_fbfetch_zero    = off       # on fixes solid-white glass/lights
 # ANIMATION: 1=full rate | 2=half rate | 3=third rate (explicit Advanced choice)
 #
 # ============================================================================
+#   CROWD RENDERING AND MOTION                         OPTIONAL / ADVANCED
+# ============================================================================
+#
+#   These options work with every profile. Keep the defaults for normal play.
+
+vb_ring        = on      # reuse idle mesh storage instead of waiting for the GPU
+anim_dt_repair = on      # correct long frames, leave ordinary playback alone
+anim_dt_snap   = auto    # auto | on | off
+
+#   Auto smooths small timing variations in Performance with vsync enabled.
+#   Use off to keep native timing between hitches. Normal profiles update every frame.
+#   Set vb_ring to off to compare graphics glitches in crowded scenes.
+#
+# ============================================================================
 #   RESET
 # ============================================================================
 #

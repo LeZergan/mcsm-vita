@@ -1,202 +1,158 @@
-/*
- * Copyright (C) 2022-2024 Volodymyr Atamanenko
- *
- * This software may be modified and distributed under the terms
- * of the MIT license. See the LICENSE file for details.
- */
-
+/* Copyright (C) 2022-2024 Volodymyr Atamanenko. MIT; see LICENSE.
+ * Optional logging: no directory creation, allocations, or worker when disabled.
+ * Producers only format and queue. The worker owns card IO; short writes retain
+ * their unwritten tail. Errors/fatal events explicitly drain the queue. */
 #include "utils/logger.h"
 #include "utils/utils.h"
-#include "utils/config.h"   /* mcsm_flag_raw -- the non-logging reader */
-
+#ifdef __vita__
+#include <psp2/kernel/processmgr.h>
+#endif
 #include <psp2/io/fcntl.h>
+#include <psp2/io/stat.h>
 #include <psp2/kernel/clib.h>
 #include <psp2/kernel/threadmgr.h>
-
 #include <stdbool.h>
 #include <stdatomic.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
 
-static SceKernelLwMutexWork _log_mutex;
-static atomic_bool _log_mutex_ready = ATOMIC_VAR_INIT(false);
-static SceUID _log_fd = -1;
+#define LOG_CAP 32768u
+#define LOG_LINE 2048u
+static SceKernelLwMutexWork queue_lock, io_lock;
+static atomic_int diagnostics_enabled, asynchronous;
+static atomic_bool worker_attempted;
+static SceUID log_fd = -1;
+static char *queued, *pending;
+static unsigned queued_bytes, pending_bytes, pending_offset, dropped;
 
-// Buffer A is used to adjust the format string.
-static char buffer_a[2048];
-// Buffer B is used to compile the final log using the updated format string.
-static char buffer_b[2048];
-
-/* Complete logging kill-switch: if settings/nolog.txt exists, ALL logging
- * (file + debug console) is suppressed so we can definitively rule logging out as
- * a performance factor. Checked once, lazily, under the log mutex. */
-static int _log_enabled = -1; /* -1 unchecked, 1 enabled, 0 disabled */
-static int log_enabled_locked(void) {
-    if (_log_enabled < 0) {
-        /* game.txt `logging`. Read through mcsm_flag_raw(), NOT mcsm_game():
-         * this runs under the log mutex, and the normal parser writes a summary
-         * line through l_info -- which would re-enter the logger while it holds
-         * that lock. The raw reader neither logs nor opens anything else. */
-        _log_enabled = mcsm_flag_raw("game.txt", "logging", 1);
+void mcsm_logging_init(void) {
+    SceIoStat st;
+    int enabled = sceIoGetstat(DATA_PATH "logging", &st) >= 0 && SCE_S_ISDIR(st.st_mode);
+    if (enabled) {
+        queued=malloc(2u*LOG_CAP);
+        if (!queued) enabled=0;
+        else pending=queued+LOG_CAP;
     }
-    return _log_enabled;
+    /* Initialization runs once, before every other loader/engine worker. */
+    if (enabled && sceKernelCreateLwMutex(&queue_lock,"log_queue",0,0,NULL) < 0) enabled=0;
+    if (enabled && sceKernelCreateLwMutex(&io_lock,"log_io",0,0,NULL) < 0) {
+        sceKernelDeleteLwMutex(&queue_lock); enabled=0;
+    }
+    if (!enabled) { free(queued); queued=pending=NULL; }
+    atomic_store_explicit(&diagnostics_enabled,enabled,memory_order_release);
+}
+int mcsm_logging_enabled(void) {
+    return atomic_load_explicit(&diagnostics_enabled,memory_order_relaxed);
 }
 
-/* Diagnostic flush-every-line mode: if settings/logsync.txt exists, EVERY
- * log line is flushed to disk immediately (no RAM batching). Lets us see the
- * exact pre-hang/pre-crash tail when a boot hangs (which never flushes the
- * accumulated buffer). Costs write latency, so only for debugging — not the
- * shipping default. Checked once, lazily, under the log mutex. */
-static int _log_sync = -1; /* -1 unchecked, 1 sync-every-line, 0 batched */
-static int log_sync_locked(void) {
-    if (_log_sync < 0) {
-        /* game.txt `log_sync`; raw reader for the same re-entrancy reason as above. */
-        _log_sync = mcsm_flag_raw("game.txt", "log_sync", 0);
-    }
-    return _log_sync;
-}
-
-static void log_open_file_locked(void) {
-    if (_log_fd >= 0) {
-        return;
-    }
-
-    _log_fd = sceIoOpen(DATA_PATH "loader.log", SCE_O_WRONLY | SCE_O_CREAT | SCE_O_APPEND, 0644);
-    if (_log_fd < 0) {
-        _log_fd = sceIoOpen("ux0:data/loader.log", SCE_O_WRONLY | SCE_O_CREAT | SCE_O_APPEND, 0644);
-    }
-    if (_log_fd < 0) {
-        _log_fd = sceIoOpen("ux0:/data/loader.log", SCE_O_WRONLY | SCE_O_CREAT | SCE_O_APPEND, 0644);
-    }
-}
-
-/* PERF 2026-06-29: previously every l_info did a synchronous sceIoWrite to the
- * ux0 memory card from the render/sim thread. Memory-card write latency spikes
- * intermittently to tens of ms -> periodic frame dips (the gameplay stutter).
- * Batch log text into a RAM buffer and flush in bulk: one sceIoWrite per ~28KB
- * instead of per line. Important events (WARN/ERROR/FATAL) force a flush so the
- * pre-crash tail is preserved. Buffer + fd are only touched under _log_mutex. */
-#define LOG_ACCUM_CAP 32768
-static char _log_accum[LOG_ACCUM_CAP];
-static size_t _log_accum_len = 0;
-
-static void log_flush_locked(void) {
-    if (_log_fd >= 0 && _log_accum_len > 0) {
-        sceIoWrite(_log_fd, _log_accum, _log_accum_len);
-        _log_accum_len = 0;
-    }
-}
-
-static void log_write_file_locked(const char *line, int force_flush) {
-    log_open_file_locked();
-    if (_log_fd < 0 || !line) {
-        return;
-    }
-
-    size_t n = sceClibStrnlen(line, sizeof(buffer_b));
-    if (n == 0) {
-        return;
-    }
-    /* A single line larger than the buffer: flush then write it directly. */
-    if (n >= LOG_ACCUM_CAP) {
-        log_flush_locked();
-        sceIoWrite(_log_fd, line, n);
-        return;
-    }
-    if (_log_accum_len + n > LOG_ACCUM_CAP) {
-        log_flush_locked();
-    }
-    sceClibMemcpy(_log_accum + _log_accum_len, line, n);
-    _log_accum_len += n;
-
-    if (force_flush || _log_accum_len >= (LOG_ACCUM_CAP - 2048)) {
-        log_flush_locked();
-    }
-}
-
-void log_reset_file(void) {
-    if (_log_fd >= 0) {
-        log_flush_locked();
-        sceIoClose(_log_fd);
-        _log_fd = -1;
-    }
-    _log_accum_len = 0;
-
-    SceUID fd = sceIoOpen(DATA_PATH "loader.log", SCE_O_WRONLY | SCE_O_CREAT | SCE_O_TRUNC, 0644);
-    if (fd < 0) {
-        fd = sceIoOpen("ux0:data/loader.log", SCE_O_WRONLY | SCE_O_CREAT | SCE_O_TRUNC, 0644);
-    }
-    if (fd < 0) {
-        fd = sceIoOpen("ux0:/data/loader.log", SCE_O_WRONLY | SCE_O_CREAT | SCE_O_TRUNC, 0644);
-    }
-    if (fd >= 0) {
-        sceIoClose(fd);
-    }
-
-}
-
-void _log_print(int t, const char* fmt, ...) {
-    if (!atomic_load_explicit(&_log_mutex_ready, memory_order_relaxed)) {
-        int ret = sceKernelCreateLwMutex(&_log_mutex, "log_lock", 0, 0, NULL);
-        if (ret < 0) {
-            sceClibPrintf("Error: failed to create log mutex: 0x%x\n", ret);
-            return;
+void mcsm_logging_flush(void) {
+    if (!mcsm_logging_enabled()) return;
+    /* Lock order is always IO -> queue. Producers release queue before flushing.
+     * Keep IO outside queue_lock so slow cards do not stall routine producers. */
+    sceKernelLockLwMutex(&io_lock,1,NULL);
+    for (unsigned pass=0;pass<2;++pass) {
+        if (pending_offset==pending_bytes) {
+            sceKernelLockLwMutex(&queue_lock,1,NULL);
+            pending_bytes=queued_bytes; pending_offset=0;
+            sceClibMemcpy(pending,queued,queued_bytes); queued_bytes=0;
+            sceKernelUnlockLwMutex(&queue_lock,1);
         }
-        atomic_store_explicit(&_log_mutex_ready, true, memory_order_relaxed);
-    }
-    sceKernelLockLwMutex(&_log_mutex, 1, NULL);
-
-    if (!log_enabled_locked()) {
-        sceKernelUnlockLwMutex(&_log_mutex, 1);
-        return;
-    }
-
-    const char *tag = "INFO";
-    switch (t) {
-        case LT_DEBUG:
-            tag = "DEBUG";
-            break;
-        case LT_INFO:
-            tag = "INFO";
-            break;
-        case LT_WARN:
-            tag = "WARN";
-            break;
-        case LT_ERROR:
-            tag = "ERROR";
-            break;
-        case LT_FATAL:
-            tag = "FATAL";
-            break;
-        case LT_SUCCESS:
-            tag = "OK";
-            break;
-        case LT_WAIT:
-            tag = "WAIT";
-            break;
-        default:
-            if (atomic_load_explicit(&_log_mutex_ready, memory_order_relaxed)) {
-                sceKernelUnlockLwMutex(&_log_mutex, 1);
+        if (!pending_bytes) break;
+        if (log_fd<0) log_fd=sceIoOpen(DATA_PATH "logging/loader.log",SCE_O_WRONLY|SCE_O_CREAT|SCE_O_APPEND,0644);
+        if (log_fd<0) break;
+        while (pending_offset<pending_bytes) {
+            int rc=sceIoWrite(log_fd,pending+pending_offset,pending_bytes-pending_offset);
+            if (rc<=0) {
+                /* Retry remaining bytes on the next tick using a fresh fd.
+                 * APPEND prevents a reopened handle overwriting history. */
+                sceIoClose(log_fd); log_fd=-1; break;
             }
-            return;
+            pending_offset+=(unsigned)rc;
+        }
+        if (pending_offset<pending_bytes) break;
     }
+    sceKernelUnlockLwMutex(&io_lock,1);
+}
 
-    sceClibSnprintf(buffer_a, sizeof(buffer_a), "[%s] %s\n", tag, fmt);
+/* Startup-only reset precedes start() and every writer. */
+void log_reset_file(void) {
+    if (!mcsm_logging_enabled()) return;
+    SceUID fd=sceIoOpen(DATA_PATH "logging/loader.log",SCE_O_WRONLY|SCE_O_CREAT|SCE_O_TRUNC,0644);
+    if (fd>=0) sceIoClose(fd);
+}
 
-    va_list list;
-    va_start(list, fmt);
-    sceClibVsnprintf(buffer_b, sizeof(buffer_b), buffer_a, list);
-    va_end(list);
-
-    /* Flush to disk immediately only for important events; INFO/DEBUG just
-     * accumulate in RAM (flushed in bulk). Skip the per-line sceClibPrintf for
-     * routine logs — it goes to the kernel debug console and adds hot-path cost
-     * for no benefit on a retail unit; keep it for errors. */
-    const int important = (t == LT_WARN || t == LT_ERROR || t == LT_FATAL);
-    if (important) {
-        sceClibPrintf("%s", buffer_b);
+static int log_worker(SceSize args,void *argp) {
+    (void)args; (void)argp;
+    for (;;) {
+        sceKernelDelayThread(250000);
+        mcsm_logging_flush();
     }
-    log_write_file_locked(buffer_b, important || log_sync_locked());
-
-    if (atomic_load_explicit(&_log_mutex_ready, memory_order_relaxed)) {
-        sceKernelUnlockLwMutex(&_log_mutex, 1);
+    return 0;
+}
+void mcsm_logging_start(void) {
+    if (!mcsm_logging_enabled()) return;
+    bool expected=false;
+    if (!atomic_compare_exchange_strong_explicit(&worker_attempted,&expected,true,
+            memory_order_relaxed,memory_order_relaxed)) return;
+    SceUID tid=sceKernelCreateThread("mcsm_log_flush",log_worker,0x10000100,0x10000,0,0,NULL);
+    if (tid>=0) {
+        atomic_store_explicit(&asynchronous,1,memory_order_release);
+        if (sceKernelStartThread(tid,0,NULL)>=0) return;
+        atomic_store_explicit(&asynchronous,0,memory_order_release);
+        sceKernelDeleteThread(tid);
     }
+    l_error("LOG: background writer unavailable; using synchronous fallback");
+}
+
+void _log_print(int t,const char *fmt,...) {
+    if (!mcsm_logging_enabled() || !fmt || (unsigned)t>LT_WAIT) return;
+    static const char *const tags[]={"DEBUG","INFO","WARN","ERROR","FATAL","OK","WAIT"};
+    char line[LOG_LINE];
+    int prefix=sceClibSnprintf(line,sizeof(line),"[%s] ",tags[t]);
+    if (prefix<0 || (unsigned)prefix>=sizeof(line)-2) return;
+    va_list ap; va_start(ap,fmt);
+    /* The return value is the formatted byte count. Use the already-linked
+     * C formatter consistently with the performance reporter: some emulator
+     * SceClibVsnprintf implementations return success(0) after writing text,
+     * which would otherwise discard every message body from the queue. */
+    int rc=vsnprintf(line+prefix,sizeof(line)-(unsigned)prefix-1,fmt,ap);
+    va_end(ap);
+    if (rc<0) return;
+    unsigned n=(unsigned)prefix+(unsigned)rc;
+    if (n>sizeof(line)-2) n=sizeof(line)-2;
+#ifdef __vita__
+    /* Milliseconds since the start, so a log shows where a slow load spent its time. */
+    if (n<sizeof(line)-16) {
+        int at=sceClibSnprintf(line+n,14," @%u",(unsigned)(sceKernelGetProcessTimeWide()/1000u));
+        if (at>0 && at<14) n+=(unsigned)at;
+    }
+#endif
+    line[n++]='\n'; line[n]=0;
+
+    sceKernelLockLwMutex(&queue_lock,1,NULL);
+    if (dropped && LOG_CAP-queued_bytes>=128u+n) {
+        int count=sceClibSnprintf(queued+queued_bytes,LOG_CAP-queued_bytes,
+            "[WARN] LOG: %u lines dropped while output queue was full\n",dropped);
+        if (count>0 && (unsigned)count<LOG_CAP-queued_bytes) { queued_bytes+=(unsigned)count; dropped=0; }
+    }
+    /* Keep a slot for a crash message even if routine traffic filled the queue.
+     * If IO is failing and repeated errors exhaust it, evict complete oldest
+     * queued lines rather than dropping the newest error/fatal tail. */
+    const int critical=t==LT_ERROR || t==LT_FATAL;
+    if (critical && n>LOG_CAP-queued_bytes) {
+        unsigned remove=0;
+        while (remove<queued_bytes && n>LOG_CAP-queued_bytes+remove) {
+            while (remove<queued_bytes && queued[remove++]!='\n') {}
+            if (dropped!=~0u) ++dropped;
+        }
+        sceClibMemmove(queued,queued+remove,queued_bytes-remove); queued_bytes-=remove;
+    }
+    const unsigned limit=critical?LOG_CAP:LOG_CAP-LOG_LINE;
+    if (queued_bytes<=limit && n<=limit-queued_bytes) { sceClibMemcpy(queued+queued_bytes,line,n); queued_bytes+=n; }
+    else if (dropped!=~0u) ++dropped;
+    sceKernelUnlockLwMutex(&queue_lock,1);
+    if (t==LT_ERROR || t==LT_FATAL) sceClibPrintf("%s",line);
+    if (t==LT_ERROR || t==LT_FATAL || !atomic_load_explicit(&asynchronous,memory_order_acquire))
+        mcsm_logging_flush();
 }

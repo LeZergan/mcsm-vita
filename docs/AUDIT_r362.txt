@@ -1,0 +1,61 @@
+Minecraft Story Mode 2.0 | r362 physical buttons | 2026-12-26
+
+ASKED
+Quality-of-life only. Rework the button bindings so the physical buttons do the
+work and the rear touch pad is not needed so often.
+
+WHAT THE GAME REALLY LISTENS TO
+All 54 input maps and 765 scripts of the 8 episodes were read. L2/R2 matter in
+two places only, everywhere else L1/R1 or a face button does the same:
+- Crafting, Episodes 4 to 8: R2 crafts, L1/R1 turn the recipe pages. In Episodes
+  1 to 3 all four buttons craft.
+- Statistics menu: L2/R2 change the episode; its L1/R1 handlers are empty.
+R3 does one thing: it calls Reuben in the woods of Episode 1. Nothing uses L3 or
+Select. Quick-time prompts ask for face buttons and directions only. The archery
+scripts (R2 or Cross fires) are never started by any scene.
+
+CHANGED
+1. Rear touch pad off as shipped. Layouts are now Default, With rear touch, and
+   L / R as triggers. "No rear touch" (L = R2) is gone from the list; a console
+   that saved it keeps it, shown as Custom.
+2. R crafts. While the game shows its "craft" prompt (only with a finished
+   recipe on the table) R does what R2 does; otherwise it turns the page. L is
+   always the previous page. Done in Lua, right before an input map is switched
+   on (button_policy.h, hook on luaInputMapperActivate). Skipped with
+   `shoulders = both` in game.txt, which sends both buttons already.
+3. L and R change the episode in the statistics.
+4. Select is R3.
+5. Saved controls: files from before this build move to the new default only if
+   both shoulders and all four corners were as shipped. Other choices in them
+   (confirm button, sticks, any button) stay. Record version 3, same size.
+6. Old fault, found on the way: version 1 files were always refused as damaged,
+   because the converted record was checked before it had a checksum.
+7. Pictures (mod MCSM Vita Essentials): L and R instead of L1 and R1 on the recipe
+   pages, and no rear pad under the console on the in-game controls page. The
+   changed ZIP installs itself over the old one.
+
+LEFT ALONE ON PURPOSE
+- SELECT+L / SELECT+R still switch the shoulders. It is a way out if the crafting
+  change does not work on hardware.
+- L and R in a quick-time event with a cursor act on release, as the game's own
+  map says. Every timed prompt uses a face button.
+- Saving, rendering, sound, frame pacing: nothing changed.
+
+TESTS
+- offline_button_policy_revision: the policy with the game's own Crafting (8),
+  menu dispatcher (3) and statistics (5) scripts in real Lua 5.2. It first shows
+  the fault (R only turns the page), then the fix.
+- arm_button_policy_revision: the compiled hook on both builds.
+- offline_runtime_settings_revision: control files of versions 1, 2 and 3,
+  damaged and newer ones.
+- offline_controls_revision: with the shipped controls a finger on the rear pad
+  does nothing and Select sends R3.
+- Settings pages: the new texts looked at in all 7 languages, with width checks.
+
+NOT CHECKED
+Nothing here ran on a Vita. Check first: R in the Episode 4 diamond-tool crafting.
+
+RESULT
+- 215/215 on both builds, 0 warnings, package check passes.
+- releases/local-2.0/MCSM-2.0.vpk sha256 bfb5ba789cf17d9979226ffe863c5701ad152eb4617940657e0daf37d8aa9e04
+- r361 kept in releases/local-2.0-r361. Tester kit not changed: still r325.

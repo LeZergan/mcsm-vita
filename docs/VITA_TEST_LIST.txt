@@ -1,0 +1,41 @@
+Minecraft Story Mode 2.0 | what to check on a Vita before release | r364
+
+r364 ran on a Vita on 2026-12-30. Done: 2, Rewind, choices within one session, the
+main menu twice (part of 1), sign-in (part of 13). Everything else is still open.
+Install over the old version; saves and settings stay. About 45 minutes.
+Copy ux0:data/mcsm/Temp to the PC first, so nothing can be lost.
+
+MUST WORK (stop the release if one fails)
+ 1. The LiveArea opens. Tapping the logo starts the game, and the game reaches the main
+    menu twice in a row. Tapping the gear opens Settings.
+ 2. An old save loads and goes on from the right place.
+ 3. Play past a "saving" sign, close the game with the PS button, open it again:
+    Continue starts at that place.
+ 4. Choices: make a choice in one session, restart, and check that later scenes and the
+    end-of-episode screen know it. Start Episode 3 of a playthrough where Petra was
+    saved: Petra must be there, not Gabriel (GitHub issue 12).
+ 5. Episode 4 to 8 crafting: with a finished recipe R crafts it, without one R turns the
+    page and L goes back. (Episode 4 diamond tools: GitHub issue 13.)
+ 6. Restart an episode from the episode menu.
+ 7. First setup from nothing: APK, two OBBs, one episode ZIP.
+ 8. 30 minutes of play in one go, with two or three episode or scene changes.
+
+SHOULD WORK
+ 9. Close the game while the "saving" sign shows, five times. After each start Continue
+    and "restart episode" still work.
+10. Sticks and buttons still react after the PS button, after standby and after the
+    keyboard. The rear pad does nothing.
+11. Settings: change language, sound and picture in the game, restart, still set.
+12. Set the Vita to a language the game does not have, such as Italian: the game is
+    in English.
+13. Mods page: turn one mod off and on. Online Account: sign in, percentages show.
+14. A trophy unlocks.
+
+LOOK AND SPEED
+    LiveArea: the logo is in one piece (half of it is part of the background).
+15. The EnderCon crowd in Episode 1 and the storm: about the same or
+    better than r348 (it had 27.5 fps on the walk used for comparing).
+16. Camera cuts: no character moving into place in the first picture.
+17. Shorter stop at an autosave than before.
+
+If something fails: note the place and the time, and copy ux0:data/mcsm/loader.log.

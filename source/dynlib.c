@@ -1,4 +1,4 @@
-﻿/*
+/*
  * Copyright (C) 2021      Andy Nguyen
  * Copyright (C) 2021      Rinnegatamante
  * Copyright (C) 2022-2024 Volodymyr Atamanenko
@@ -13,6 +13,7 @@
  * @brief Resolving dynamic imports of the .so.
  */
 
+#include "reimpl/fastdiv.h"
 #include <psp2/kernel/clib.h>
 #include <psp2/kernel/threadmgr.h>
 #include <stdio.h>
@@ -39,7 +40,9 @@
 #include <so_util/so_util.h>
 #include <utime.h>
 
+#include "utils/crowd_perf.h"
 #include "utils/glutil.h"
+#include "utils/buffer_guard.h"
 #include "utils/utils.h"
 #ifdef USE_PVR_PSP2
 #include "utils/pvr_init.h"
@@ -215,7 +218,10 @@ static int inflateInit2_soloader_(mz_streamp stream, int window_bits, const char
 }
 
 static int inflateReset2_soloader(mz_streamp stream, int window_bits) {
-    inflateEnd(stream);
+    if (!stream || !stream->state || (window_bits != MZ_DEFAULT_WINDOW_BITS &&
+        window_bits != -MZ_DEFAULT_WINDOW_BITS)) return MZ_STREAM_ERROR;
+    int rc = inflateEnd(stream);
+    if (rc != MZ_OK) return rc;
     return inflateInit2(stream, window_bits);
 }
 
@@ -249,7 +255,41 @@ static void *gzopen_soloader(const char *path, const char *mode) {
 void glBlendColor(GLfloat r, GLfloat g, GLfloat b, GLfloat a) { (void)r; (void)g; (void)b; (void)a; }
 void glDetachShader(GLuint program, GLuint shader) { (void)program; (void)shader; }
 void glValidateProgram(GLuint program) { (void)program; }
-GLboolean glIsBuffer(GLuint buffer) { return buffer != 0u ? 1 : 0; }
+/* The game imports libm through function pointers. Normalizing vectors and
+ * quaternions must not turn into a software square-root loop. Request scalar
+ * VFP sqrt for normal positive arguments, with reciprocal estimates disabled.
+ * A real library call for negatives, signed zeros, subnormals, infinities
+ * and NaNs retains the original domain and special-value behavior. */
+#if defined(__GNUC__) && !defined(__clang__) && defined(__ARM_FP) && (__ARM_FP & 4)
+__attribute__((optimize("no-fast-math","no-math-errno")))
+static float mcsm_sqrtf(float x) {
+    uint32_t bits;
+    __builtin_memcpy(&bits, &x, sizeof(bits));
+    if (bits >= 0x00800000u && bits < 0x7f800000u)
+        return __builtin_sqrtf(x);
+    static float (*volatile fallback)(float) = sqrtf;
+    return fallback(x);
+}
+#else
+#define mcsm_sqrtf sqrtf
+#endif
+
+#if defined(__GNUC__) && !defined(__clang__) && defined(__ARM_FP) && (__ARM_FP & 8)
+__attribute__((optimize("no-fast-math","no-math-errno")))
+static double mcsm_sqrt(double x) {
+    uint64_t bits;
+    __builtin_memcpy(&bits, &x, sizeof(bits));
+    const uint32_t hi = (uint32_t)(bits >> 32);
+    if (hi >= 0x00100000u && hi < 0x7ff00000u)
+        return __builtin_sqrt(x);
+    static double (*volatile fallback)(double) = sqrt;
+    return fallback(x);
+}
+#else
+#define mcsm_sqrt sqrt
+#endif
+
+GLboolean glIsBuffer(GLuint buffer) { return mcsm_buffer_is_live(buffer)?GL_TRUE:GL_FALSE; }
 void glTexParameterfv(GLenum target, GLenum pname, const GLfloat *params) { if (params) glTexParameteri(target, pname, (GLint)params[0]); }
 void glGetTexParameterfv(GLenum target, GLenum pname, GLfloat *params) { (void)target; (void)pname; if (params) *params = 0.0f; }
 void glGetRenderbufferParameteriv(GLenum target, GLenum pname, GLint *params) { (void)target; (void)pname; if (params) *params = 0; }
@@ -312,7 +352,7 @@ so_default_dynlib default_dynlib[] = {
         { "__aeabi_uidivmod", (uintptr_t)&__aeabi_uidivmod },
         { "__aeabi_ul2d", (uintptr_t)&__aeabi_ul2d },
         { "__aeabi_ul2f", (uintptr_t)&__aeabi_ul2f },
-        { "__aeabi_uldivmod", (uintptr_t)&__aeabi_uldivmod },
+        { "__aeabi_uldivmod", (uintptr_t)&mcsm_aeabi_uldivmod },
         { "__aeabi_unwind_cpp_pr0", (uintptr_t)&__aeabi_unwind_cpp_pr0 },
         { "__aeabi_unwind_cpp_pr1", (uintptr_t)&__aeabi_unwind_cpp_pr1 },
         { "__atomic_cmpxchg", (uintptr_t)&__atomic_cmpxchg },
@@ -447,8 +487,8 @@ so_default_dynlib default_dynlib[] = {
         { "sinf", (uintptr_t)&sinf },
         { "sinh", (uintptr_t)&sinh },
         { "sinhf", (uintptr_t)&sinhf },
-        { "sqrt", (uintptr_t)&sqrt },
-        { "sqrtf", (uintptr_t)&sqrtf },
+        { "sqrt", (uintptr_t)&mcsm_sqrt },
+        { "sqrtf", (uintptr_t)&mcsm_sqrtf },
         { "tan", (uintptr_t)&tan },
         { "tanf", (uintptr_t)&tanf },
         { "tanh", (uintptr_t)&tanh },
@@ -501,7 +541,7 @@ so_default_dynlib default_dynlib[] = {
         { "memmove", (uintptr_t)&sceClibMemmove },
         { "memset", (uintptr_t)&sceClibMemset },
         { "mmap", (uintptr_t)&mmap },
-        { "__mmap2", (uintptr_t)&mmap },
+        { "__mmap2", (uintptr_t)&mmap2_soloader },
         { "munmap", (uintptr_t)&munmap },
         { "realloc", (uintptr_t)&realloc_soloader },
         { "valloc", (uintptr_t)&valloc_soloader },
@@ -527,7 +567,7 @@ so_default_dynlib default_dynlib[] = {
         { "utime", (uintptr_t)&utime_soloader },
 
         #ifdef USE_SCELIBC_IO
-            { "fdopen", (uintptr_t)&sceLibcBridge_fdopen },
+            { "fdopen", (uintptr_t)&fdopen_soloader },
             { "feof", (uintptr_t)&sceLibcBridge_feof },
             { "ferror", (uintptr_t)&sceLibcBridge_ferror },
             { "fflush", (uintptr_t)&sceLibcBridge_fflush },
@@ -538,7 +578,7 @@ so_default_dynlib default_dynlib[] = {
             { "fputc", (uintptr_t)&sceLibcBridge_fputc },
             { "fputs", (uintptr_t)&sceLibcBridge_fputs },
             { "fread", (uintptr_t)&sceLibcBridge_fread },
-            { "freopen", (uintptr_t)&sceLibcBridge_freopen },
+            { "freopen", (uintptr_t)&freopen_soloader },
             { "fseek", (uintptr_t)&sceLibcBridge_fseek },
             { "fsetpos", (uintptr_t)&sceLibcBridge_fsetpos },
             { "ftell", (uintptr_t)&sceLibcBridge_ftell },
@@ -554,7 +594,7 @@ so_default_dynlib default_dynlib[] = {
             { "ungetc", (uintptr_t)&sceLibcBridge_ungetc },
             { "ungetwc", (uintptr_t)&sceLibcBridge_ungetwc },
         #else
-            { "fdopen", (uintptr_t)&fdopen },
+            { "fdopen", (uintptr_t)&fdopen_soloader },
             { "feof", (uintptr_t)&feof },
             { "ferror", (uintptr_t)&ferror },
             { "fflush", (uintptr_t)&fflush },
@@ -565,7 +605,7 @@ so_default_dynlib default_dynlib[] = {
             { "fputc", (uintptr_t)&fputc },
             { "fputs", (uintptr_t)&fputs },
             { "fread", (uintptr_t)&fread },
-            { "freopen", (uintptr_t)&freopen },
+            { "freopen", (uintptr_t)&freopen_soloader },
             { "fseek", (uintptr_t)&fseek },
             { "fsetpos", (uintptr_t)&fsetpos },
             { "ftell", (uintptr_t)&ftell },
@@ -688,13 +728,13 @@ so_default_dynlib default_dynlib[] = {
         { "glBindRenderbufferOES", (uintptr_t)&glBindRenderbuffer },
         { "glBindTexture", (uintptr_t)&glBindTexture_soloader },
         { "glBlendColor", (uintptr_t)&glBlendColor },
-        { "glBlendEquation", (uintptr_t)&glBlendEquation },
-        { "glBlendEquationOES", (uintptr_t)&glBlendEquation },
-        { "glBlendEquationSeparate", (uintptr_t)&glBlendEquationSeparate },
-        { "glBlendEquationSeparateOES", (uintptr_t)&glBlendEquationSeparate },
-        { "glBlendFunc", (uintptr_t)&glBlendFunc },
-        { "glBlendFuncSeparate", (uintptr_t)&glBlendFuncSeparate },
-        { "glBlendFuncSeparateOES", (uintptr_t)&glBlendFuncSeparate },
+        { "glBlendEquation", (uintptr_t)&glBlendEquation_soloader },
+        { "glBlendEquationOES", (uintptr_t)&glBlendEquation_soloader },
+        { "glBlendEquationSeparate", (uintptr_t)&glBlendEquationSeparate_soloader },
+        { "glBlendEquationSeparateOES", (uintptr_t)&glBlendEquationSeparate_soloader },
+        { "glBlendFunc", (uintptr_t)&glBlendFunc_soloader },
+        { "glBlendFuncSeparate", (uintptr_t)&glBlendFuncSeparate_soloader },
+        { "glBlendFuncSeparateOES", (uintptr_t)&glBlendFuncSeparate_soloader },
         { "glBufferData", (uintptr_t)&glBufferData },
         { "glBufferSubData", (uintptr_t)&glBufferSubData },
         { "glCheckFramebufferStatus", (uintptr_t)&glCheckFramebufferStatus },
@@ -711,7 +751,7 @@ so_default_dynlib default_dynlib[] = {
         { "glColor4f", (uintptr_t)&glColor4f },
         { "glColor4ub", (uintptr_t)&glColor4ub },
         { "glColor4x", (uintptr_t)&glColor4x },
-        { "glColorMask", (uintptr_t)&glColorMask },
+        { "glColorMask", (uintptr_t)&glColorMask_soloader },
         { "glColorPointer", (uintptr_t)&glColorPointer },
         { "glCompileShader", (uintptr_t)&glCompileShader_soloader },
         { "glCompressedTexImage2D", (uintptr_t)&glCompressedTexImage2D_soloader },
@@ -719,13 +759,13 @@ so_default_dynlib default_dynlib[] = {
         { "glCopyTexImage2D", (uintptr_t)&glCopyTexImage2D },
         { "glCopyTexSubImage2D", (uintptr_t)&glCopyTexSubImage2D },
         { "glCreateProgram", (uintptr_t)&glCreateProgram },
-        { "glCreateShader", (uintptr_t)&glCreateShader },
+        { "glCreateShader", (uintptr_t)&glCreateShader_soloader },
         { "glCullFace", (uintptr_t)&glCullFace },
         { "glCurrentPaletteMatrixOES", (uintptr_t)&ret0 },
         { "glDeleteBuffers", (uintptr_t)&glDeleteBuffers_soloader },
         { "glDeleteFramebuffers", (uintptr_t)&glDeleteFramebuffers },
         { "glDeleteFramebuffersOES", (uintptr_t)&glDeleteFramebuffers },
-        { "glDeleteProgram", (uintptr_t)&glDeleteProgram },
+        { "glDeleteProgram", (uintptr_t)&glDeleteProgram_soloader },
         { "glDeleteRenderbuffers", (uintptr_t)&glDeleteRenderbuffers },
         { "glDeleteRenderbuffersOES", (uintptr_t)&glDeleteRenderbuffers },
         { "glDeleteShader", (uintptr_t)&glDeleteShader },
@@ -773,8 +813,8 @@ so_default_dynlib default_dynlib[] = {
         { "glFrustumf", (uintptr_t)&glFrustumf },
         { "glFrustumx", (uintptr_t)&glFrustumx },
         { "glGenBuffers", (uintptr_t)&glGenBuffers },
-        { "glGenerateMipmap", (uintptr_t)&glGenerateMipmap },
-        { "glGenerateMipmapOES", (uintptr_t)&glGenerateMipmap },
+        { "glGenerateMipmap", (uintptr_t)&glGenerateMipmap_soloader },
+        { "glGenerateMipmapOES", (uintptr_t)&glGenerateMipmap_soloader },
         { "glGenFramebuffers", (uintptr_t)&glGenFramebuffers },
         { "glGenFramebuffersOES", (uintptr_t)&glGenFramebuffers },
         { "glGenRenderbuffers", (uintptr_t)&glGenRenderbuffers },
@@ -794,7 +834,7 @@ so_default_dynlib default_dynlib[] = {
         { "glGetFixedv", (uintptr_t)&ret0 },
         { "glGetFloatv", (uintptr_t)&glGetFloatv },
         { "glGetFramebufferAttachmentParameterivOES", (uintptr_t)&glGetFramebufferAttachmentParameteriv },
-        { "glGetIntegerv", (uintptr_t)&glGetIntegerv },
+        { "glGetIntegerv", (uintptr_t)&glGetIntegerv_soloader },
         { "glGetLightfv", (uintptr_t)&ret0 },
         { "glGetLightxv", (uintptr_t)&ret0 },
         { "glGetMaterialfv", (uintptr_t)&ret0 },
@@ -820,6 +860,9 @@ so_default_dynlib default_dynlib[] = {
         { "glGetTexParameteriv", (uintptr_t)&glGetTexParameteriv },
         { "glGetTexParameterxv", (uintptr_t)&ret0 },
         { "glGetUniformLocation", (uintptr_t)&glGetUniformLocation_soloader },
+        { "glGetVertexAttribiv", (uintptr_t)&glGetVertexAttribiv },
+        { "glGetVertexAttribfv", (uintptr_t)&glGetVertexAttribfv },
+        { "glGetVertexAttribPointerv", (uintptr_t)&glGetVertexAttribPointerv },
         { "glHint", (uintptr_t)&glHint },
         { "glIsBuffer", (uintptr_t)&glIsBuffer },
         { "glIsRenderbuffer", (uintptr_t)&glIsRenderbuffer },
@@ -937,15 +980,29 @@ so_default_dynlib default_dynlib[] = {
         { "glUniformMatrix3fv", (uintptr_t)&glUniformMatrix3fv_soloader },
         { "glUniformMatrix4fv", (uintptr_t)&glUniformMatrix4fv_soloader },
         { "glClientWaitSync", (uintptr_t)&glClientWaitSync_soloader },
+        { "glIsSync", (uintptr_t)&glIsSync_soloader },
+        { "glGetSynciv", (uintptr_t)&glGetSynciv_soloader },
         { "glUnmapBuffer", (uintptr_t)&glUnmapBuffer },
         { "glUnmapBufferOES", (uintptr_t)&glUnmapBuffer },
         { "glUseProgram", (uintptr_t)&glUseProgram_soloader },
         { "glValidateProgram", (uintptr_t)&glValidateProgram },
         { "glVertexAttribDivisor", (uintptr_t)&glVertexAttribDivisor },
         { "glVertexAttribDivisorEXT", (uintptr_t)&glVertexAttribDivisorEXT_soloader },
+        { "glVertexAttrib1f", (uintptr_t)&glVertexAttrib1f },
+        { "glVertexAttrib1fv", (uintptr_t)&glVertexAttrib1fv },
+        { "glVertexAttrib2f", (uintptr_t)&glVertexAttrib2f },
+        { "glVertexAttrib2fv", (uintptr_t)&glVertexAttrib2fv },
+        { "glVertexAttrib3f", (uintptr_t)&glVertexAttrib3f },
+        { "glVertexAttrib3fv", (uintptr_t)&glVertexAttrib3fv },
         { "glVertexAttrib4f", (uintptr_t)&glVertexAttrib4f },
         { "glVertexAttrib4fv", (uintptr_t)&glVertexAttrib4fv },
+#if !defined(DEBUG_SOLOADER) && !defined(USE_PVR_PSP2) && (!defined(MCSM_FAST_FINAL_RUNTIME) || MCSM_FAST_FINAL_RUNTIME)
+        /* Only the stateless vertex format call can bypass the wrapper.
+         * PC draw calls validate the current framebuffer and buffer ranges. */
+        { "glVertexAttribPointer", (uintptr_t)&glVertexAttribPointer },
+#else
         { "glVertexAttribPointer", (uintptr_t)&glVertexAttribPointer_soloader },
+#endif
         { "glVertexPointer", (uintptr_t)&glVertexPointer },
         { "glViewport", (uintptr_t)&glViewport_soloader },
         { "glWaitSync", (uintptr_t)&glWaitSync_soloader },
@@ -975,7 +1032,7 @@ so_default_dynlib default_dynlib[] = {
         { "pthread_create", (uintptr_t) &pthread_create_soloader },
         { "pthread_detach", (uintptr_t) &pthread_detach_soloader },
         { "pthread_equal", (uintptr_t) &pthread_equal_soloader },
-        { "pthread_exit", (uintptr_t)&pthread_exit },
+        { "pthread_exit", (uintptr_t)&pthread_exit_soloader },
         { "pthread_getschedparam", (uintptr_t) &pthread_getschedparam_soloader },
         { "pthread_getspecific", (uintptr_t)&pthread_getspecific },
         { "pthread_join", (uintptr_t) &pthread_join_soloader },
@@ -997,7 +1054,7 @@ so_default_dynlib default_dynlib[] = {
         { "pthread_self", (uintptr_t) &pthread_self_soloader },
         { "pthread_setname_np", (uintptr_t) &pthread_setname_np_soloader },
         { "pthread_setschedparam", (uintptr_t) &pthread_setschedparam_soloader },
-        { "pthread_setspecific", (uintptr_t)&pthread_setspecific },
+        { "pthread_setspecific", (uintptr_t)&mcsm_setspecific },
         { "pthread_sigmask", (uintptr_t)&ret0 },
 
         { "sem_destroy", (uintptr_t) &sem_destroy_soloader },
@@ -1011,7 +1068,7 @@ so_default_dynlib default_dynlib[] = {
 
         { "sched_get_priority_max", (uintptr_t)&sched_get_priority_max },
         { "sched_get_priority_min", (uintptr_t)&sched_get_priority_min },
-        { "sched_yield", (uintptr_t)&sched_yield },
+        { "sched_yield", (uintptr_t)&sched_yield_soloader },
 
 
         // wchar, wctype
@@ -1083,7 +1140,11 @@ so_default_dynlib default_dynlib[] = {
         // Strings — hot engine imports map to SceLibKernel's optimized
         // sceClib* where a drop-in exists (same win as memset/memmove;
         // the engine calls these millions of times during scene decode).
-        { "memchr", (uintptr_t)&sceClibMemchr },
+        /* The emulator leaves sceClibMemchr unimplemented (always NULL), which
+         * traps ResourceDirectory::CreateImpl in its slash-search loop during
+         * nativeInit. Use the already-linked NEON newlib implementation: exact
+         * binary/length semantics on both Vita and the offline runtime. */
+        { "memchr", (uintptr_t)&memchr },
         { "memrchr", (uintptr_t)&memrchr },
         { "strcasecmp", (uintptr_t)&strcasecmp },
         { "strcat", (uintptr_t)&strcat },

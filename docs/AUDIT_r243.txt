@@ -1,0 +1,135 @@
+MCSM 1.50 / r243 performance and save-safety revision - 2026-10-01
+================================================================
+
+Scope
+-----
+Canonical workspace source only. SDK/archive read-only. No Vita, Vita3K,
+device connection, installation, launch, polling or hardware validation.
+Finished production and diagnostic VPKs: D:\Мой диск\MCSM VITA.
+Frozen binaries/source/hashes: _AI_OUTPUTS/Codex/vpk/r243.
+Evidence: _AI_OUTPUTS/Codex/reviews/r243-cache-lifecycle.
+Previous frozen r242 and earlier audits remain available for rollback.
+
+New performance improvements over r242
+------------------------------------
+1. source/utils/uniform_pack.c: compile invalidation previously cleared three
+   fields in every one of 2,048 entries, even when only a few programs were
+   used. An epoch now invalidates in constant time; each used slot refreshes
+   before reuse. The redundant stage field supplies the epoch's four bytes,
+   retaining the entry size and 256 KiB payload budget. Epoch wrap explicitly
+   invalidates all slots. Final ARM tests count 24,576 entry-memory store bytes
+   per r242 compile versus zero in normal r243 invalidation; global epoch writes
+   still occur. Compilation itself and GPU shader work are unchanged.
+2. Uniform cache statistics and frame draw/vertex statistics were still mutated
+   in production although only diagnostics consumed them. Counter updates and
+   publication functions now compile only into diagnostics. The final symbol
+   checks confirm their absence from production. Basic optional loader logging
+   remains available; no logging folder is created by the loader.
+3. source/utils/program_cache.c: a read-only/unavailable cache cannot publish
+   append epochs but previously started a flush thread anyway. Starter import
+   still occurs, then these cases skip the 64 KiB thread stack and five-second
+   wakeups. Writable caches retain the worker and durability barriers. Host
+   tests cover read-only/unavailable, writable and thread create/start failures.
+4. Zero-count arrays/indexed draws and zero-instance indexed draws now return
+   before native submission. Argument validation still precedes the return.
+   These empty calls previously entered the fast native draw path. Valid
+   nonempty draws, primitive modes, uniforms, ordering and GPU lifetime remain.
+
+Proactive crash guards
+---------------------
+source/utils/buffer_guard.c and glutil.c reject negative first/count/instance
+counts, unsupported modes/index types, null positive-count client indices,
+missing element storage and element-buffer ranges beyond the CURRENT native
+VBO size. Byte spans use 64-bit multiplication and subtraction bounds to avoid
+overflow. All ten primitive modes and all three index widths accepted by the
+pinned driver remain supported. Exact-end and valid client-memory calls retain
+the exact native arguments. This adds no allocation, fence, GPU query or logging
+to normal draws. Client index allocation lengths and vertex-attribute storage
+extents are not known here; these guards do not prove those inputs safe.
+
+gl_init previously ignored vglInitExtended's boolean result and proceeded with
+presenter/compiler setup. A false result now enters the existing CPU setup error
+screen. ARM tests execute both failure and success branches. This prevents
+continuing after a reported failure; it cannot repair an internal driver failure
+which occurs before the function returns.
+
+Save/choice persistence fixes
+----------------------------
+source/reimpl/io.c previously called native rename directly after syncing a new
+save. The linked SDK's _rename_r delegates to sceIoRename, which can refuse an
+existing destination. On EEXIST for a save commit between regular files, the
+wrapper now preserves the live file as destination.old, publishes the synced
+source, and removes the old generation only after successful publication. A
+failed publication restores the old live generation. Failed rollback retains
+both .old and the source for recovery. An already occupied .old is preserved,
+rather than silently overwritten. Existing boot recovery recognizes .old even
+when the live name is missing. Non-save renames retain native behavior.
+
+Null rename paths fail with EFAULT; oversized remapped output fails with
+ENAMETOOLONG; same-name requests succeed only if that source actually exists.
+No overwrite fallback is attempted for permission errors or directory renames.
+Pre/post-commit durability and exact-path preference mirroring are retained.
+The loader does not deserialize, edit or reserialize narrative choice bundles.
+
+source/utils/boot_settings.c: public option/language saves and flush now load
+the current preference snapshot first. An early language save cannot reset
+previous FPS/resolution/mod selections. Every successful persistence publishes
+have_options, including language-only saves. Null load output is rejected.
+Failed writes retain the pending generation for a later flush; unchanged
+records skip writes. CRC validation, exact record sizes and .new/.old recovery
+remain. The on-disk preference record ABI is unchanged.
+
+Local evidence
+--------------
+- 224 FPS/resolution/language/mod combinations save and reload; a first-ever
+  language save publishes valid settings and retains defaults. Early language
+  changes preserve other saved selections. Failed write/retry, CRC damage,
+  truncation, .old recovery and unchanged-write avoidance pass.
+- Current-source save replacement tests use host files and fault injection:
+  committed bytes read back exactly; failed sync, failed publication, failed
+  rollback and occupied backup preserve recoverable generations.
+- Both final linked ARM ELFs execute save commits with modeled filesystem
+  endpoints: exact choice byte generations are retained through success and
+  both rollback outcomes. This is not native-game parsing or on-card validation.
+- Final ARM tests cover lazy invalidation/epoch wrap, production observer
+  exclusion, array/index/instanced bounds, zero-work draws and graphics init.
+- All five ARM suites pass against each final ELF hash. Existing JNI, statfs,
+  engine/trampoline, EGL/mapping, GPU-buffer/texture and graphics equivalence
+  checks retain their local coverage. All three prior host suites and the new
+  performance/save suite pass. Supplemental save faults, shader starter cache,
+  audio teardown, buffer retirement and texture tests pass. Data-builder smoke
+  tests pass. Packaging rejects stale ELF reports and observer-bearing builds.
+- All 61 compiled C units have analyzer results in both configurations. Final
+  changed units are rechecked after edits. The two previously reviewed ownership
+  warnings remain: glsl_replace_alloc publishes its allocated replacement to
+  the caller; jda_alloc transfers its array into the returned owned object.
+  Source inspection and ownership tests cover both. No new warning is introduced.
+
+Review coverage and limits
+--------------------------
+The proactive pass revisits ELF/input validation, JNI bounds/ownership, thread
+construction/shutdown, archive/mapping IO, save durability/recovery, shader
+cache lifecycle, VBO draw/upload ranges, texture allocation/mip retirement and
+graphics initialization. Existing r237-r242 fixes are retained. The source
+inventory records every workspace C/C++/header/C# file and compiled identities;
+static analysis is not an exhaustive proof of all runtime crash candidates.
+
+The initially suspected program-deletion payload leak was ruled out: r242
+already frees both stage payloads. It is not reported as a new r243 fix.
+The light-probe crash has a guard; the earlier writer responsible for the
+separate mapped-heap corruption remains unidentified. No all-crashes-fixed
+claim is established. Engine bytecode/game scripts and original game libraries
+are unchanged, and no new quality/animation policy overwrite is introduced.
+
+No resolution, geometry, draw order, sampling, shader precision/math, lighting,
+animation rate, authored timing or cap change is introduced. GPU vertex/pixel
+work reduction, actual GPU utilization, visual equivalence and stable 30 FPS
+remain unmeasured. Crowd improvements here remove CPU graphics overhead; the
+retained r242 sparse packing/state reuse is covered by modeled equivalence,
+not a recorded gameplay trace. Native game reload, event-log parsing and Vita
+filesystem behavior still need a later permitted exact-build device comparison.
+There is no device-validation request in this pass.
+
+API evidence: local pinned SDK header and linked _rename_r disassembly.
+Primary example of Vita replacement handling:
+https://github.com/TheOfficialFloW/VitaShell/blob/master/file.c

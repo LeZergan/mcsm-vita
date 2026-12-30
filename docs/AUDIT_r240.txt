@@ -1,0 +1,127 @@
+MCSM 1.5 / r240 — engine override audit, 2026-10-01
+
+Scope: canonical MCSM_VITA_RELEASE source; workspace-only changes. No Vita,
+GPU, emulator, install, upload, launch or device polling. r239/r238/r237/r236
+packages and source snapshots remain frozen. This builds on every r239 fix.
+
+Concrete result
+---------------
+Removed 15 engine overrides and their dead handlers/state, plus 2 trace hooks
+from production. Compiler-preprocessed named engine hook installer candidates
+fell from 118 to 101 (diagnostic: 158). These counts include config-conditional
+calls and exclude raw address/vtable/utility patches; they are not runtime
+counts. One deleted TTPlatform trial hook was already skipped for its 4-byte
+entry. We did not assume every override was useless.
+
+Removed overrides (native implementation retained)
+-------------------------------------------------
+IsEngineXbox360, IsEngineXBOne, IsEnginePS3, IsEnginePS4, IsJoystickXbox:
+  Native already pushes false; 5 duplicate patches removed.
+InputSupportsTouch, IsUserOnline, SaveLoadHasAvailableSpace:
+  Native already pushes true; 3 duplicate patches removed.
+IsSaveGameCorrupt, FileIsLastErrorCorruptSaveFile:
+  Native Android stubs already push false; 2 duplicate patches removed.
+  This does NOT add corruption detection that the engine itself lacks.
+TTPlatform::IsUserSpaceAvailable:
+  Native already returns true; duplicate base-class patch removed.
+TTPlatform::IsTrialVersion:
+  4-byte native branch cannot accept the 8-byte inline hook; removed dead attempt.
+StorageDeviceErrorOnRemoval:
+  Native clears the Lua stack and returns zero values. Restore that notification
+  contract instead of manufacturing an extra false result.
+GetDemoMode:
+  Native pushes STRING "none"; old hook pushed BOOLEAN false. Frozen r239
+  instruction execution reproduces this type mismatch. Restore native type/value.
+PlatformGetFreeDiskSpace:
+  Removed 512 MiB fiction. Native Platform_Android::GetFreeDiskSpace already uses
+  statfs, so the OS bridge now queries actual ux0 device capacity/free bytes.
+  Preserve the 88-byte Android record and caller guards. Report block-rounded
+  64-bit values; clamp inconsistent free>capacity. On kernel query failure,
+  publish a zero-space initialized record and EIO: native ignores statfs errors,
+  so leaving its record uninitialized would be unsafe. Unknown filesystem/inode
+  metadata stays zero instead of claiming XFS or invented inode counts.
+
+Production tracing and repeated work
+------------------------------------
+ScenePreload remains completely native in production; its old wrapper only
+traced and continued. Diagnostic builds may still trace the real preload.
+GameEngine::Render likewise only retains a diagnostic phase timer. The old
+production wrapper repeated size repairs performed at existing frame/scene
+boundaries and recorded disabled telemetry.
+Render size correction call sites fall from 8 to 4 including the startup call;
+typical frame sites fall from 7 to 3. Keep Loop-pre, BeginFrame-pre and RenderScene
+for startup/view preparation/engine-induced resolution drift. Remove Loop-post,
+BeginFrame-post and both Render-wrapper repairs. Supplied native BeginFrame only
+toggles mbInFrame; it cannot change render dimensions.
+Rename mixed installers to patch_engine_compatibility_hooks and
+patch_offline_service_hooks so their functional purpose is clear.
+
+Trampoline correctness
+----------------------
+The former broad Rn/Rd relocation predicate missed PC used as an operand or in
+register lists. Frozen r239 accepts MOV r0,pc; its relocated code returns the
+cave's address instead of the original address. Current linked ARM tests reject
+that case, PC-relative branches, PC register lists, unknown/Thumb prefixes and
+allocation failure. Reuse the existing strict engine continuation builder;
+allow four additional exact prefixes for far clip, brush detail and toon outline.
+All four match native registers, flags, VFP registers and memory in local tests.
+Metrics::NewFrame, Loop, BeginFrame, RenderScene, Execute and diagnostic Render
+leave original instructions installed when a permanent continuation cannot be
+built. Do not repeatedly patch/unpatch these live render/frame entries.
+
+Retained changes and why
+------------------------
+- Save/resource location repair and choice/stat/property redirection: binds
+  real writable resources; prior captures showed missing locations/no save I/O.
+  luaLoad still triggers the once-only preference reload and whitelist redirects.
+- Offline service/sign-in/licensing/local episode adapters: avoid unsupported
+  Android account/store/cloud paths; chapter availability uses local payloads.
+  Character-select license window is retained for the demonstrated inverted
+  script branch. ChorePlay is not merely a trace: it scopes that window.
+- Vita identity, joystick/touch presence and IME routing: actual hardware/UI
+  adapters. Keep native Android platform enum for resource loading. Its existing
+  true touch-support and false Xbox-joystick constants now need no replacement.
+- VB/IB storage, mapping and GPU retirement: retained allocation/fence/range/OOM
+  guards. Dropping them recreates pinned vitaGL allocation/lifetime hazards.
+- Native light-probe bounds, compressed texture/OOM and shader/program guards:
+  evidence-backed crash/correctness fixes retained.
+- Fingerprinted libdeflate decoder, counted semaphore post, playback scene lookup
+  and palette/transform copy elimination: remove concrete duplicated work while
+  preserving native ownership/math/timing; unsupported layouts keep native code.
+- Incremental GC literals: retain the existing 3.333 ms eligible-after-20 ms
+  policy instead of 33.333 ms bursts eligible-after-1/3 s. At 30 updates/s this
+  keeps nominal 100 ms/s budget, with native pressure/full-collection gates.
+  This is a deliberate performance policy, not a compatibility requirement;
+  finalizers can exceed the slice and device pacing remains unvalidated.
+- Resume clock anchors/lifecycle and one presentation pacing owner: retain
+  suspend recovery without rewriting authored animation/audio deltas.
+- Quality/GPU tier/language, residency, outline/detail/far clip controls remain
+  explicit config options. Native quality defaults and matrices remain intact.
+  Production audio/frame-work/health observer telemetry remains disabled.
+
+Local validation
+----------------
+Warning-free production and diagnostic Vita cross-builds, pinned softfp no-splash
+vitaGL hash unchanged. All linked ARM/JNI/engine-hook suites pass for both ELFs;
+reports include exact ELF hashes. Real native GetFreeDiskSpace arithmetic runs
+through the linked statfs adapter with mocked directory ownership/kernel calls:
+zero, sub-block, >32-bit, UINT64_MAX, inconsistent capacity and error cases pass.
+Existing cache/import/ELF/shader/PVRTC/stack/VFD/system/JNI/save/audio/retirement/
+texture regressions and C# data-builder smoke suite pass. Changed C units receive
+cross-GCC fanalyzer checks. Host fixture-only unused telemetry warnings do not
+appear in either Vita build.
+Packaging checks SELF/SFO/ZIP CRC, symbol exclusions, source bytes and unchanged
+non-executable VPK payload against frozen r236. Package freeze additionally
+requires both new engine-hook reports to match their actual ELF hashes.
+
+Evidence: _AI_OUTPUTS/Codex/reviews/r240-engine-audit
+  engine-hook-inventory.json: compiler-enabled named candidates and exact symbols
+  native-targets.json: shipped engine symbol sizes/bytes/disassembly
+  removed-overrides.json, patch-r239-to-r240.diff: precise removals/source diff
+  arm-engine-hooks.json and diagnostic-arm/arm-engine-hooks.json: new ARM proofs
+  remaining host/ARM/build/analyzer logs, package-validation.json, source inventory
+
+Limits: no demonstrated 30 FPS improvement is claimed. No hardware validation
+was requested. The earlier mapped-heap crash writer remains unidentified;
+statfs overwrite/relocation fixes are not proven causes of that supplied core.
+Read AUDIT_r237.txt and AUDIT_r239.txt for inherited evidence and limitations.

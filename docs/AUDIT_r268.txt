@@ -1,0 +1,97 @@
+MCSM 1.50 / r268 performance and startup/settings candidate
+2026-10-20
+=========================================================
+
+This is a locally verified candidate. The user reports mid-20s FPS and no recent
+crashes in the predecessor. No new physical Vita session, FPS measurement or
+reproduction of the user's unspecified graphical issue occurred in this pass.
+The existing ownership, allocation, texture, framebuffer, thread and save guards
+are retained. No no-crash or sustained-30FPS guarantee is established.
+
+Renderer performance
+--------------------
+The prior register packer captured metadata/values, compared a stage baseline,
+copied packed stages and replayed changed generic GXM setters. The new direct
+plan applies only to independently validated disjoint, bounded FP32 vec4s.
+The cold proof checks category/type/components/array/ranges/overlap and the
+native packer's complete write footprint with finite values and IEEE edge bytes
+(signed zero, infinity, quiet NaN payloads and denormals).
+
+Once validated, cached destination byte offsets let each warm register use one
+NEON load/store of CURRENT input. No source pointer or GPU allocation is cached.
+The cold/deferred implementation is noinline, keeping its large register-save
+and stack frame out of the hot path. Changed call sequences immediately return
+to native packing after any individually equivalent earlier direct writes.
+Relink/recompile/delete invalidation and the existing 256KiB allocation bound
+remain. Different reservation sizes invalidate encoded plans before deferred
+comparison. Other types, offsets, arrays, overlapping or unverified layouts retain
+native packing. Reservations, buffer binds, draw order and fences are unchanged.
+
+The current reservation keeps its own untouched bytes instead of copying padding
+from an older packed baseline. A late overlapping/offset call is checked against
+native ordered bytes. This removes a stale-byte reuse path; it does not prove
+that path caused the user's graphical symptoms.
+
+Final production instruction comparison against frozen r267, 16 draws of64
+registers, exact full-buffer equivalence in all three modeled patterns:
+  static:          144080 -> 61376 instructions, 57.40% fewer
+  partly changing: 161088 -> 61376 instructions, 61.90% fewer
+  fully changing:   67481 -> 61376 instructions,  9.05% fewer
+Generic native setters in the changing cases go64/1024 ->0 respectively.
+These are actual linked ARM loader instruction counts with modeled endpoints.
+Generic packer internals are excluded. They are NOT whole-frame CPU/GPU time,
+Vita FPS or proof of a particular game-scene speedup. Diagnostic measurements
+are recorded separately. Cold validation does additional work once per layout.
+
+Startup and settings
+--------------------
+There is no interactive Continue/Settings launcher on the normal path. An800ms
+automatic boot window accepts SELECT held during launch or a fresh SELECT press.
+Only that synchronous owner can open Settings. Once loading begins, all older
+runtime entrypoints remain inert. Save and Discard both continue the same boot.
+
+File preparation remains visible on the initial setup path. A separate exact
+12-byte completion record in assets/runtime/setup-complete.bin is committed only
+after successful data preparation/cleanup. Preferences saved before an interrupted
+install are not mistaken for completed setup. Exact .new/.old records recover
+interrupted publication; truncated/unrelated records are rejected. Subsequent
+progress callbacks return before power/display/allocation work, including during
+normal gameplay. Content verification and explicit errors are not suppressed.
+On the first upgrade to r268, an older install without this marker records its
+completion once; existing saves, original archives and preferences are preserved.
+An IO failure to save the marker can repeat that check on a later boot.
+
+General now contains Game language, Save & play and Discard & play. Manage mods
+is removed from General. Mods stays in its own tab with the master switch,
+folder descriptions and immediately saved per-folder switches. Larger48px list
+rows share constants with hit testing. D-pad/left stick navigate, L/R switch
+tabs, X activates and START saves. Up/down wrap through General's three controls.
+
+Front touch taps tabs, arrows, actions and folder switches; swipe scrolls the
+Mods list. A name tap selects/reads first; another tap or the switch toggles it.
+Held launch contacts, multitouch, changed finger IDs and failed touch samples
+cannot produce a tap. A valid all-fingers release is required before gameplay
+can receive boot-menu touch. Existing native gameplay front/rear controls remain.
+Native960x544 actual-C previews were inspected on PC, including long names,
+descriptions, empty Mods, error text, automatic boot and preparation progress.
+
+Verification and deliverables
+----------------------------
+The final gate requires101 host/linked-ARM suites on both final production and
+diagnostic ELFs,30 fresh Linux ASan/UBSan UI/input/error replays, and130 fresh
+C-unit analyses with the same two/three prior reviewed warnings. Source and ELF
+identities are captured before testing and checked again afterwards. The VPK
+payload, SFO/SELF/ZIP CRCs, source ZIP, pinned vitaGL hash and shared copies are
+checked by the canonical packaging workflow. See release-gate.json and
+package-validation.json for final identities/results; draft logs are not proof.
+
+Resolution720x408/30, materials/lighting, proprietary engine/assets, saves, SDK
+and prior frozen revisions remain unchanged. The new production VPK is the
+performance candidate; the separately labeled diagnostic has observers enabled.
+Full gameplay, graphical-issue reproduction, actual Vita FPS, long-session crash
+regression, hardware input/scanout and suspend/card behavior remain unverified.
+
+Active source: MCSM_VITA_RELEASE
+Evidence: _AI_OUTPUTS/Codex/reviews/r268-performance-ui
+Frozen output: _AI_OUTPUTS/Codex/vpk/r268
+Canonical production alias: _AI_OUTPUTS/LATEST_SHARED/vpk/mcsm_latest.vpk

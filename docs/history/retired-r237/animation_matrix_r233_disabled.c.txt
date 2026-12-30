@@ -1,0 +1,50 @@
+/* Native Matrix4 multiplication uses d8-d15 only as temporary right-operand
+ * vectors, paying a 64-byte save and 64-byte restore on every product. Rename
+ * those vectors to caller-saved d24-d31. The scalar lanes remain d0-d7 (NEON
+ * scalar operands require low registers); accumulators remain d16-d23. Every
+ * VMUL/VMLA, operand order, load order and result bit stays the same. No fused
+ * operations, reassociation, unit-scale assumptions or skipped bone work.
+ *
+ * All source loads precede the sole output store, including overlapping inputs.
+ * Consequently operator*= can tail-call the same product with its own matrix
+ * as destination. The product retains r0, so its return is the original this
+ * pointer. This removes another 64-byte temporary write/read and the wrapper's
+ * stack frame. AAPCS callee-saved r4-r11/d8-d15 and SP remain untouched.
+ *
+ * Startup-only in-place code, fully fingerprinted; no per-call trampoline,
+ * allocation, shared cache or patch/unpatch. Unknown binaries stay native. */
+void mcsm_animation_matrix_patch(so_module *m) {
+    static int installed;
+    if (!m || installed) return;
+    uintptr_t multiply = so_symbol(m, "_ZNK7Matrix4mlERKS_");
+    uintptr_t assign = so_symbol(m, "_ZN7Matrix4mLERKS_");
+    static const uint32_t assign_words[] = {
+        0xe92d4030,0xe24dd044,0xe1a05000,0xe1a02001,0xe1a01000,0xe1a0000d,
+        0xebffffe0,0xe1a0c00d,0xe8bc000f,0xe1a0e005,0xe8ae000f,0xe8bc000f,
+        0xe8ae000f,0xe8bc000f,0xe8ae000f,0xe89c000f,0xe88e000f,0xe1a00005,
+        0xe28dd044,0xe8bd8030,
+    };
+    static const uint32_t product[] = {
+        0xec910b10,0xecf28b08,0xf3e809c0,0xf3e829c2,0xf3e849c4,0xf3e869c6,
+        0xecf2cb04,0xf3ea01e0,0xf3ea21e2,0xf3ea41e4,0xf3ea61e6,0xecd2eb04,
+        0xf3ec01c1,0xf3ec21c3,0xf3ec41c5,0xf3ec61c7,0xf3ee01e1,0xf3ee21e3,
+        0xf3ee41e5,0xf3ee61e7,0xecc00b10,0xe12fff1e,
+    };
+    /* a7c094: mov r2,r1; mov r1,r0; b a7c034. */
+    static const uint32_t direct_assign[] = {0xe1a02001,0xe1a01000,0xeaffffe4};
+    _Static_assert(sizeof(product) <= sizeof(matrix_multiply_words), "matrix body fits");
+    if (!multiply || !assign || multiply-m->text_base != 0xa7c034u ||
+        assign-m->text_base != 0xa7c094u ||
+        !words_match(multiply, matrix_multiply_words, sizeof(matrix_multiply_words)/4) ||
+        !words_match(assign, assign_words, sizeof(assign_words)/4)) {
+        _log_print(LT_WARN,"MATRIX: native layout mismatch; original multiplication retained");
+        return;
+    }
+    kuKernelCpuUnrestrictedMemcpy((void *)multiply, product, sizeof(product));
+    kuKernelFlushCaches((void *)multiply, sizeof(product));
+    kuKernelCpuUnrestrictedMemcpy((void *)assign, direct_assign, sizeof(direct_assign));
+    kuKernelFlushCaches((void *)assign, sizeof(direct_assign));
+    installed = 1;
+    _log_print(LT_INFO,"MATRIX: exact native product uses caller-saved vectors; in-place multiply avoids temporary copy");
+}
+

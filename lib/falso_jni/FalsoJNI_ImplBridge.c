@@ -278,7 +278,11 @@ JavaDynArray * jda_alloc(jsize len, FIELD_TYPE type) {
         return NULL;
     }
 
-    void * array = malloc(len * getFieldTypeSize(type));
+    const size_t width = getFieldTypeSize(type);
+    if ((size_t)len > SIZE_MAX / width) return NULL;
+    size_t bytes=(size_t)len * width;
+    /* Java arrays start at zero/null, including untouched audio samples. */
+    void * array = calloc(1, bytes ? bytes : 1);
     if (!array) {
         return NULL;
     }
@@ -308,11 +312,17 @@ jboolean jda_realloc(JavaDynArray * jda, jsize len) {
     if (!jda || jda->magic != JDA_MAGIC || len < 0)
         return JNI_FALSE;
 
-    void * res = realloc(jda->array, len * getFieldTypeSize(jda->type));
+    const size_t width = getFieldTypeSize(jda->type);
+    if ((size_t)len > SIZE_MAX / width) return JNI_FALSE;
+    size_t bytes=(size_t)len * width;
+    void * res = realloc(jda->array, bytes ? bytes : 1);
     if (res == NULL) {
         return JNI_FALSE;
     }
 
+    if (len > jda->len)
+        memset((unsigned char *)res + (size_t)jda->len * width, 0,
+               (size_t)(len - jda->len) * width);
     jda->array = res;
     jda->len = len;
 
@@ -330,20 +340,24 @@ jboolean jda_free(JavaDynArray * jda) {
 }
 
 jboolean jstr_utf16_to_utf8(JavaString * jstr) {
-    if (!jstr) return JNI_FALSE;
+    if (!jstr || !jstr->utf16) return JNI_FALSE;
+    /* String byte length and UTF-16 unit count are different for every localized
+     * alphabet. Allocate the measured conversion, including its terminator. */
+    size_t needed=utf16_to_utf8(jstr->utf16->array,jstr->utf16->len,NULL,0);
+    if(needed>=INT32_MAX)return JNI_FALSE;
 
     if (jstr->utf8 == NULL) {
-        jstr->utf8 = jda_alloc(jstr->utf16->len+1, FIELD_TYPE_BYTE);
+        jstr->utf8 = jda_alloc((jsize)needed+1, FIELD_TYPE_BYTE);
         if (jstr->utf8 == NULL) {
             return JNI_FALSE;
         }
-    } else if (jstr->utf8->len < jstr->utf16->len+1) {
-        if (jda_realloc(jstr->utf8, jstr->utf16->len+1) == JNI_FALSE) {
+    } else if (jstr->utf8->len != (jsize)needed+1) {
+        if (jda_realloc(jstr->utf8, (jsize)needed+1) == JNI_FALSE) {
             return JNI_FALSE;
         }
     }
 
-    utf16_to_utf8(jstr->utf16->array, jstr->utf16->len, jstr->utf8->array, jstr->utf8->len);
+    utf16_to_utf8(jstr->utf16->array, jstr->utf16->len, jstr->utf8->array, needed);
 
     char * arr = jstr->utf8->array;
     arr[jstr->utf8->len - 1] = '\0';
@@ -357,8 +371,10 @@ jboolean jstr_utf8_to_utf16(JavaString * jstr) {
         return JNI_FALSE;
     }
 
-    if (jstr->utf16->len + 1 < jstr->utf8->len) {
-        if (jda_realloc(jstr->utf16, jstr->utf8->len - 1) == JNI_FALSE) {
+    size_t needed=utf8_to_utf16(jstr->utf8->array,jstr->utf8->len-1,NULL,0);
+    if(needed>INT32_MAX || !jstr->utf16)return JNI_FALSE;
+    if (jstr->utf16->len != (jsize)needed) {
+        if (jda_realloc(jstr->utf16, (jsize)needed) == JNI_FALSE) {
             return JNI_FALSE;
         }
     }
@@ -368,11 +384,3 @@ jboolean jstr_utf8_to_utf16(JavaString * jstr) {
     return JNI_TRUE;
 }
 
-va_list _AtoV(int dummy, ...) {
-    va_list args1;
-    va_start(args1, dummy);
-    va_list args2;
-    va_copy(args2, args1);
-    va_end(args1);
-    return args2;
-}

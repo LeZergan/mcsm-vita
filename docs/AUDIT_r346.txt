@@ -1,0 +1,39 @@
+r346 (2026-12-23): a trial in the diagnostics build only: the engine's busy functions side by side.
+The release is still r345; nothing of this is in it. No Vita used, nothing measured on one.
+
+WHY
+- What is left of the crowd in the old recordings is flat: hundreds of engine functions, a few busy ones
+  on each of some 300 pages of code. The processor remembers where about 128 pages are.
+
+WHAT
+- source/utils/engine_pack.c, folder ux0:data/mcsm/tune/pack_1, last of all patches: copies of the busy
+  functions in 512 KB below the engine, the busiest first. The engine stays in place; a function with a
+  copy starts with a jump to it, calls between copies are direct, tables of functions lead to the copies.
+- pack_table.h (written by a script): 997 functions seen at work in the recordings of r317, 98.8% of the
+  engine samples. A function is listed only if every use of the program counter in it is understood.
+- A function that a patch of the loader has changed anywhere stays where it is: 929 of 997 move.
+  The first version was less strict, and the tests found why it must not be: the loader's part for the
+  order of the object cache tells its two callers apart by the place they return to.
+
+MODEL (128 entries, oldest out; popularity of code pages from the recordings, functions the loader
+replaces today left out; order learned from the two other recordings; data pages were not recorded)
+- Data pages as many as code pages: 24 to 27% fewer misses in the crowd, 18% in the storm. Twice as many:
+  12 to 14% and 9%. Pages that hold 80% of the untouched engine work: 65 -> 36, 81 -> 45, 90 -> 56.
+- How long a miss takes on a Vita is not known, so this is no promise of a frame rate.
+
+TESTS
+- arm_engine_pack_revision.py. First every instruction of every copy against its original by what it does:
+  about 101000 instructions, 7300 calls and jumps to the outside, 985 sums with the program counter.
+  Then the existing comparisons with the engine, with all patches in and the copies running. All 14 agree;
+  an allocation takes exactly one instruction more, the jump at the start of the old function.
+- Planted faults (an address part, a call, a plain instruction): the first check refuses each.
+- The release build with these files holds none of it: the same functions with the same sizes as r345.
+- Memory refused by the system: nothing is changed.
+
+FOR THE NEXT SESSION ON A VITA (diagnostics build r346)
+- tune/pages first: is "engine code, one per 4 KB" much slower than "near"?
+- Then the crowd with and without tune/pack_1. Log line "PACK: 929 of 997 functions side by side".
+  "PACK: not used" means the memory below the engine was not free.
+
+RESULT
+- 200/200 on both builds, 0 warnings. Diagnostics build: build_diagnostics_r346. Release: still r345, not packaged again.

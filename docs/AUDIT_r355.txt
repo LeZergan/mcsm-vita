@@ -1,0 +1,98 @@
+MCSM 2.0 r355 | 26 December 2026 | Local release candidate
+
+Scope
+This continues r354. Runs were confined to the PC, with simulated card folders,
+synthetic saves and isolated ARM tests. No real player saves, device access,
+installation, game launch, upload or publication.
+
+Save integrity
+- A failed stat, header read or close during recovery is no longer treated as
+  a successful validation. Preserve the affected generation for a future boot.
+- A short write can stop inside the 5VSM signature. Verified all 19 cuts
+  within the header. Even the 1 to 3 byte prefixes could previously win over
+  a complete event log. Other short legacy contents keep their ordinary size.
+- A full checkpoint takes precedence over an empty 40-byte bundle. The empty
+  form is still valid when alone. Discard superseded temporary copies after
+  successful recovery so slot deletion cannot bring back an empty checkpoint.
+- After a successful slot deletion, set aside its older User/Temp copy under
+  an unused .gone name. Failure to rename on a damaged or full filesystem
+  remains possible. Ambiguous competing stages stay intact for inspection.
+
+Threading and I/O
+- The shared page lock is skipped for directory entries that cannot name
+  save pages. Both builds of the scan found the same 7 unchanged pages among
+  9 tracked files, including mixed case, one size change and one date change.
+  In a simulated folder of 96 entries the count fell from 97 to 10 lock
+  acquisitions and from 828 to 45 page name comparisons. These are counts
+  of operations on a PC. No hardware frame rate or speedup was measured.
+- Boot backup and migration reuse the verified live length from recovery.
+  The initial backup opens the live file once to check the header and once
+  to copy the data. Sync and byte comparisons remain in place.
+- Both ARM builds passed deletion at 40 points during read-ahead and 40
+  simulated games with 591 page opens, including 122 served from memory.
+  The extra legacy lookup raised the maximum simulated page deletion time
+  from 15 ms in r354 to 18 ms. The modeled nine-page read stayed at 91 ms.
+
+Chapter setup
+- Copy all the base files and episode downloads together. Folders, OBBs
+  and supported ZIPs are sorted under ux0:data/mcsm. ZIP-format XAPKs
+  require the full PowerVR APK. Split APK and ZIP64 are unsupported.
+- Skip previously failed downloads within the current setup, including
+  unsupported XAPKs and archives that could not be retired. Retain the
+  existing cap of 32 scans of up to 16 downloads each.
+- A ZIP with conflicting member paths no longer overwrites the first file.
+  Keep the original archive for manual extraction. Invalid XAPKs stay visible.
+
+Evidence under _AI_OUTPUTS/Codex/reviews/r355
+- Use suite/, arm-rerun/ and package.json for the final build. before-edge/
+  is an interrupted run superseded after the additional header and empty
+  checkpoint failures were reproduced. edge/before.log and edge/after.log
+  show the same probes on both builds.
+- two-boot-matrix/matrix.log covers 3,072 combinations of live, temporary,
+  staged, rollback and backup files with three timestamp orders. Each was
+  recovered twice. A stricter first probe in matrix/ found a leftover
+  12-byte .tmp after restoration from backup. The expanded check identified
+  24 such cases. The fragment was always ineligible and cleared at the
+  second boot. No empty checkpoint or complete stale stage was left in
+  those cases.
+- extra-recovery/results.log covers the 128 possible short lengths of a
+  128-byte engine file in five positions and four file types, 2,560 cases.
+  Also passed 40 injected stat/open failures and 12 ambiguous timestamp ties.
+- endurance-extra/ and suite/endurance/ cover 5,000 and 1,000 deterministic
+  atomic write and full readback cycles with the same seed and test C code.
+- mixed/results.json covers a 1,641,420,890-byte XAPK with the actual base
+  files and 43 Episode 2 files alongside 17 unsupported XAPKs. Verified
+  167 lookups on both starts, hashes of 45 installed files, retention of
+  all unsupported archives and preservation of a synthetic save.
+- interrupts.log covers 150 sampled interruptions and failed operations
+  in a 1,312-operation nested XAPK setup. The next start recovered each.
+- metadata-interrupts.log covers 406 cases in the same setup, with some
+  overlap. Each of 121 directory creates, 36 directory removals, 31 renames
+  and 15 file removals was interrupted and separately failed. Checked save
+  bytes both before and after restart, then compared the resulting file
+  list, sizes and resource lookups against an uninterrupted run.
+- suite/full-setup/ covers 144 base files and 168 actual chapter archives.
+  The UI test checks 311 texts in seven languages.
+- scan/results.json contains the lock and lookup counts. changes.diff
+  records changes against the local pre-r355.tar baseline.
+
+Release checks
+Production and diagnostic builds completed without warnings. All 212
+checks passed across 50 host tests and 81 ARM tests on each binary.
+The raw suite retains 206 passes and six test harness errors. Its two
+ARM event-log scripts each stopped on both binaries because the simulated
+snprintf rejected %.127s. Added bounded strings and unsigned formatting
+to the stubs. Repeated the four event-log tests plus both runs with all
+patches installed. All six reruns passed without changing the
+binaries or test assertions. See verified-results.json and arm-rerun/.
+Verified 327 source and resource inputs, both loader hashes,
+test script hashes and all 27 package entries. Only eboot.bin changed from
+r354. Title ID MCSM00001 and application version 02.00 are unchanged.
+SHA-256 192a938a5a95cafe87f22f8d782d583ea65b305ab28a439be0530f24a4c0fbf2
+
+Limits
+Host files and simulated system calls cannot verify physical storage under
+power loss, engine serialization, memory pressure or actual playthroughs.
+Before public release, verify cold install, upgrade, multi-slot saves, reboot,
+rewind, deletion, a fresh game under the same slot, episode transitions,
+late-game choices, suspend and resume, and frame pacing on hardware.

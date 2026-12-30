@@ -1,0 +1,46 @@
+r351 (2026-12-24): saves no longer write the whole event log again. No Vita used.
+
+WHERE IT CAME FROM
+- The game's record of everything the player did is a log: a small file (.estore) and one page file (.epage) for
+  about every 1200 to 1600 events. A page is never added to once it is full.
+- Every save still writes every page anew, one after the other in the game thread: opening the file (20 to 40 ms),
+  packing it (about 10 ms), handing it over. The engine's own source calls this wasteful.
+- In 13 different saves in the recordings of r316 to r348, all with nine pages, the first to the last of these
+  files took 335 to 570 ms, 387 ms in the middle; the last page comes on top. The game stands still for that time.
+  It grows with the length of the playthrough, and it also happens in play whenever a page is full.
+
+CHANGED (source/utils/save_pages.c, new; crowd_perf.c, install_pages; the file layer in reimpl/io.c)
+- A page is left out of a save when its file on the card already holds exactly this page. That needs all of:
+  - its contents are the same (a 64-bit print over everything that goes into the file) as what was written to
+    that file, and that write was synced, closed without an error and is whole; or as what was read from the
+    file, and nothing was written to it since;
+  - the file is still there with the same size and date (one look into the folder for each save).
+- In every other case, and whenever anything is not known, the page is written as before: a write still under way,
+  a failed or cut-off write, a file that was replaced, renamed, cut or deleted, a copied save.
+- A page that has just become full, and the small .estore file, are always written.
+- Less is written to the card at each save, so there is also less that can be cut off when the power goes.
+- Diagnostics build: folder ux0:data/mcsm/tune/log_0 = as r350. The log says for each save how long it took and how
+  many pages were written and left out.
+
+WHAT IT BRINGS
+- With nine unchanged pages none of them is written. What is left: the look into the folder and reading through the
+  pages in memory. EXPECTED from the recorded times: about 0.4 s less per save at that length of game.
+- NOT MEASURED on a Vita. In particular the time for the look into the folder is not known. Frame rate in play
+  between saves does not change.
+
+LOOKED AT, NOTHING CHANGED
+- The longest loading stops (1.2 to 1.6 s) are the card itself: it is busy for about 80 % of them.
+- Stops of about 250 ms when a save is loaded are the old scene being taken down. Spread thin.
+
+TESTS
+- New: arm_event_log_pages_revision.py. The engine's own code for saving, reading, adding, removing and copying,
+  with real pages from a phone, and the loader's real open, write, close, rename, delete and truncate. The print
+  differs exactly when the written contents differ (238 cases); 6 kinds of failed writes; 9 ways to change a file
+  behind the game's back; overlaps in time; 8 random games in which after each good save every file holds its page.
+  Five deliberate mistakes in the new code were all noticed.
+- Four older tests that take functions out of io.c know the new calls.
+
+RESULT
+- 208/208 on both builds, 0 warnings, package check passes.
+- releases/local-2.0/MCSM-2.0.vpk sha256 ee593a6ae5bec970dbd7da35aa0f4e98d9140b76c62063a7be557e2258ac8a1d
+- r350 kept in releases/local-2.0-r350. Tester kit not changed: still r325.

@@ -1,0 +1,112 @@
+MCSM 1.50 / r251 optimization and crash-guard audit
+2026-10-13
+=================================================
+
+The user requested a local review of the retained optimizations and protectors.
+The no-Vita-testing boundary remains in force. No device connection, observation,
+poll, launch, transfer, installation, clock lease or settings change occurred.
+The original engine, SDK/vitaGL, archives and player saves remain unchanged.
+r250 rendering policy is retained; no additional quality reduction or performance
+tuning was introduced in this revision. Healthy optimization paths remain enabled.
+
+Confirmed fixes
+---------------
+1. Generic-job allocation failure: original AsyncExecute and AsyncExecuteAfter
+   call the constructor unconditionally after operator new(88). With a full pool
+   and a failed heap allocation, both fault through address zero. The regression
+   executes the original factories with the frozen r250 loader and reproduces both
+   faults. r251's startup islands check the allocation result before construction.
+   On failure they report OOM, write an empty native JobHandle, restore the exact
+   factory-specific stack/register frame and return without enqueueing NULL.
+   Successful native construction/enqueue, the64-slot pool, heap fallback, dependency
+   release and deletion ordering remain. No invented synchronous callback execution.
+   Whole-scene recovery from an empty failed handle is NOT proved by this guard.
+
+2. Installer publication: both job factories, constructor and deleting destructor
+   are fingerprinted before mutation; allocator/deleter entries must be inside the
+   module's text range. Pool veneers and both failure islands are prepared before
+   any live call/branch is published. Original files are never rewritten.
+
+3. Pose-cache generation: the previous output wrapper sampled the CURRENT resource
+   generation after decoding, allowing invalidation between admission and output
+   to stamp old channels as new-generation cache data. The actual linked r250 body
+   reproduces this with an injected generation change before output publication.
+   r251 records admission epoch in the private controller tail and refuses cache
+   publication if it changed. Native output still executes; the next valid decode
+   can cache normally. Same-generation shared/local hits, controller weights/maps,
+   mirror changes, seek/catch-up and native channel bytes retain their contracts.
+
+4. Decompression argument guards: reject absent expected-size output and nonempty
+   NULL source/destination before dereference or decoder entry. Zero-length requests
+   retain native decoder results. Independent libdeflate scratch claims, exact-size
+   acceptance and native miniz fallback remain.
+
+5. Streaming texture failure reporting: glTexSubImage2D_soloader consumed the driver
+   error for logging and returned apparent success. r251 preserves it for the native
+   engine's glGetError check after conversion/free/state restoration. The test reaches
+   a valid current storage rectangle, injects native OOM and verifies exactly one
+   visible error. Full-image and compressed-update contracts from r250 remain.
+
+6. Diagnostic float guards: timer/audio-policy validation functions use local
+   no-fast-math compilation so NaN/infinity range checks retain IEEE semantics.
+   Global release math/vectorization flags, native animation math and production
+   timing are unchanged. Invalid diagnostic inputs cannot become converted counters.
+
+Audit coverage and retained optimization families
+------------------------------------------------
+Build/import/JNI: pinned softfp ABI, original text spans, permanent continuation
+allowlist, hook restoration, object/array bounds, JNI signatures and static tables.
+Allocation/threading: mappings, overflow preflight, failure-only idle staging reclaim,
+mutex/condition ownership, stack sizing, job pooling and counted semaphore posting.
+Animation: native clocks/resume rebase, palette/math preservation, pose-binding
+capacity/selection, exact pose samples, current transition/property lookup, null
+inherited handles and null pooled pose context. No matrix rewriting or voice override.
+GPU: current buffer/texture spans, shader/program slot OOM guards, draw-index bounds,
+native retirement phases, completion epochs/frame horizon, buffer staging ownership,
+scalar GXM state invalidation, packed-uniform byte identity/layout/parameter lifecycle,
+texture mip layouts and allocation-failure paths. No speculative live-texture eviction.
+IO/content: bounded immutable OBB slices, descriptor recovery and reader lifetime,
+archive/stream-window generation/ranges, asset decompression, complete chapter inputs,
+mod/resource descriptors and hash-bound optional data application.
+Shader storage: GL-owner publication, bounded producer/reaper ownership, IO-worker
+queue, large-record admission, legacy/starter misses, checksums and failed writes.
+Audio/lifecycle: FMOD cursor preflight/short reads, output teardown, suspend gates,
+real timed waits, failed canary termination and tail-preserving setjmp.
+Saves: r250 slot identity/rewind protection, truncation dirtiness, durability barriers,
+staged generations, rollback, same-timestamp byte comparisons and choice preparation.
+
+This combines current-source review and targeted native/linked instruction tests;
+it does not constitute manual proof of every proprietary engine function, firmware
+routine, installed mod or real concurrent schedule. The previous full source/binary
+inventory in20261009-readonly-audit remains reference evidence, not new hardware data.
+
+Local verification and delivery
+------------------------------
+Production/diagnostic builds are warning-free.36 suite runs cover8 host suites and
+14 linked ARM suites in EACH final configuration. The new protection suite compares
+frozen r250 with final r251, reproducing the two native null faults and pose-generation
+publication defect, then checking safe failure and ordinary successful execution.
+All64 C units are freshly analyzed in EACH configuration; five previously reviewed
+ownership/path warnings remain with no new warning suppression. Supplemental tests
+cover collector/buffer retirement, save faults, audio teardown, mip/subimage layouts,
+quality-setter ABI and the rerun data-builder smoke suite.
+SDK and original engine hashes, final ELF/test association, VPK CRC/SELF/SFO, unchanged
+non-executable payload and source snapshot are enforced by the packaging gate.
+
+Stamp:2026-10-13-r251-OPTIMIZATION-SAFETY-1.5; APP_VER01.50.
+Evidence:_AI_OUTPUTS/Codex/reviews/r251-optimization-safety/.
+Frozen artifacts:_AI_OUTPUTS/Codex/vpk/r251/.
+Finished local copies:D:\Мой диск\MCSM VITA.
+
+Limits and next hardware phase
+-----------------------------
+Native960x544/30, r250 restored visual detail and retained speed optimizations stay.
+Additional admission/failure checks add a little CPU work; no measured FPS or zero
+regression claim is made. Full hardware chapter entry, render/shadow/effect coverage,
+save reload/carryover, scheduling, GPU lifetime and memory-pressure recovery remain
+for the user's later authorized Vita tests. Unsupported depth-dependent DOF stays
+disabled. Empty failed jobs cannot complete their callback; caller-level recovery
+still needs verification. Returning failure prevents NULL construction, not memory
+exhaustion itself. The earlier mapped-heap-corruption writer remains unidentified.
+The previously installed Menu GPU test mod remains untouched and is outside the VPK.
+This is a tested local candidate, not a perfected or hardware-accepted release.

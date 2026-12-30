@@ -9,13 +9,16 @@
 
 #include <signal.h>
 #include "reimpl/sys.h"
+#include "reimpl/fastdiv.h"
 
 #include <sys/errno.h>
 #include <sys/stat.h>
 #include <psp2/kernel/threadmgr.h>
 #include <psp2/kernel/clib.h>
+#include <psp2/appmgr.h>
 #include <string.h>
 #include <stdint.h>
+#include <limits.h>
 #include <psp2/kernel/processmgr.h>
 #include <psp2/rtc.h>
 #include <stdlib.h>
@@ -27,7 +30,11 @@
 
 #include "utils/utils.h"
 #include "utils/logger.h"
+#include "utils/config.h"
+#include <so_util/so_util.h>
 #include "reimpl/io.h"
+#include "reimpl/pthr.h"
+#include "reimpl/futex.h"
 
 #define BIONIC_CLOCK_REALTIME           0
 #define BIONIC_CLOCK_MONOTONIC          1
@@ -56,9 +63,6 @@
 #define AUX_HWCAP_NEON        (1u << 12)
 #define AUX_HWCAP_VFPV3       (1u << 13)
 #define AUX_HWCAP_TLS         (1u << 15)
-#define AUX_HWCAP_VFPV4       (1u << 16)
-#define AUX_HWCAP_IDIVA       (1u << 17)
-#define AUX_HWCAP_IDIVT       (1u << 18)
 
 #define NETWORK_FORCE_OFFLINE 1
 
@@ -71,10 +75,11 @@ unsigned long long SDL_GetPerformanceFrequency_soloader(void) {
 }
 
 unsigned int SDL_GetTicks_soloader(void) {
-    return (unsigned int)(sceKernelGetSystemTimeWide() / 1000ULL);
+    return (unsigned int)mcsm_div_1000(sceKernelGetSystemTimeWide());
 }
 
 int clock_gettime_soloader(clockid_t clock_id, struct timespec * tp) {
+    if (!tp) { errno = EFAULT; return -1; }
     switch (clock_id) {
         case BIONIC_CLOCK_MONOTONIC:
         case BIONIC_CLOCK_MONOTONIC_RAW:
@@ -82,32 +87,51 @@ int clock_gettime_soloader(clockid_t clock_id, struct timespec * tp) {
         case BIONIC_CLOCK_BOOTTIME:
         case BIONIC_CLOCK_BOOTTIME_ALARM:
         case BIONIC_CLOCK_SGI_CYCLE:
-        case BIONIC_CLOCK_PROCESS_CPUTIME_ID:
-        case BIONIC_CLOCK_THREAD_CPUTIME_ID: {
+        {
             uint64_t systime = sceKernelGetSystemTimeWide();
-            tp->tv_sec = (systime / 1000000);
-            tp->tv_nsec = ((systime - (tp->tv_sec * 1000000)) * 1000);
+            /* time_t is 32-bit in the Android/Vita ABI. Multiplying the
+             * seconds back to microseconds overflowed after 2147 seconds. */
+            /* Without a divide instruction, libgcc took about a microsecond here. */
+            const uint64_t seconds = mcsm_div_1000000(systime);
+            tp->tv_sec = (time_t)seconds;
+            tp->tv_nsec = (long)((systime - seconds * 1000000ULL) * 1000ULL);
             break;
         }
+        case BIONIC_CLOCK_PROCESS_CPUTIME_ID:
+        case BIONIC_CLOCK_THREAD_CPUTIME_ID:
+            /* The available process timer measures elapsed process lifetime,
+             * not CPU consumption. Thread runClocks has no established unit
+             * contract here. Do not report wall time as successful CPU time. */
+            errno = ENOTSUP;
+            return -1;
         case BIONIC_CLOCK_REALTIME:
         case BIONIC_CLOCK_REALTIME_COARSE:
         case BIONIC_CLOCK_REALTIME_ALARM:
         case BIONIC_CLOCK_TAI: {
-            SceRtcTick tick;
-            sceRtcGetCurrentTick(&tick);
-            tick.tick -= __epoch;
-            tp->tv_sec = (tick.tick / 1000000);
-            tp->tv_nsec = ((tick.tick - (tp->tv_sec * 1000000)) * 1000);
+            /* Use the same epoch as gettimeofday and the timed-wait wrappers. */
+            struct timeval now;
+            if (gettimeofday(&now, NULL) < 0) return -1;
+            tp->tv_sec = now.tv_sec;
+            tp->tv_nsec = now.tv_usec * 1000L;
             break;
         }
         default:
-            l_error("clock_gettime / unexpected clock id %lu", (unsigned long)clock_id);
+            errno = EINVAL;
+            return -1;
     }
     return 0;
 }
 
 int clock_getres_soloader(clockid_t clock_id, struct timespec * res) {
-    res->tv_sec = 0; res->tv_nsec = 1000;
+    /* Same supported ID set as clock_gettime. POSIX permits a null result when
+     * querying whether a clock exists; the old import dereferenced it. */
+    if ((unsigned)clock_id > BIONIC_CLOCK_TAI ||
+        clock_id == BIONIC_CLOCK_PROCESS_CPUTIME_ID ||
+        clock_id == BIONIC_CLOCK_THREAD_CPUTIME_ID) {
+        errno = (unsigned)clock_id > BIONIC_CLOCK_TAI ? EINVAL : ENOTSUP;
+        return -1;
+    }
+    if (res) { res->tv_sec = 0; res->tv_nsec = 1000; }
     return 0;
 }
 
@@ -143,8 +167,9 @@ int sigaction(int signum, const struct sigaction * act, struct sigaction * oldac
 
 int __system_property_get_soloader(const char *name, char *value) {
     l_warn("__system_property_get(%s, %p): not implemented", name, value);
-    strncpy(value, "psvita", 7);
-    return 7;
+    if (!value) { errno = EFAULT; return 0; }
+    memcpy(value, "psvita", sizeof("psvita"));
+    return sizeof("psvita") - 1;
 }
 
 long syscall_soloader(long c, ...) {
@@ -152,14 +177,18 @@ long syscall_soloader(long c, ...) {
     long ret = 0;
     switch (c) {
         case 240: { // futex
-            int *uaddr = va_arg(args, int *);
+            uint32_t *uaddr = va_arg(args, uint32_t *);
             int op = va_arg(args, int);
             int val = va_arg(args, int);
-            void *timeout = va_arg(args, void *);
-            int *uaddr2 = va_arg(args, int *);
-            int val3 = va_arg(args, int);
-            (void)uaddr; (void)timeout; (void)uaddr2; (void)val3;
-            if ((op & 0xF) == 1) ret = val; else ret = 0;
+            /* WAKE has only three arguments. Do not read nonexistent timeout,
+             * uaddr2 or val3 words from its caller's stack. Unsupported futex
+             * operations must not masquerade as successful synchronization. */
+            if ((op & ~0x80) == 0) {
+                const struct timespec *timeout = va_arg(args, const struct timespec *);
+                ret = mcsm_futex_wait(uaddr, (uint32_t)val, timeout);
+            } else if ((op & ~0x80) == 1) {
+                ret = mcsm_futex_wake(uaddr, val);
+            } else { errno = ENOSYS; ret = -1; }
             break;
         }
         case 241: case 242: ret = 0; break;
@@ -171,6 +200,8 @@ long syscall_soloader(long c, ...) {
 
 void __stack_chk_fail_soloader() {
     l_fatal("Stack collapsed at address %p", __builtin_return_address(0));
+    /* Logging returns. A failed canary must never resume a corrupted frame. */
+    abort();
 }
 
 void abort_soloader() {
@@ -236,7 +267,8 @@ int setenv_soloader(const char * name, const char * value, int overwrite) {
 int getpagesize(void) { return PAGE_SIZE; }
 
 long sysconf_soloader(int name) {
-    if (name == _SC_NPROCESSORS_CONF || name == _SC_NPROCESSORS_ONLN || name == 96 || name == 97) return 4;
+    if (name == _SC_NPROCESSORS_ONLN || name == 97) return mcsm_available_cpu_count();
+    if (name == _SC_NPROCESSORS_CONF || name == 96) return 4;
     if (name == _SC_PAGESIZE || name == _SC_PAGE_SIZE || name == 39 || name == 40) return PAGE_SIZE;
     if (name == _SC_PHYS_PAGES || name == 98) return (192 * 1024 * 1024) / PAGE_SIZE;
     if (name == _SC_AVPHYS_PAGES || name == 99) return (96 * 1024 * 1024) / PAGE_SIZE;
@@ -246,10 +278,52 @@ long sysconf_soloader(int name) {
     return -1;
 }
 
+/* This exported classification must work under the release fast-math flags. */
+__attribute__((optimize("no-fast-math")))
 int __isinf_soloader(double x) { return isinf(x) ? 1 : 0; }
 
+/* Honor worker nice requests only on the calling thread. Never promote
+ * an unrelated thread or undo an explicit mixer/render priority. */
+int g_mcsm_game_tid = -1;
+static __thread int lowered_to;
 int setpriority_soloader(int which, int who, int prio) {
-    (void)which; (void)who; (void)prio;
+    if (which != 0) return 0;
+    SceUID tid = sceKernelGetThreadId();
+    if ((who && who != tid) || tid == __atomic_load_n(&g_mcsm_game_tid,__ATOMIC_ACQUIRE)) return 0;
+    SceKernelThreadInfo info = { .size = sizeof(info) };
+    if (sceKernelGetThreadInfo(tid, &info) < 0 ||
+        (info.currentPriority != 159 && info.currentPriority != lowered_to)) return 0;
+    int target = 159 + (prio <= 0 ? 0 : (prio > 19 ? 10 : (prio + 1) / 2));
+    /* RAISED PRIORITY. FMOD's thread start (libfmod +0xcd0e8, libfmodstudio
+     * the same) and the engine's Thread_Posix wrapper ask for a negative nice
+     * value on their audio threads: stream decoding, Studio update, the
+     * engine's "Audio Thread" (High = -10). Dropping it left them at 159, level
+     * with the game, render and skinning threads. The Vita kernel does not
+     * time-slice equal priorities, so in a CPU-bound scene a stream decoder
+     * waited for a busy thread to block and voices and music ran dry while the
+     * output mixer (0x70) kept playing what it had. Telltale's own Vita build
+     * put High threads 32 levels above normal (Thread_Vita.cpp); do the same,
+     * and scale smaller requests. Still below the output mixer. */
+    if (prio < 0 && mcsm_flag_raw("graphics.txt", "audio_priority", 1))
+        target = 159 - (prio <= -10 ? 32 : -3 * prio);
+#ifdef DEBUG_SOLOADER
+    if (prio != 0) {
+        extern so_module so_mod_gameengine, so_mod_fmod, so_mod_fmodstudio;
+        const uintptr_t lr = (uintptr_t)__builtin_return_address(0);
+        const char *who_name = lr - so_mod_fmod.text_base < so_mod_fmod.text_size ? "fmod" :
+            lr - so_mod_fmodstudio.text_base < so_mod_fmodstudio.text_size ? "fmodstudio" :
+            lr - so_mod_gameengine.text_base < so_mod_gameengine.text_size ? "engine" : "other";
+        l_info("THREADPRIO: thread 0x%08X (%s) nice %d -> priority %d", (unsigned)tid, who_name, prio, target);
+    }
+#endif
+    if (target != info.currentPriority && sceKernelChangeThreadPriority(tid,target) == 0)
+        lowered_to = target == 159 ? 0 : target;
+    return 0;
+}
+
+/* The SDK yield sleeps a full millisecond. Give waiting workers a shorter turn. */
+int sched_yield_soloader(void) {
+    sceKernelDelayThread(100);
     return 0;
 }
 
@@ -258,7 +332,9 @@ unsigned long getauxval_soloader(unsigned long type) {
     switch (type) {
         case AUX_AT_PAGESZ: return PAGE_SIZE;
         case AUX_AT_CLKTCK: return 100;
-        case AUX_AT_HWCAP: return AUX_HWCAP_VFP | AUX_HWCAP_NEON | AUX_HWCAP_VFPV3 | AUX_HWCAP_TLS | AUX_HWCAP_VFPV4 | AUX_HWCAP_IDIVA | AUX_HWCAP_IDIVT;
+        /* Cortex-A9: retain NEON/VFPv3, but do not advertise VFPv4/FMA or
+         * hardware integer divide and invite unsupported instruction dispatch. */
+        case AUX_AT_HWCAP: return AUX_HWCAP_VFP | AUX_HWCAP_NEON | AUX_HWCAP_VFPV3 | AUX_HWCAP_TLS;
         case AUX_AT_HWCAP2: return 0;
         case AUX_AT_SECURE: return 0;
         case AUX_AT_PLATFORM: case AUX_AT_BASE_PLATFORM: return (unsigned long)platform;
@@ -300,10 +376,12 @@ ssize_t pread_soloader(int fd, void *buf, size_t count, off_t offset) {
 
 ssize_t pwrite_soloader(int fd, const void *buf, size_t count, off_t offset) {
     if (asset_vfd_is(fd)) { (void)buf; (void)count; (void)offset; errno = EBADF; return -1; }
-    off_t old_offset = lseek(fd, 0, SEEK_CUR);
-    if (old_offset < 0 || lseek(fd, offset, SEEK_SET) < 0) return -1;
-    ssize_t written_bytes = write_soloader(fd, buf, count);
-    lseek(fd, old_offset, SEEK_SET);
+    /* Native positional write is atomic with respect to the descriptor offset.
+     * The old lseek/write/lseek emulation let a streaming or save thread move the
+     * shared offset between those calls, corrupting both writers. */
+    ssize_t written_bytes = pwrite(fd, buf, count, offset);
+    if (written_bytes > 0) savedata_note_reach_soloader(fd, offset + written_bytes);
+    savedata_note_write_soloader(fd, written_bytes, count, "pwrite");
     return written_bytes;
 }
 
@@ -442,8 +520,8 @@ int poll_soloader(struct pollfd *fds, nfds_t nfds, int timeout) {
     }
     int ready = 0;
     for (nfds_t i = 0; i < nfds; i++) {
+        fds[i].revents = 0;
         if (fds[i].fd < 0) {
-            fds[i].revents = 0;
             continue;
         }
         if (fd_is_socket_soloader(fds[i].fd)) {
@@ -463,6 +541,7 @@ int poll_soloader(struct pollfd *fds, nfds_t nfds, int timeout) {
 
 int select_soloader(int nfds, fd_set *readfds, fd_set *writefds,
                     fd_set *exceptfds, struct timeval *timeout) {
+    if (nfds < 0 || nfds > FD_SETSIZE) { errno = EINVAL; return -1; }
     int ready = 0;
     for (int fd = 0; fd < nfds; fd++) {
         int isset = (readfds && FD_ISSET(fd, readfds)) || (writefds && FD_ISSET(fd, writefds));
@@ -500,22 +579,29 @@ typedef struct bionic_statfs_compat {
     uint32_t f_flags;
     uint32_t f_spare[4];
 } bionic_statfs_compat;
+_Static_assert(sizeof(bionic_statfs_compat) == 88, "Android ARM statfs ABI");
 
 int statfs_soloader(const char *path, void *buf) {
-    if (!buf) return -1;
+    if (!path || !buf) { errno = EFAULT; return -1; }
     bionic_statfs_compat st;
     memset(&st, 0, sizeof(st));
-    st.f_type = 0x58465342u;
     st.f_bsize = 4096;
-    st.f_blocks = 1048576ULL;
-    st.f_bfree = 524288ULL;
-    st.f_bavail = 524288ULL;
-    st.f_files = 65536ULL;
-    st.f_ffree = 65535ULL;
     st.f_namelen = 255;
     st.f_frsize = 4096;
-    memset(buf, 0, 128);
+    /* Game assets and saves map to ux0. Let the native platform/Lua query use
+     * the real device figures instead of separate hardcoded engine answers.
+     * The Android getter ignores statfs errors, so publish a fully initialized
+     * zero-space record even when the device query fails. */
+    uint64_t capacity = 0, available = 0;
+    const int result = sceAppMgrGetDevInfo("ux0:", &capacity, &available);
+    if (result >= 0) {
+        if (available > capacity) available = capacity;
+        st.f_blocks = capacity / st.f_bsize;
+        st.f_bfree = st.f_bavail = available / st.f_bsize;
+    }
+    /* ARM bionic's record is 88 bytes; clearing 128 corrupts caller memory. */
     memcpy(buf, &st, sizeof(st));
+    if (result < 0) { errno = EIO; return -1; }
     static unsigned s_log_count = 0;
     if (s_log_count++ < 12U) {
         l_info("statfs(%s) -> bsize=%u bavail=%llu free=%llu MB",
@@ -528,9 +614,24 @@ int statfs_soloader(const char *path, void *buf) {
 }
 
 ssize_t writev_soloader(int fd, const struct iovec *iov, int iovcnt) {
+    /* Vita newlib has no writev symbol.  Preserve POSIX partial-write semantics
+     * with the tracked write wrapper; each successful segment marks the save fd
+     * dirty, so close-time fsync still covers this path. */
+    if (iovcnt < 0 || iovcnt > 1024) { errno = EINVAL; return -1; }
+    if (iovcnt && !iov) { errno = EFAULT; return -1; }
+    size_t requested = 0;
+    for (int i = 0; i < iovcnt; ++i) {
+        if (iov[i].iov_len > (SIZE_MAX >> 1) - requested) {
+            errno = EINVAL;
+            return -1;
+        }
+        if (iov[i].iov_len && !iov[i].iov_base) { errno = EFAULT; return -1; }
+        requested += iov[i].iov_len;
+    }
     ssize_t total = 0;
     for (int i = 0; i < iovcnt; ++i) {
-        ssize_t written = write_soloader(fd, iov[i].iov_base, iov[i].iov_len);
+        if (!iov[i].iov_len) continue;
+        const ssize_t written = write_soloader(fd, iov[i].iov_base, iov[i].iov_len);
         if (written < 0) return total > 0 ? total : -1;
         total += written;
         if ((size_t)written != iov[i].iov_len) break;
@@ -538,5 +639,10 @@ ssize_t writev_soloader(int fd, const struct iovec *iov, int iovcnt) {
     return total;
 }
 
-int sigsetjmp_soloader(void *env, int savemask) { (void)savemask; return setjmp(*(jmp_buf *)env); }
+/* A normal C wrapper saves its own soon-to-be-dead stack frame in jmp_buf.
+ * Tail-branch so newlib saves the Android caller's SP/LR instead. Signals are
+ * unsupported here, as before; r1 (savemask) is ignored by setjmp. */
+__attribute__((naked)) int sigsetjmp_soloader(void *env, int savemask) {
+    __asm__ volatile("b setjmp");
+}
 void siglongjmp_soloader(void *env, int val) { longjmp(*(jmp_buf *)env, val); }

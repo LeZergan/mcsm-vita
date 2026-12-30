@@ -26,8 +26,14 @@ typedef struct RecentAlog {
 } RecentAlog;
 
 static RecentAlog g_recent_alog[RECENT_ALOG_MAX];
-static atomic_uint g_recent_alog_head = ATOMIC_VAR_INIT(0);
-static atomic_uint g_recent_alog_count = ATOMIC_VAR_INIT(0);
+static unsigned g_recent_alog_head, g_recent_alog_count;
+static atomic_flag g_recent_alog_lock=ATOMIC_FLAG_INIT;
+static void recent_lock(void) {
+    while (atomic_flag_test_and_set_explicit(&g_recent_alog_lock,memory_order_acquire)) {}
+}
+static void recent_unlock(void) {
+    atomic_flag_clear_explicit(&g_recent_alog_lock,memory_order_release);
+}
 
 static const char *prio_name(int prio) {
     switch (prio) {
@@ -42,16 +48,15 @@ static const char *prio_name(int prio) {
 }
 
 static void alog_store(int prio, const char *tag, const char *text) {
-    unsigned slot = atomic_fetch_add_explicit(&g_recent_alog_head, 1, memory_order_relaxed) % RECENT_ALOG_MAX;
+    recent_lock();
+    unsigned slot = g_recent_alog_head++ % RECENT_ALOG_MAX;
     RecentAlog *e = &g_recent_alog[slot];
     e->prio = prio;
     sceClibSnprintf(e->tag, sizeof(e->tag), "%s", tag ? tag : "(null)");
     sceClibSnprintf(e->text, sizeof(e->text), "%s", text ? text : "(null)");
 
-    unsigned count = atomic_load_explicit(&g_recent_alog_count, memory_order_relaxed);
-    if (count < RECENT_ALOG_MAX) {
-        atomic_store_explicit(&g_recent_alog_count, count + 1, memory_order_relaxed);
-    }
+    if (g_recent_alog_count<RECENT_ALOG_MAX) ++g_recent_alog_count;
+    recent_unlock();
 }
 
 static int should_suppress_alog_print(int prio, const char *tag, const char *text) {
@@ -99,6 +104,7 @@ static void print_common(int prio, const char *tag, const char *text) {
 #endif
 
 int __android_log_write(int prio, const char* tag, const char* text) {
+    if(!mcsm_logging_enabled())return 0;
 #ifndef DEBUG_SOLOADER
     if (!alog_is_important(prio)) {
         return 0;
@@ -109,6 +115,7 @@ int __android_log_write(int prio, const char* tag, const char* text) {
 }
 
 int __android_log_print(int prio, const char* tag, const char* fmt, ...) {
+    if (!mcsm_logging_enabled() || !fmt) return 0;
 #ifndef DEBUG_SOLOADER
     if (!alog_is_important(prio)) {
         return 0;
@@ -127,6 +134,7 @@ int __android_log_print(int prio, const char* tag, const char* fmt, ...) {
 }
 
 int __android_log_vprint(int prio, const char* tag, const char* fmt, va_list ap) {
+    if(!mcsm_logging_enabled() || !fmt)return 0;
 #ifndef DEBUG_SOLOADER
     if (!alog_is_important(prio)) {
         return 0;
@@ -151,8 +159,14 @@ void android_log_dump_recent(char *out, size_t out_size) {
     sceClibSnprintf(out, out_size, "none");
     return;
 #else
-    unsigned count = atomic_load_explicit(&g_recent_alog_count, memory_order_relaxed);
-    unsigned head = atomic_load_explicit(&g_recent_alog_head, memory_order_relaxed);
+    /* Atomic slot selection alone did not protect entry bytes from wraparound
+     * writers or a concurrent dump. Snapshot the bounded ring under one lock;
+     * format the report after releasing it, with no IO in the critical section. */
+    RecentAlog snapshot[RECENT_ALOG_MAX];
+    recent_lock();
+    unsigned count=g_recent_alog_count,head=g_recent_alog_head;
+    memcpy(snapshot,g_recent_alog,sizeof(snapshot));
+    recent_unlock();
     if (count == 0) {
         sceClibSnprintf(out, out_size, "none");
         return;
@@ -161,7 +175,7 @@ void android_log_dump_recent(char *out, size_t out_size) {
     unsigned written = 0;
     for (unsigned i = 0; i < count; ++i) {
         unsigned idx = (head + RECENT_ALOG_MAX - count + i) % RECENT_ALOG_MAX;
-        RecentAlog *e = &g_recent_alog[idx];
+        RecentAlog *e = &snapshot[idx];
         int n = sceClibSnprintf(
             out + written,
             (written < out_size) ? (out_size - written) : 0,

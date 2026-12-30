@@ -1,0 +1,30 @@
+Minecraft Story Mode 2.0 | r358 settings visuals | 2026-12-26
+
+../releases/local-2.0/MCSM-2.0.vpk
+SHA-256 9c996097d18849d2f230a373792621e9f2092329bc08c439bacb1893b1da0f17
+Previous candidate preserved in ../releases/local-2.0-r357/
+
+The Settings menu previews all seven game languages. A static pixel font
+supplement adds 512 glyphs including Cyrillic and Simplified Chinese.
+Source and licenses are in third_party/fusion_pixel/. The only changed VPK
+member is eboot.bin. Both packages have 27 members, the same title ID and
+version. Verified CRCs and member hashes against the package manifests.
+
+All 17 targeted tests passed, including three ARM emulation checks on the
+production loader. Verified the 333 translation rows and their format
+arguments, menu widths, input behavior, mod installation, settings rollback,
+preference recovery and deletion checks. Compared 72 frames between two
+render runs. All 17 loading and error previews matched r357 byte for byte.
+Checked 371 more frames for clipping in language selectors, control rows,
+action lists, plugin instructions and save confirmations. No clipping found.
+
+The renderer supports the built-in text. Author-provided mod text stays
+in its original language and may use unsupported glyphs or be shortened.
+The existing loader fallback screens keep their Latin-only language policy.
+No native-speaker review or hardware validation. No real saves, device
+access, game launch, uploads or publication. The full 212-test run was
+for r356. The checks for this update were targeted.
+
+Local evidence in ../_AI_OUTPUTS/Codex/reviews/r358/
+  results.txt, package.json, production.log, changes.diff, inputs.json
+  checks/offline_settings_render_revision/, expanded/report.log

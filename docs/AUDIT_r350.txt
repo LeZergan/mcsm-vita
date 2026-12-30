@@ -1,0 +1,37 @@
+r350 (2026-12-23): the picture held at camera cuts. No Vita used.
+
+WHERE IT CAME FROM
+- The r348 recordings hold 30 single long frames in play (77 to 177 ms). The render thread has nothing to do in
+  them, and the game thread runs its loop several times for one picture.
+- With each change of camera the game's CameraCutDetector.lua calls RenderDelay(4): four frames are played
+  without a picture, so that the next shot is in place when it is seen. A phone needs a few milliseconds for
+  each, a Vita 15 to 25, and the old picture stands still meanwhile.
+
+CHANGED (source/utils/crowd_perf.c, install_cut)
+- This hold ends after the first frame in which no animation, chore, line or sound started or ended: at the
+  earliest after 2 frames, at the latest after the 4. What the scripts do at a cut still comes before the picture.
+- The four frames are counted in the loader and only a 1 goes into the engine's counter. All nine places that use
+  that counter were found in the binary; the others ask for "at least n" and are kept in full.
+- Not touched: every other hold of the scripts (1, 2, 3, 5, 10, 16), loading a save, coming back from a pause.
+- Diagnostics build: folder ux0:data/mcsm/tune/cut_0 = as r349. The log counts cuts, frames left out and kept.
+
+WHAT IT BRINGS
+- ESTIMATE from the recordings (rough, a sample about every 5 ms): 8 of 27 long frames get shorter, by 10 to
+  60 ms; the average over all of them is 8 ms. The other 19 stay as they are. Smooth play does not change.
+- NOT MEASURED on a Vita, and NOT SEEN on one: whether a character is ever caught moving into place in the first
+  picture of a shot can only be judged by eye. If so: cut_0 to compare. Files that load in the background get
+  less time before the picture, too.
+
+LOOKED AT, NOTHING CHANGED
+- Starting chores takes about 9 % of the long frames, half of it waiting for files. The rest is spread thin.
+- A 222 ms stop at the title is the game waiting for its own save at sign-in. Once per start; left alone.
+
+TESTS
+- New: arm_camera_cut_revision.py. The engine's own luaRenderDelay, luaRenderIsRendering, GameEngine::Render and
+  PlaybackController constructor, with and without the change: each kind of hold alone, mixed holds in every order,
+  pictures switched off, and 150 random runs compared frame by frame with the rules. Also with every patch in.
+
+RESULT
+- 206/206 on both builds, 0 warnings, package check passes.
+- releases/local-2.0/MCSM-2.0.vpk sha256 8560e9795dc2d0ea93249fa4369d213e1728ea223e21767cb61210db3df3436f
+- r349 kept in releases/local-2.0-r349. Tester kit not changed: still r325.

@@ -1,0 +1,143 @@
+MCSM 1.50 / r261 local stability candidate — RELEASE BLOCKED
+2026-10-15
+=========================================================
+
+This is a local hardening and validation checkpoint. It is not a zero-crash
+certificate, completed game acceptance, or public release. The proprietary
+Android engine remains opaque; the complete native engine was not source-audited.
+Original APK/OBBs, assets, player saves, SDK and plugins were not modified.
+Frozen r260 and earlier artifacts remain intact. No physical Vita was available.
+Native 960x544/30, authored content and existing controls/features are retained.
+
+Confirmed failures and repairs
+-----------------------------
+Frozen-r260 ARM reproduces invalid texture image binding/unit accesses, invalid
+dimension/mip/border acceptance, and image-replacement retirement overflow beyond
+the native 16384-entry bucket. Image/subimage exports now preflight their target,
+binding and retirement admission. Cube faces require square bounded dimensions.
+The existing transactional empty-2D path retains its original admission order.
+Legal empty depth definitions are incomplete and allocate no planes; the existing
+legacy byte depth-storage type remains accepted alongside packed depth/stencil.
+
+Native ordinary/compressed base image replacement retired old storage before
+allocation. OOM left stale descriptors; aliased input could read freed bytes.
+The native constructors now build against private 56-byte objects. Only complete
+allocation/conversion commits replace the live object and retire prior storage.
+The age<=4 native four-bucket horizon is preserved. Recovery can rotate buckets,
+so commit rereads capacity. Native GL errors restore the outer object snapshot.
+Valid constructors/conversions remain native; this is not a renderer rewrite.
+
+Cube first-face OOM advanced the native face counter with no pixels/error. Its
+conversion-shadow OOM queued NULL and copied address zero. First/replacement cube
+generations now construct privately. Subsequent faces retain the existing native
+six-face allocation. A fingerprinted Thumb guard checks the shadow allocation,
+frees only unpublished first-face storage and returns GL_OUT_OF_MEMORY safely.
+Tests cover first/later/complete-generation OOM, retry, all six native NULL faces,
+bucket capacity and exact ABI argument order. Compressed base replacement uses
+the same transactional ownership contract; existing higher-mip handling remains.
+
+The -fno-exceptions C++ asset directory adapter allocated std::string paths:
+allocation failure could terminate the process. Bounded checked stack paths now
+preserve exact normalization, sorting and fallback names. OOM and directory
+read/open errors clean up and reject partial catalogs. Native directory snapshots
+also reject incomplete enumerations/read/close failures rather than publishing
+partial results. Missing optional paths keep their prior supported behavior.
+
+Diagnostic evidence
+-------------------
+Diagnostic builds write logging/state.bin from the existing five-second watchdog
+only when logging is enabled. The fixed 64-byte checksummed record needs no heap,
+formatting, GL calls or new thread. Production contains no probe writer. Failed,
+short and overreported writes are checked and descriptors closed. This exposes
+real progress despite this emulator printing blank formatted loader messages.
+
+Available PC validation
+-----------------------
+Actual softfp VitaSDK production and diagnostic VPKs build through canonical
+configuration, pinned vitaGL SHA256 EA9110D0941EB961E09DA90F4BE034F0AAFEAAE83D8ACE03B69A889FE0F5C913.
+70 host/linked-ARM regression suites cover both final ELFs. All 64 C units in each
+configuration are analyzed without suppressions. The five retained warning texts
+are identical to reviewed r260 ownership/path-merge warnings. A missing string.h
+declaration found in this pass was repaired and both builds/analyzers rerun.
+The complete C++ adapter also runs with ASan/UBSan and allocation/IO faults.
+
+The one-hour Linux ASan+UBSan run repeatedly executes 34 variants from 25 current-C
+component fixtures with real host files/threads and modeled OS endpoints. It is
+many fixture process executions, not one hour of game play or a whole-engine soak.
+See release-gate.json and sanitizers-attempt2/sanitizer-results.json for actual
+duration/count; no 6/12/24/48-72h gameplay result is claimed.
+
+Each final ARM binary completed 10000 deterministic resource cycles (seed261):
+30000 allocations/frees, 1429 injected failures, zero live bytes after every full
+four-bucket drain, peak36864 bytes and reusable-heap highwater61440 bytes. Native
+constructor/upload/FBO/depth/delete code executes persistently; GXM/OS/allocator
+endpoints are modeled. These are not actual game scene transitions.
+
+1000 real host-file atomic save/fsync/readback cycles passed in24.8342457seconds,
+including complete byte/generation comparison and no sidecar accumulation.
+10000 complete directory lifetimes passed in the host adapter fixture. Neither
+result validates proprietary game serialization, chapter progress or Vita card
+power-loss durability. Supplemental save fault, audio teardown, texture layout,
+retirement, quality and data-builder checks also pass.
+
+One repeated Windows shader-writer fixture failed its drain iteration limit.
+Investigation measured 20000 usleep(100) calls taking only0.0028009seconds on this
+MinGW runtime: Sleep(0), not the intended two-second wait. The test now enforces
+real CLOCK_MONOTONIC two-second drain/one-second flush deadlines, keeps exact
+completion/ownership/disk assertions, and prints pending slot states on failure.
+The failed log is retained; 200 subsequent original queue repetitions and the
+corrected complete suite passed. No production queue logic was changed to pass.
+Initial Linux harness portability/build failures and emulator setup failures are
+also retained separately; only completed attempts count toward validation.
+
+Vita3K: unresolved runtime blocker
+--------------------------------
+The installed custom Vita3K build was copied with its firmware/profile and user
+assets/saves into the review directory; original emulator profile was untouched.
+Production/diagnostic game VPKs are real Vita binaries. The final diagnostic
+candidate was observed for180seconds and did not reach FIRST_FRAME. The probe
+remained at stage8 NATIVEINIT_CALL, progress583, frames0, polls1, scene0, GLphase0.
+Reported free user memory remained50327672bytes. OS freeCDRAM0 alone does not prove
+exhaustion of vitaGL's mapped pool. Emulator logs include unimplemented platform
+APIs; no individual API was established as the stall cause.
+
+Frozen r260 rebuilt with ONLY the identical diagnostic probe reaches the same
+state/progress and stalls in its own180second observation. Its required external
+kubridge stub was copied unchanged and hash-verified. This supports that the
+observed stall predates these fixes, not that either build passes gameplay.
+An isolated debug-stub attempt stalled earlier and produced no useful trace.
+Child emulator processes are terminated by the harness after observation. No
+input automation, playable menu, scene, audio or in-game save result was obtained.
+
+Open release blockers
+---------------------
+* Resolve nativeInit in the available emulator or another compatible PC runtime;
+  the obstacle is software/runtime, not exclusively missing physical hardware.
+* Legal empty cube definition still produces malformed native storage. Independent
+  empty higher-mip semantics and remaining compressed/cube paths need completion.
+* Prove whole-scene failed-job/OOM recovery and identify the original older core
+  corruption writer; constructor fault tests do not establish either.
+* Pass all20 feature groups and interactions in FEATURE_INVENTORY_r261.txt through
+  actual gameplay: choices/cutscenes/animation/audio/input/saves/rendering/lifecycle.
+* Execute real gameplay endurance ladder and actual scene/engine-save cycle goals.
+* Complete HARDWARE_VALIDATION_r261.txt on a physical Vita before public release.
+
+The JSON release gate remains BLOCKED with release_ready=false even though the
+candidate component gate passes. Packaging validates identity/CRC/SFO/SELF and
+unchanged non-executable baseline payload; it does not override those blockers.
+The exploratory final-ELF image probe explicitly retains the empty-cube failure:
+zero-byte allocation and0xffffffff native dimension word. This is a recorded
+unresolved case, not a passing component assertion or removed failed test.
+
+Evidence / continuation
+-----------------------
+_AI_OUTPUTS/Codex/reviews/r261-release-lockdown/
+  release-gate.json; feature-inventory.json; local-suite-results.json
+  baseline/; analyzer-final/; analyzer-diagnostic-final/; analyzer-summary.json
+  resource-exact-production/; resource-exact-diagnostic/; save-endurance/
+  sanitizers-attempt2/; asset-directory-sanitized/; async-failure-investigation/
+  emulator-exact/; emulator-baseline-probe/; emulator-debug/
+  package-validation.json; build-production-final.log; build-diagnostic-final.log
+_AI_OUTPUTS/Codex/vpk/r261/ — frozen audit VPKs, ELF/SELF, source, checksums.
+Next useful work is the unresolved texture/nativeInit investigation and complete
+game acceptance. Do not substitute more green component cycles for a first frame.

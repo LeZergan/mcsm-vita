@@ -1,0 +1,47 @@
+r326 (2026-12-22) - more processor time saved on the game thread
+PC only. NOT measured on a Vita. Chosen from recordings made on the Vita in r316-r318.
+
+WHAT THE RECORDINGS SHOWED
+- Episode 4 storm, 18 s (r317e): 19% of all samples in one 3.4 s block where the game
+  switches resource sets on and off; about 16% is looking names up again
+  (LocateResource): copying the list of sets into a new tree at each level, and locks.
+  The same lookup is 3-5% of other hitches, up to about 107 ms in one of them.
+- Full memory barriers (dmb): 2.8-3.6% of the busy game thread in heavy scenes.
+- PropertySet::AddCallbackBase searches the whole list for every listener added:
+  0.9-2.5% of hitch time while a scene is set up.
+
+CHANGED
+- crowd_perf.c, resource lookup (bit locate=67108864): sets noted on the stack, archive
+  lock taken once per lookup. Same order, answer and counters. Over 256 sets: engine code.
+  Holding the archive lock is safe: it is recursive, the engine takes the two locks in the
+  same order, and the one other kind of location (Lazy) only forwards.
+- crowd_perf.c, bundle name search: same walk, entries prefetched. Always on with locate.
+- crowd_perf.c, 29 barriers removed (bit barrier=134217728, decided at start only): 24
+  GetObjData loops, GPool Alloc/Free chain, object cache sort. Each is checked with its
+  neighbouring instructions; none of them orders anything.
+- property_watch.c: the index takes in new nodes instead of being thrown away, and adding
+  a listener uses it (7th patch site, 0xa91158).
+- run_281_all.py: PC tests and ARM tests run side by side. No test removed.
+
+INSTRUCTIONS, FINAL CODE IN EMULATION
+- Lookup of a missing name: 4944 -> 1738, lock calls 86 -> 14, pool blocks 23 -> 0.
+- Adding the 401st listener: 2855 -> 193.
+These are counts on a test setup, not milliseconds on the console.
+
+TESTS
+- arm_locate_revision.py (new): 1500 random steps against the engine's own code, with
+  counters and locks; more than 256 sets; switch off; bundle search; the 24 loops.
+- arm_property_watch.py: 6000 random steps, plus the cost of adding.
+
+LOOKED AT, LEFT ALONE
+- __udivmoddi4: mostly cost of the logging build.
+- Lua full collections at scene end (3.7% of r317e), 4 ms load poll at 0xaddbb4.
+
+TO MEASURE ON THE VITA
+- Storm in Episode 4: length of the freeze with and without skip_1_67108864, then fps
+  with and without skip_1_134217728. Watch for missing textures or models.
+
+RESULT
+- 146/146 on both builds, 0 warnings, package check passes.
+- releases/local-2.0/MCSM-2.0.vpk sha256 5b1f85a7c46bd4a17a3f072fde9e9bb6e89f8d28714d406f5508b5f1f9494c08
+- r325 kept in releases/local-2.0-r325. Tester kit not changed: still r325.

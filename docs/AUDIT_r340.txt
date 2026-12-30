@@ -1,0 +1,60 @@
+r340 (2026-12-23): the sound system's question to every archive no longer reads the card, and the
+autosave sign no longer stops the game. No Vita used, nothing measured on one.
+
+HOW THE WORK WAS CHOSEN
+- The card reads of the recorded freezes, matched to the resources in the game files (r339/resmap.py,
+  tables.py, tablepart.py, longload.py), and the game thread in the 14 freezes of over a second
+  (longcpu.py).
+
+FOUND
+- When a set of files is switched on, SoundSystemInternal::UpdateSoundEventBankMaps asks every open
+  archive for "*.soundeventbankmap". Each archive reads all its names for that. In the recorded
+  Episode 4 load: 246 reads in 129 archives, 1371 ms of card time in a freeze of 2114 ms. The same
+  load in the other session: 1363 of 2045 ms. In Episode 5: about 1630 of 4159 and of 4116 ms.
+  A freeze of about 260 ms early in the game is mostly the same thing.
+  In all 14 long freezes it is 11.6 % of the game thread's time.
+- r330 keeps the answers, but only until the game is closed. The first question of each session read
+  everything again.
+- The answer depends only on the names in the archive, and the game's own archives are known.
+- The autosave sign (ui_autoSaveIcon.d3dtx) is 1 MB without compression. The engine drops it when
+  the sign is gone and reads it again for the next save, in one read of 78 to 93 ms the game thread
+  waits for. 12 such freezes, in all five recordings: 90 to 152 ms each. (firstonce.py)
+- The fonts of the menus: single reads of 256 and 512 KB, 22 to 80 ms, at scene changes.
+
+CHANGED
+- archive_answers.h: the answers for the 198 different archives of the game (10 names in all),
+  made from the archives themselves. The key is the one of r330: the hash of every name in the
+  archive, their number, and the question. A changed or unknown archive has another key and is asked
+  as before. Same switch as r330 (names=131072).
+- kept_reads.c: a read of 256 KB to 2 MB that is mostly runs of one colour is kept in memory, packed
+  as runs. 1 MB for all, the oldest goes first. The sign takes 141 KB, five of the six font pictures
+  69 to 250 KB each. The next read of the same place writes it out again: 306 000
+  instructions for the sign, about 1 to 2 ms by estimate. Packing costs 1.7 million, once.
+  Never waits for its lock; a failed or short read is not kept. Switch: load=512.
+  The first sign of a session still reads the card.
+  After a failed allocation all of it is given back. The load memory still hears of every read.
+- Review of the change (a second reader): no fault in the results. Found: a picture served from
+  memory was not reported to the load memory, which then fetched it for nobody and kept one of its
+  places blocked. Fixed.
+
+LOOKED AT, NOT CHANGED
+- A load memory computed from the game's own lists (<scene>.scene.preloadpackagerts, 385 lists):
+  the lists name 97 to 100 % of what a scene load reads, and the archives can be chosen exactly by
+  the priorities of the sets. But the game reads only about a tenth of a list from the card, so
+  reading it ahead made 23 replayed scene loads slower: 480 ms in the order of the list, 433 in the
+  order of the file, 373 without. Dropped.
+- Those lists do not name the animation, dialogue and sound files that other freezes read.
+- PropertySet::AddCallbackBase, 4.8 % of the long freezes in the recordings: already solved in r326,
+  the recordings are older.
+
+TESTS
+- arm_archive_names_revision.py: all 198 archives of the game, read from the PC copy, given to the
+  engine's own search and to ours. Same names every time, and ours does not read a page.
+- offline_kept_reads_revision.py (new): the real kept_reads.c and pack_read_cache.c with the game's
+  pictures and fonts, noise, odd lengths, no memory, failed and short reads, 4 threads.
+- arm_kept_reads_revision.py (new): the same picture through the built ARM code, both builds.
+
+RESULT
+- 185/185 on both builds, 0 warnings, package check passes.
+- releases/local-2.0/MCSM-2.0.vpk sha256 8f7d8f09d6f7ae34a107b5451908823213c60943f81f5208c2f432c04d6d61a5
+- r339 kept in releases/local-2.0-r339. Tester kit not changed: still r325.

@@ -1,0 +1,81 @@
+r276 — silent boot, first-setup language and direct installation, 2026-10-24
+
+Requested behavior
+Routine startup no longer calls any boot/launcher draw or setup progress draw.
+Both retired launcher drawing entrypoints return without allocation or scanout.
+The800ms startup SELECT window stays silent. Held/fresh SELECT alone opens the
+General/Mods settings; the permanent loading latch prevents runtime reentry.
+Only first-run data work, explicit SELECT settings, and actionable errors use
+the loader's framebuffer. LiveArea and the game's own title/menu remain.
+
+One-time language
+main initializes AppUtil before settings/preferences. New installs without a
+modern or legacy binary selection query the Vita language before data setup.
+French/German/Spanish/Russian map directly; both Portuguese and both Chinese
+system variants share their supported game language. English variants and
+unsupported languages use English. The selected default is persisted before
+setup; a modern/legacy choice or completed installation prevents re-detection.
+Generated first-install game.txt defaults do not mask the initial Vita choice.
+The General settings screen can change/save it normally. Later system-language
+changes never replace saved preferences. Failed queries fall back to English.
+
+Setup and boot work
+Fresh APK preparation now indexes selected ZIP entries, then streams stored or
+raw-deflate bytes directly into a single staged runtime pack. Entry CRCs, exact
+byte/deflate boundaries and authenticated original APK requirements remain.
+The complete pack is synced, closed, fully CRC-read back and atomically published.
+Read/close/write/sync/publication failures leave the source APK for retry.
+Legacy runtime migration and interrupted staged-pack recovery remain available.
+Only matching loose legacy copies are eligible for the existing cleanup path.
+Fresh required free space drops48MB->24MB because no second loose payload exists.
+
+Actual original APK comparison, byte-identical20915367-byte pack:
+runtime reads83652460->20915367 bytes; writes41835623->20919871 bytes;
+sync operations19->1. These counts cover runtime extraction/packing/cleanup,
+not the unchanged original APK/OBB authentication reads or the whole game boot.
+Cached base-input discovery stops searching for a consumed APK after a complete
+runtime and both OBBs are found. In the directory fixture, opens134->2; independent
+chapter validation/discovery still runs. No sampled or skipped content hashes.
+
+Verification
+Fresh112 host/final-ARM suites plus2 native moving-pose mismatch suites pass.
+Fresh132 C translation-unit analyses retain exactly the old2 production/3
+diagnostic warnings; no warning in the changed files.67 compilation units and
+846 linked import entries inventoried. Fresh257 Linux sanitizer runs:204 general,
+30 UI,5 futex concurrency,18 direct installer/pack ASan/UBSan cases.
+
+The installer comparison executes current and frozen275 C with the supplied
+original APK and stored/deflate fixtures.22 scenarios include9 injected IO/free-
+space failures with retry, bad CRC/payload, duplicate/traversal/missing-library,
+encrypted and unsupported-method archives. No failed test publishes a pack.
+All runtime bytes match frozen275 output. Existing runtime-pack fault scenarios
+remain green. Settings tests cover every Vita language ID plus unknown/error,
+saved manual override/reload, completed-install no-query, SELECT-only and runtime
+lock, silent startup and retired draw no-allocation/no-display behavior. Existing
+four Settings rasterizer pixel hashes remain identical.
+
+Two exact final diagnostic60s owned PC emulator runs:
+1. Runtime pack/setup marker/preferences were safely backed up inside the copied
+   profile. Original APK first setup built the exact expected pack, removed only
+   its authenticated test APK copy, saved Russian for system language8 and reached
+   rendering(first retained frame1, last1491).
+2. System language changed to French2. The regular boot kept saved Russian with
+   identical preference/pack hashes and advanced frames0->1485.
+The owned probe processes exited and the original internal profile files/config
+were restored and hash-checked. No physical Vita, FTP or external account action.
+
+Retained behavior and limits
+r275 DLC activation and exact Telltale Join/Sign In popup suppression remain;
+Press Start remains. Futex/pthread fixes, native rendering/audio/animation,
+720x408 game render size/30FPS cap and graphics lifetime safeguards are retained.
+No new physical crash core or Vita timing was supplied. Full chapter/gameplay,
+physical UI/scanout, sustained FPS, suspend and crash-free acceptance remain
+unverified. The broad release gate remains BLOCKED; this is a verified PC tester.
+
+Outputs
+_AI_OUTPUTS/Codex/vpk/r276: production, diagnostic, source snapshot and receipts.
+_AI_OUTPUTS/LATEST_SHARED/vpk/MCSM-1.50-r276-TESTER.vpk: exact production copy.
+D:\Мой диск\MCSM VITA: finished tester and separate diagnostic copy.
+_AI_OUTPUTS/Codex/reviews/r276-silent-boot: fresh tests, native setup/language
+observations, analyses, sanitizer and delivery verification. Frozen outputs
+are immutable. Source changes are exactly8 product inputs relative to r275.

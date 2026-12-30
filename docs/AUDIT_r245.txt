@@ -1,0 +1,114 @@
+MCSM 1.50 / r245 additional safety revision - 2026-10-02
+=====================================================
+
+Scope and delivery
+------------------
+Canonical workspace source only. SDK and pinned vitaGL archive unchanged.
+No Vita or Vita3K connection, installation, launch, polling or validation.
+Production and diagnostic VPKs: D:\Мой диск\MCSM VITA.
+Frozen packages, ELF files, source snapshot and hashes: _AI_OUTPUTS/Codex/vpk/r245.
+Evidence: _AI_OUTPUTS/Codex/reviews/r245-safety-pass.
+Earlier revisions remain frozen for rollback. r237-r244 rendering, loader,
+cache, engine-overwrite removal and save fixes are retained.
+
+Concrete fixes
+--------------
+1. Filesystem path lifetime: replaced the shared rotating 16 x 1024-byte path
+   pool with caller-owned storage. An IO worker preempted before consuming or
+   copying its remapped pointer could previously see another worker's filename.
+   Open, stdio, rename, metadata and directory wrappers keep their mapped paths
+   through the native operation. Namespace operations keep their separate prefs
+   filenames; content operations retain the existing canonical prefs/user paths.
+   No TLS allocation, path lock, rotating atomic counter or heap allocation.
+   Constant prefix lengths avoid repeated strlen calls during mapping.
+   The former 16 KiB shared path pool is removed; wrappers use bounded local
+   storage (typically 1024 bytes; rename needs independent source/destination).
+
+   Mapped paths collapse duplicate slashes, including after an Android prefix.
+   Oversized mapped and pass-through names fail with ENAMETOOLONG rather than
+   opening, renaming or deleting a truncated filename. Open preserves that error.
+   fopen/fdopen/freopen reject missing modes before libc; freopen rejects a bad
+   replacement path before releasing tracking for the previous save stream.
+
+2. Directory errors: mkdir reports EEXIST when the destination is a regular
+   file; only an existing directory counts as success. Empty filenames return
+   ENOENT before the parent scanner can read beyond the terminating byte into
+   uninitialized local storage.
+
+3. Atomic save sidecars: the complete file_save_atomic transaction now holds
+   one release/acquire gate, from staging through commit or rollback. Concurrent
+   preference mirrors previously shared deterministic .new/.old names and could
+   remove or truncate another worker's staged generation. A single gate also
+   covers aliases of the same path. Contended callers sleep for 1 ms; ordinary
+   uncontended commits take one atomic acquisition/release. There is no lock on
+   streaming reads or frame rendering. Independent rare atomic-save transactions
+   now serialize; the underlying game IO wrappers retain their own behavior.
+   Every success/error return releases the gate. Existing sync, generation
+   recovery, save byte format and choices are unchanged.
+
+4. FMOD read cursor: the native callback advances its 32-bit cursor by requested
+   bytes before reading. Reject a request that would wrap that cursor BEFORE
+   calling native code, rather than checking only actual returned bytes later.
+   Missing handles, output-count pointers, required buffers or callback pointers
+   return FILE_BAD. Short-read completion, zero reads, actual EOF/error progress
+   and invalid native-result correction remain. No authored audio timing change.
+
+5. Optional hook fingerprints: validate complete mapped text spans before any
+   fingerprint reads for counted job dispatch, DEFLATE substitution, texture
+   storage and FMOD callback installation. A matching symbol/size alone does not
+   prove a complete mapped body. Truncated mappings now retain the original hook
+   path without out-of-range reads or writes. Valid pinned-engine fingerprints
+   still install the same hooks. No new engine policy override is introduced.
+
+6. File-backed mmap: reject an adapter that reports more bytes than requested;
+   free the allocation and return MAP_FAILED/EIO before registering it. This
+   avoids advancing past the mapping or publishing incomplete initialized data.
+
+Local evidence
+--------------
+- Production and diagnostic builds pass without compiler warnings.
+- Six host suites and seven final linked ARM suites for EACH configuration pass
+  (20 suite runs). ARM reports are tied to final ELF hashes; packaging rejects
+  stale reports. Existing queue/cache/streaming, GXM/uniform, JNI, loader, choice
+  option/readback, threading and engine-removal regressions remain covered.
+- Current C path code survives 10000 concurrent remaps while another worker
+  retains its original mapped name. Prefixes, repeated slashes, content versus
+  namespace alias behavior, long/null/bounded inputs and mkdir collisions pass.
+- Current C atomic-save code commits 80 simultaneous complete generations with
+  at most one transaction staging at once. Stage/size/commit/rollback faults,
+  null arguments and oversized sidecar paths retain recoverable complete bytes
+  and release the gate. This is a host filesystem test with injected rename
+  behavior; on-card atomicity and native-game deserialization are not measured.
+- Current C and linked ARM FMOD wrappers cover request overflow before native
+  execution, the exact UINT32_MAX endpoint, short reads, EOF/error progress,
+  null inputs, zero reads and invalid native counts.
+- Linked ARM wrappers preserve long-path errors and reject null stdio modes.
+  Linked mmap rejects/frees an overreported positioned read; host full mapping
+  code also covers the fault and registry exhaustion/reuse.
+- Each of four linked cold hooks performs zero engine fingerprint reads and
+  zero mutations on a truncated text mapping. The real complete pinned engine
+  performs the expected fingerprint checks and installs those same hooks.
+- Supplemental save-durability faults, 383 starter lookups, audio teardown,
+  graphics-buffer retirement and texture checks pass. Data-builder smoke tests
+  pass. These tests have explicitly modeled external endpoints.
+- GCC analyzer covers all 62 compiled C units in each configuration. No new
+  warnings were found. Prior glsl_replace_alloc/jda_alloc ownership warnings
+  remain reviewed; diagnostic cache_init also reports its prior path-merge
+  allocation warning. The index remains reachable from static storage, guarded
+  by initialized, and assigned once. No warning is suppressed in source.
+- Packaging checks ZIP CRC, identity/version, SELF/ELF structure and source
+  bytes. Every non-eboot package byte remains identical to frozen r236.
+
+Limits
+------
+No visual settings, resolution, geometry, draw order, shader math/precision,
+lighting, animation rate, authored audio timing or FPS cap changes are added.
+Existing logging-folder behavior is retained: production basic loader.log;
+diagnostic performance.log. No folder is created to force logging on.
+
+This revision addresses additional concrete loader crash/data-loss candidates.
+It cannot establish that every crash is fixed. The earlier heap-corrupting
+writer remains unidentified. These checks do not execute native-game narrative
+choice reload, GPU fences, Vita scheduling or card failure behavior. Actual GPU
+usage, load-time gains, gameplay visual equivalence and stable 30 FPS without
+drops remain unmeasured. No further GPU workload reduction is claimed for r245.

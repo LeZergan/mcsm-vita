@@ -1,0 +1,104 @@
+MCSM 1.50 / r258 buffer names, bindings and retained vertex references
+2026-10-14
+==================================================================
+
+Scope: ongoing local crash/visual fixes. Vita testing remains deferred. Native
+960x544/30 FPS, SELECT-only Minecraft-font settings, authored fidelity and earlier
+save protections retained. Original engines/assets/saves/plugins and pinned SDK/
+vitaGL unchanged. Frozen r250-r257 revisions immutable; user goal remains active.
+
+Confirmed frozen-r257 hazards
+----------------------------
+Native glDeleteBuffers frees the CPU object while ARRAY/ELEMENT/UNIFORM bindings
+still point to it. Modeled allocator reuse makes the previous subdata guard accept
+new size/pointer bytes and write retired GPU storage. Captured attribute and element
+references in unbound VAOs have the same premature lifetime hazard. Native whole
+map, unmap and size queries dereference a null buffer binding. Attribute pointer
+arguments are written into the VAO before native type validation; an invalid index
+can write past its allocation. No exact originating writer in the supplied earlier
+chapter-load core has been established.
+
+Repair and native invariants
+---------------------------
+Each buffer retains its exact20-byte native prefix; its32-byte loader allocation
+adds an intrusive live-name link, VAO-reference count and lifecycle flags. No fixed
+live capacity, second allocation, native pointer-ID rewrite or driver-source edit.
+Batch generation initializes privately and publishes only after all allocations
+succeed; partial OOM rolls back/zeroes names. Binding validates names before native
+access. glIsBuffer reports only instantiated, publicly live objects; deleted/unknown
+names cannot be rebound or used by named subdata/map/storage wrappers.
+
+Element capture atVAO+0 and sixteen attribute captures at+84 retain references even
+when disabled/unbound. Rebinding/replacing capture releases old ownership only
+after native publication of the new state. Public deletion detaches global bindings
+and current VAO references, marks the name pending, invalidates the loader cache
+once, and retains CPU/GPU storage for surviving unbound VAOs. Bound operations and
+draws through those retained VAOs remain valid. Last release destroys exactly once
+using the same native age/heap/four-phase retirement. Optional loader-owned buffer
+spares use the same guarded constructor; failed optional creation preserves the
+caller's GL error and existing storage.
+
+VAOs keep their native424-byte prefix/constructor and now carry a detached-attribute
+mask after the existing intrusive link (432-byte loader object). Current deletion
+of an attribute buffer marks its capture detached. Enabled detached inputs reject
+array/indexed/instanced drawing before native memory/GPU access; disabled inputs,
+zero-count requests and valid pointer replacement retain their usual behavior.
+Each draw checks one native enable-mask against the cached current detached mask;
+no allocation, full registry scan or GPU query. Valid client memory is preserved.
+Attribute index/size/type/stride validation precedes all native writes/references.
+
+Saturated retirement queues delay physical zero-reference destruction, without
+keeping the public name usable or dropping ownership. A deferred flag enables a
+scan only after ordinary collector rotation has reset the producer capacity.
+Native deletion/age rules still decide actual retirement; no earlier GPU free,
+fence, sleep or forced collection is added. VAO destruction snapshots17 references,
+queues its own attribute pool first, then releases buffer captures; the last queue
+entry cannot be consumed by a buffer before native VAO deletion's unchecked append.
+Pending final buffers defer when needed. All cache deletion entry paths share this
+lifecycle, including recursive spare cleanup.
+
+Whole map/unmap/size queries validate target and actual live bound object before
+the native dereference. Invalid whole-map access, query output/pname and stale
+named operations report errors without touching storage or outputs. Valid native
+pointer, size and mapped-state behavior remains unchanged.
+
+Primary VAO behavior reference:
+https://registry.khronos.org/OpenGL/extensions/OES/OES_vertex_array_object.txt
+This repair does not claim complete GLES extension/spec conformance.
+
+Evidence / required freeze gates
+-------------------------------
+tools/tests/arm_buffer_lifetime_revision.py executes native/final linked ARM paths:
+three stale-binding writes and three null-binding fault reproductions; corrected
+bindings/free-once/names; captured unbound element+attribute survival and valid
+draw/map; final replacement; detached enabled draw rejection/recovery; full queue
+deferral and real four-phase collection; VAO-last-reference capacity boundary;
+valid map/query targets; invalid attribute mutation rejection; partial allocation.
+Allocator/OS/cache cleanup/downstream GPU endpoints are modeled. The actual loader
+guard, native capture/delete/map/query and collector instructions execute.
+
+Older storage/range tests now admit modeled VBOs through the actual guarded buffer
+constructor and binder; no production registry bypass. Previous native-prefix and
+private allocation tests retain their assertions, with the new wrapper tail size.
+Both production/diagnostic reports bind exact final ELF hashes. Required:56 local
+host/final-ARM suites, both64-C-unit analyzers with the same reviewed five baseline
+warnings, supplemental save/audio/texture/retirement/quality and builder checks,
+SELF/SFO/VPK/source integrity checks. Evidence:
+_AI_OUTPUTS/Codex/reviews/r258-buffer-lifetime.
+
+Remaining work
+--------------
+No physical GPU/scene/worker scheduling proof, main/chapter playthrough, whole-scene
+OOM recovery, end-to-end choice-save carryover or FPS acceptance. Empty cube,
+higher-mip/depth-zero and additional native attribute/readback boundaries still need
+audit. The supplied core's earlier corrupting operation remains unidentified; these
+independent reproductions are not conclusive original crash attribution. Installed
+external Menu GPU test mod remains untouched. No never-crash/release-ready claim.
+
+Next confirmed boundary evidence: next-attribute-evidence.json executes final r258.
+Native glVertexAttrib4f(index67) writes beyond the424-byte native VAO into its loader
+registry link with no error. Native size/pointer attribute queries with a very large
+invalid index read outside the mapped object and fault. These invalid-request paths
+are still unguarded in r258; this does not establish that the engine supplied such
+indices or that they caused the earlier core. Audit the full generic-attribute and
+query entrypoint family next, keeping valid native behavior and pool ownership.

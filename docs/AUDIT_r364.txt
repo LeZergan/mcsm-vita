@@ -1,0 +1,40 @@
+Minecraft Story Mode 2.0 | r364 LiveArea from the supplied picture set | 2026-12-27
+
+ASKED
+Use mcsm_release-assets.zip. The gear opens Settings.
+
+CHANGED
+- icon0, pic0, ql-bg0, ql-frame1 and ql-frame3 are packed byte for byte. All are 8-bit
+  palette pictures of the right size, which the Vita requires.
+- template.xml is the supplied one (style ad1) plus one line: the gear had no target, so
+  tapping it did nothing. It has psla:-config now, the target the loader already knows.
+- bg.png and startup.png from the ZIP are not packed. The template does not use them.
+- icon0 and pic0 are the same files as in 1.50. The amulet and its layout are gone;
+  they are kept in backups/r363-source-before-r364.
+- validate_livearea.ps1 also checks that a layout without a start gate has a start button.
+- The loader code is that of r363; only the build name differs.
+
+NOT KNOWN UNTIL A VITA SHOWS IT
+- Half of the logo is painted into the background and half is the button. Whether they
+  meet exactly can only be seen on the Vita.
+- The Vita keeps an old LiveArea until the VPK is installed again. Copying only the
+  eboot does not show the new one.
+
+RESULT
+- 215/215 on both builds, 0 warnings, package check passes.
+- releases/local-2.0/MCSM-2.0.vpk sha256 1d6bb3af24e4812cb1dc1b1b0264c773864ee9dcf1746505f950b0be87e91866
+- r363 kept in releases/local-2.0-r363. Tester kit not changed: still r325.
+
+FIRST RUN ON A VITA, 2026-12-30
+The release program was put into the installed package (the LiveArea and the built-in
+mod files stayed the old ones). It was read back and matched the VPK.
+- Title screen 22 s after the start (twice), menu 18-19 s after Cross.
+- An older Episode 7 save continued in the right scene, about 18 s of loading.
+- Choices with square, scene changes, Rewind to chapter 2 (later chapters removed,
+  files written and flushed): fine. About 9 minutes of play, no crash, no picture faults.
+- 30 fps in the six readings taken in the PAMA square; slowest 1 percent 34 to 48 ms.
+- Archive: sign-in accepted, seven save files uploaded.
+- Trophies: this console had lost the registration again; setup ran, 51 trophies known.
+- PC tests repeated: 215/215.
+NOT REACHED: an autosave and Continue after it, crafting, restart episode, first setup,
+the crowd walk for comparing with r348, a long session, the new LiveArea.

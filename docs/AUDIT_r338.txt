@@ -1,0 +1,87 @@
+r338 (2026-12-23): files no longer hold the whole game up. No Vita used, nothing measured on one.
+
+HOW THE WORK WAS CHOSEN
+- The freezes of r317 and r318 again, now by thread and by system call (hown.py, cl.py, closes.py,
+  ev.py, longload.py, longrender.py in r316-tools).
+
+FOUND
+- The C library calls sceIoClose while it holds the lock of its table of all files. The card closes a
+  file when it is its turn: 10 to 90 ms while something is being read. Until then no thread can read,
+  open or close anything through the library. Whoever drops a file last closes it, and for textures
+  that is the render thread. It stood in sceIoClose for 181 ms of one load, 109 ms of a 646 ms
+  freeze, 447 ms in all recordings (the game thread: 97 ms). What the other threads lost by waiting
+  for the lock cannot be told from the recordings.
+  Archives and chapter files share their descriptors, so this is about files of their own: the 101
+  loose files of the three mods in the VPK, and chapter files closed to make room.
+- The game could run out of open files. The console allows a program about 60 (no descriptor above 60
+  in any log). The engine keeps each loose file of a mod open while it is in use, and the VPK's mods
+  have 101. Logs of 2026-12-15 and 16 show errno 24: textures of a mod that did not open, and
+  saveslot1.bundle that could not be opened for writing. At the time one other mod was packed into an
+  archive to get around it; the loader itself had the fault until now, also for players' own mods.
+- With cloud saves on, the loader read all of Save 1 again on the game thread when the comparison with
+  the archive was over, only to learn that nothing had changed. That is once per start, during play:
+  two freezes of 225 ms in Episode 5 were nothing else.
+- The engine's own checksum of those files reads 1 KB at a time, each a job the game thread waits
+  for: 224 ms for 237 KB in another freeze, and once more at the start.
+
+CHANGED
+- late_close.c: closing a game file gives the descriptor back at once and leaves the card's part to a
+  helper thread. Only for files that never change while the game runs. Saves, settings, checkpoints and
+  everything written are closed as before. When files run out, those still waiting are closed first.
+  Part of load=512: without it, or without the thread, closing works as it did.
+- io.c: loose mod files go through the loader's table of game files, as checkpoints do since r286. The
+  engine may keep any number of them open; at most 16 are really open, and a read opens its file
+  again when needed. Their closes go to the helper thread by the same way.
+- At most 8 files wait to be closed, so that chapter files (24), the table (16) and these stay below
+  the console's limit together.
+- When files run out, idle chapter files are closed too (24 stayed open before, whatever happened), and
+  OBBs beyond the first now lower that 24, down to 8.
+- The last step of a save opens the finished file once more before it takes the old one's place. It gave
+  up at once when files had run out, and the new save was not published (the old one stayed). It now
+  makes room like every other open.
+- Mods' .prop files stay outside the table: the online extras may replace one while the game starts.
+- online_cloud.c: the save copy is read again only if something was downloaded, or if a name, a size
+  or a write time differs.
+- crowd_perf.c: the checksum reads 8 KB at a time (the buffer in the function's own frame is larger).
+
+FOUND WHILE WRITING IT
+- The first version did nothing for mod files, the very files it was made for: they were opened outside
+  the table, and the test only used the table. The review pointed at it. The tests now go through the
+  engine's own open and close, and fail on that build.
+
+LOOKED AT, NOT CHANGED
+- 64-bit divisions, up to 100 of 297 ms in some freezes: numbers printed by Symbol::c_str. Already
+  replaced in an earlier release. The same for the powers of GetSpecularParams (remembered since).
+- Script cleanup: about 50 ms for each full one, already done once per scene change instead of
+  several times. Its loops hold nothing worth rewriting (1 to 2 ms).
+- Card reads: 96 ms of an average 207 ms freeze, nearly all in about ten reads of 8 to 12 ms. Other
+  rules for reading ahead would have saved 2 of 29 such reads, and a 4 MB cache 5 to 7 %.
+- Loading screens over 1.5 s (12): half is waiting for the card. The render thread's naps in them
+  were shortened in r337.
+- Of the game thread's own time in freezes nothing unchanged is above 4 %; it is spread over
+  hundreds of functions.
+
+TESTS
+- arm_late_close_revision.py (new, both builds): the C library's own close shows the fault (lock held
+  while the card closes); with the loader the lock is free. 2684 files closed in a random mix of
+  three threads: each exactly once, ordinary closes at once. The loader's file table: game files
+  later, saves at once, all at once when files run out. The engine's checksum with both buffers: 15
+  sizes, same result, 57 reads instead of 383, frame and registers intact.
+- arm_open_files_revision.py (new, both builds): 60 files allowed, 101 mod files opened and held, 400
+  reads in random places, then a save opened for writing. r338: all open, every byte right, save
+  written, at most 25 real files. r337: 49 do not open and the save is refused.
+  Also a save's last step with every file taken: published; refused before.
+- offline_pack_reopen_revision.py: eight readers while another thread keeps taking their archives away:
+  no failed read, nothing left open.
+- offline_online_cloud_revision.py: no save file is read when nothing changed; a download, another
+  size, another time or another file is still noticed.
+
+RESULT
+- 182/182 on both builds, 0 warnings, package check passes.
+- releases/local-2.0/MCSM-2.0.vpk sha256 138cfaeb874532d045e993317e1c66509bcdede54603a30f01b149760d4aa5c2
+- r337 kept in releases/local-2.0-r337. Tester kit not changed: still r325.
+
+RESULT
+- 182/182 on both builds, 0 warnings, package check passes.
+- releases/local-2.0/MCSM-2.0.vpk sha256 138cfaeb874532d045e993317e1c66509bcdede54603a30f01b149760d4aa5c2
+- r337 kept in releases/local-2.0-r337. Tester kit not changed: still r325.

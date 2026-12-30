@@ -1,0 +1,31 @@
+SHADER CACHE - ONE WRITABLE, SHAREABLE FILE
+
+ux0:data/mcsm/cache/programs.bin
+
+The Vita automatically adds newly compiled shaders to this file.
+
+Community update:
+1. Fully close MCSM.
+2. Optionally back up your current programs.bin.
+3. Replace it with the community programs.bin at the path above, then launch.
+
+No reinstall, setting change or second cache file is needed.
+Use a compatible MCSM Vita programs.bin, not an Android/PowerVR cache.
+To share your learned shaders, close MCSM and copy this same file.
+
+The bundled starter seeds programs.bin only when that file is missing.
+It also supplies an immutable in-memory fallback for missing program keys in
+existing caches. Your cache entries take priority. Fallback hits do not write
+or merge the bundled programs into your file.
+An existing file is never merged with the bundled copy. The game can still add
+newly compiled shaders to it. An empty file starts an empty writable cache.
+VPK updates retain your data cache. Do not replace it while MCSM is running.
+
+The optional community-cache/programs.bin in this update is the 383-program
+starter, not a newly collected community cache. Copy it manually only if wanted.
+
+r244 persists newly compiled binaries through a bounded background IO queue.
+Full/oversized/OOM queues skip optional persistence; compilation still renders.
+Writes sync approximately every five seconds. Closing during pending writes can
+lose newly learned cache records; existing complete records remain recoverable.
+The shader cache is separate from narrative saves and user preferences.

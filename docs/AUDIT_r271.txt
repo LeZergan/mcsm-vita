@@ -1,0 +1,80 @@
+MCSM r271 — bulk cache tester
+2026-10-21
+============================
+
+Scope
+User requested more local optimization, review of prior information and a tester
+VPK, with no physical Vita use; Vita3K is permitted only if useful. This request
+supersedes the prior device-evidence blocker for this local tester deliverable.
+The original character-buffer slow path has already been replaced; historical
+July notes do not justify undoing current buffer rotation/lifetime guards.
+Existing pacing/backend evidence does not justify changing the30cap or vblank.
+
+Changes from frozen270
+- New byte_copy.h: bounded64/16/8/4/byte copies using post-increment NEON
+  transfers; two32-byte loads plus two stores for each64-byte batch. Early
+  clobber constraints keep source/destination registers distinct. Only AAPCS
+  caller-saved d16..d23 are clobbered; no prefetch or read beyond caller span.
+- Uniform-array copies use this helper after the existing current-shape/range/
+  native-footprint proof and source-overlap fallback. Small vec4 wrapper remains.
+- Pose-cache shared/local publication and shared-hit vector copies use the same
+  bounded helper in the same ownership/lock/epoch regions as prior memcpy.
+- Shared group comparison uses vector equality for keys>=16bytes and retains
+  native scalar memcmp below16bytes. Shared lookup/copy is a separate noinline
+  routine; repeated controller-local hits avoid that work and packed-data read.
+- Two revision stamps. Exactly five product inputs change, including new header.
+
+Stability invariants
+Native pose decoding/output, weights, mirroring, sample identity, ring cursor,
+binding/lifetime invalidation and original native patch fingerprints remain.
+Native output still runs on every admitted hit with the current controller's
+arguments. Contention bypasses shared cache without waiting. Old epochs cannot
+be published as current. No GPU allocation, bind, lifetime, retirement, material,
+resolution, animation cadence, audio, boot/UI/input or save-policy change.
+Fixed720x408/30 and the readable centered269 UI remain. Preparation meter is
+first-setup only; subsequent boot SELECT is pre-game only; touch/Mods tabs remain.
+
+Direct local performance evidence
+Tests execute linked ARM instructions, including actual linked libc memcpy and
+memcmp. Native pose output is a modeled endpoint in the focused counter test;
+separate native moving-clip suites check exact original decoded/mixed output.
+Uniform-copy1344bytes:398 ->165 instructions,58.54% fewer.
+Uniform-copy3584bytes:1028 ->410,60.12% fewer.
+Uniform-copy8192bytes:2324 ->914,60.67% fewer.
+Shared pose hits32/64/128bones:550/900/1600 ->285/396/618 instructions,
+48.18/56.00/61.38% fewer. Local hits61 ->60 instructions. Tiny4bone shared hits
+237 ->224. Small-key cache misses add three instructions; larger keys reject
+more cheaply. Exact counts for all32 bone sizes are retained in the report.
+Existing multi-vec4 hot-path benchmark must match/improve frozen269/270.
+These are routine instruction counts, not measured cycles, total frame time,
+native firmware packing speed, GPU time, Vita FPS or a universal no-crash claim.
+
+Verification and packaging
+Final gate binds current product inputs, both ELFs, all105 passing host/final-ARM
+suites, two passing focused native-animation suites and four changed-C analyses
+with no warnings. Actual result is in release-gate.json.
+Copy proof:5664 lengths/alignment pairs, exact reads/writes, destination canaries
+and callee-saved integer/VFP registers; zero-length NULL arguments touch nothing.
+Pose proof:256 admission cases,192 publisher/old-epoch/contention cases and64
+contended admissions. All decisions, copy bytes and native output arguments match.
+Focused real44-bone moving clips force shared-key rejection at first/last group
+bytes:12cases per final build across three clips and both mirror modes. Every
+case executes the original decoder continuation after comparison and produces
+the exact frozen270/native output bytes. No new hook/trampoline is introduced.
+Full native moving-clip, mirror/rebind, current-weight, epoch/OOM, ownership,
+save, UI/input and render-lifetime component suites retain their existing scope.
+Unchanged UI sanitizer evidence retains original identities; it is not relabeled
+as a fresh hardware/endurance run. No physical Vita or new Vita3K run performed.
+Changed CPU copies are validated at actual ARM instruction and memory-access
+level; no new emulator profile is needed to select these byte-equivalent paths.
+
+Tester artifact
+_AI_OUTPUTS/LATEST_SHARED/vpk/MCSM-1.50-r271-TESTER.vpk
+is an exact verified copy of frozen271 production, with full telemetry OFF.
+Separate frozen diagnostic VPK is available for a later slow-scene recording.
+No original assets, APK/OBB or native game libraries are bundled in the VPK.
+Frozen270 remains unchanged for comparison/rollback. Full-game/physical release
+acceptance remains BLOCKED; local tester readiness is a distinct gate field.
+
+Evidence: _AI_OUTPUTS/Codex/reviews/r271-bulk-cache
+Frozen packages/source: _AI_OUTPUTS/Codex/vpk/r271

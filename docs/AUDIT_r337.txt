@@ -1,0 +1,55 @@
+r337 (2026-12-23): shorter freezes when a scene loads. No Vita used, nothing measured on one.
+
+HOW THE WORK WAS CHOSEN
+- The crowd scene is flat since r336, so this pass took the freezes: 201 of 80 ms to 1.5 s in the
+  recordings of r317 and r318 (hrank.py, hrender2.py, hrest.py, hand.py in r316-tools).
+- In them the game thread waits 46 ms on average for the render thread. 16.5 ms of that is the
+  render thread setting aside room for empty textures. In the worst ones it is most of the freeze,
+  for example 283 of 348 ms and 267 of 286 ms.
+- All times here come from those recordings. How much shorter freezes really are has to be
+  measured on a Vita.
+
+CHANGED (all part of load=512)
+- Empty textures. The engine reserves each size of a texture with an empty glTexImage2D, and fills
+  it later. vitaGL made all smaller sizes again on the graphics chip at each of those calls and the
+  loader waited for it: 45 jobs and 9 waits for a 512x512 texture with 10 sizes, all on an empty
+  picture. Now only the new size is cleared, by the processor: no jobs, no waits. This holds only
+  while the calls for one texture follow each other in order in one frame; anything else that
+  touches a texture in between ends it, and the old path is used.
+- Handing the graphics device back. When a load ends, the game thread asks for the device, and the
+  render thread notices only when its 20 ms wait for a new picture runs out. It is woken now. Seen
+  in 30 of the freezes, 500 ms together, so about 2.5 ms for each freeze on average.
+- A picture whose textures are still loading is looked at again after 1 ms, not 4 ms. Each look only
+  starts the next step of a texture (this sleep: 6.4 ms per freeze in the recordings).
+
+FOUND WHILE WRITING IT
+- The first version of the wake-up counted its own wake-ups. The engine can make a new render
+  thread, and a count left over from the old one would have swallowed the announcement of a real
+  picture. It now looks at the engine's own list of queued pictures instead.
+- That second version first looked at the wrong list (failed pictures, +488, not submitted ones,
+  +500). It would have stopped the game at its first picture. The test had the same wrong number in
+  it and passed. It now queues and takes pictures with the engine's own code, and was shown to fail
+  on that build. The loader also checks both engine instructions before it installs anything.
+
+- An independent review found that the empty-texture path stayed switched on after a wide texture
+  (128x32, 256x64): smaller sizes of the next textures could keep uninitialised memory. With the
+  default settings no way to see it was found; with mipmaps=on it could show. Fixed. The test now
+  makes a second texture after each of 11 shapes, and fails on the faulty build.
+- The review checked the wake-up against the compiled engine (offsets, failed pictures, shutdown,
+  a new render thread) and found no fault in it.
+
+LOOKED AT, NOT CHANGED
+- What remains of those waits: showing pictures (7.0 ms per freeze), starting a picture (4.3),
+  handling finished texture reads (3.7, mostly copying).
+
+TESTS
+- arm_blank_levels_revision.py (new, both builds): old and new path on real pixels, 9 shapes and 3
+  formats, later uploads, ten kinds of events in between: same pictures.
+- arm_handover_revision.py (new, both builds): the engine's code of both threads, 504 orders of
+  wake-ups and pictures through the engine's own list, and every order of the steps of both threads
+  in a model: never stuck, no picture lost. Switched off it behaves as the engine does.
+
+RESULT
+- 178/178 on both builds, 0 warnings, package check passes.
+- releases/local-2.0/MCSM-2.0.vpk sha256 65321b262f4cca952daeabb56d3226b336be953e6f0e03f8c50e3ba90e2385eb
+- r336 kept in releases/local-2.0-r336. Tester kit not changed: still r325.

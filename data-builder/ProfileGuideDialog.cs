@@ -15,7 +15,7 @@ public sealed class ProfileGuideDialog : Form
         new(
             "BALANCED",
             "RECOMMENDED",
-            "720×408  ·  30 FPS cap  ·  SGX 540  ·  900 detail  ·  4000 distance  ·  outlines on",
+            "720×408  ·  30 FPS cap  ·  SGX 543MP  ·  full detail  ·  no distance cap  ·  outlines on",
             "The best all-round starting point: clear text, broad scenery and normal animation."),
         new(
             "PERFORMANCE",
@@ -25,7 +25,7 @@ public sealed class ProfileGuideDialog : Form
         new(
             "QUALITY",
             "SHARPEST",
-            "800×452  ·  30 FPS cap  ·  SGX 541  ·  full detail  ·  4000 distance  ·  outlines on",
+            "800×452  ·  30 FPS cap  ·  SGX 543MP  ·  full detail  ·  no distance cap  ·  outlines on",
             "The sharpest preset. Demanding scenes can run slower than Balanced."),
         new(
             "BATTERY",

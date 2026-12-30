@@ -1,0 +1,168 @@
+MCSM 1.50 / r247 engine and data optimization candidates
+2026-10-10
+======================================================
+
+Result and scope
+----------------
+r247 adds exact pose-channel reuse, transition/property lookup improvements,
+bounded generic-job reuse, real scene-completion sync adapters and several
+allocation/upload/compatibility fixes. Separate optimized data covers 36 archives.
+Resolution and frame-cap configuration remain byte-identical to r246. The original
+engine file and pinned vitaGL SDK archive remain unchanged; hooks apply in memory
+after full native fingerprint/span checks and before workers start.
+These are LOCAL candidates. No Vita/Vita3K connection, upload, installation or run
+occurred. Native 960x544 at stable 30 FPS remains an acceptance target, not a result.
+Mesh conversion gains require the separate data add-on, not just the loader VPK.
+
+Decompilation and prior information
+---------------------------------
+Retain docs/AUDIT_r246.txt and reviews/20261009-optimization-critical-engine/
+OPTIMIZATION_HANDOFF.txt for the original 972 critical engine bodies, 241 pinned
+driver bodies, 107508 focused pseudocode lines, earlier whole-engine recovery
+(40986 candidate entries), native schemas and GPU input/split proofs. The read-only
+FULL_AUDIT.txt inventories the 46 pre-existing optimizations. Recovered pseudocode
+is not original source; original relocated ARM instructions govern ABI, comparisons
+and callback order. Ghidra pseudocode references can be rebased by 0x10000.
+
+Implemented loader changes
+--------------------------
+1. Pose samples: native interpolated vectors are reused for exact clip/time bits,
+   mirror, compact groups and invalidation epoch. Controller-local storage plus
+   eight bounded same-frame shared samples (~30 KiB) use a nonblocking atomic gate.
+   Native output still runs with CURRENT magnitudes, mapping and controller flags.
+   No decoder math, animation rate or authored sampling times change. Native
+   cursor/ring catch-up and backward seeks remain correct after skipped decoding.
+   Serialization/unload invalidate first; no cached scratch/controller pointers.
+   Optional sample-tail allocation failure retries the smaller native map.
+   Native GPool failure previously constructed a context at address zero. The
+   guarded branch now takes the existing zero-frame return, publishes no context
+   and permits a later retry. Original fault and patched return are reproduced.
+2. Transition groups: exact String tree search and losing-priority rejection
+   preserve native ordered Remap callbacks and original contribution arguments.
+   Native unordered/NaN threshold behavior follows VCMP/MI, not naive C >= .5.
+3. Property keys: exact intrusive Symbol search stops at equality. Native parent
+   loading, age stamps, create-key and inherited callbacks remain unchanged.
+   A reentrant load can remove its inherited handle and recurse with a null set;
+   entry guard returns no key/owner. Original ARM fault and patched miss reproduced.
+   This is not a persistent property-binding cache; live tree ownership is retained.
+4. Generic jobs: 64 aligned slots reuse exact native 88-byte jobs. Construction,
+   queueing, priority, references and dependencies remain native. Slot release
+   occurs only after native deleting destructor/dependency release. Full/contended
+   pool falls back to native allocation, with no blocking gate or scheduling change.
+5. GL synchronization: the pinned glFlush is a no-op and glFinish only waits for
+   submitted GXM work. Scene submission now precedes finish/fence snapshots and
+   native reset/retirement owns the subsequent scene. 64 serial handles implement
+   notification completion, nonblocking/timed client waits, status queries, stale
+   rejection and notification-generation fallback. Server ordering remains on
+   the existing single GXM context. Mid-frame fences do not falsely retire frames.
+   Build-local archive symbol globalization exposes native scene flags; the SDK
+   archive itself is unchanged. Real firmware/GPU behavior still needs validation.
+6. Texture unpacking: valid alignment is mirrored without forwarding an unsupported
+   enum to vitaGL. Padded/long/overlapping source rows are repacked BEFORE conversion
+   or downsampling; tight rows allocate nothing. Temporary ownership is cleaned on
+   every exit, overflow/OOM reject without replacing existing storage. Row-length
+   state is restored after native upload; getters expose the mirrored values.
+7. PVRTC subimages: complete level-zero updates must match current storage format,
+   dimensions and origin. Partial updates now fail without resizing/redefining the
+   texture or silently dropping a non-origin region. This does not implement PVRTC
+   block patching or full mipmap support; the existing level>0 policy remains.
+8. File control: supported Bionic/newlib fcntl flags/commands translate correctly;
+   virtual asset fds preserve descriptor/status flags. Regular/VFD FIONREAD returns
+   remaining bytes. Closed/null/unsupported operations report real errors instead
+   of false success. Virtual duplication and unsupported lock/socket ioctls remain
+   explicitly unsupported. Process/thread CPU clock IDs return ENOTSUP instead of
+   fabricated wall time; monotonic/realtime behavior remains. Release __isinf keeps
+   IEEE classification despite global fast-math.
+9. Memory recovery: failed malloc/calloc/realloc/valloc may reclaim bounded idle,
+   unlocked, unpublished CPU staging and retry. Successful allocations do no table
+   scan. calloc overflow fails and realloc(ptr,0) is not retried after possible free.
+   Live leases and GPU-owned memory are never reclaimed by this path.
+10. Shader persistence: one valid binary up to 1 MiB may occupy an otherwise empty
+    writer queue; ordinary 16-slot/256-KiB budgeting remains. Duplicate admission,
+    owned-byte bounds, OOM, reap and oversized requests are checked. Offline MPC1
+    compaction keeps latest valid exact-key binaries and preserves input; torn-tail
+    recovery is explicit. This is not automatic runtime cache compaction/prewarming.
+11. Additional cold hook span/fingerprint checks cover mesh copies, preferences
+    literals/helpers, GC/script/loop scheduling reads. No live unpatch/repatch added.
+
+Implemented data changes and delivery
+------------------------------------
+tools/optimize_static_indices.py changes only eligible opaque, indexed, nondeforming
+MSV5/v18 draw indices. All original vertices/IDs and every synchronized stream byte
+remain available. Aliasing within one draw requires ALL stream rows including
+padding to be identical. Triangle corner attributes/winding, section ranges,
+materials, textures and alpha indices/order remain intact. Reordering can affect
+coplanar ties/runtime effects, requiring visual validation. Four LRU/FIFO 16/32
+models must all be non-worse, with >=5% and >=16 LRU16 misses saved for acceptance.
+
+All 49 mesh-bearing archives are processed: 10185 GPU-skinning mesh records and
+1111 static-index mesh records /2225 accepted sections, including archive copies.
+51940 resource members are verified. Independent static verification checks
+14655675 triangle corners. Every final payload is reproduced from original inputs
+using current canonical converters; source/candidate SHA identities, original
+container/chunk size, member Symbols/names/flags and other resources are checked.
+Original archive files and active game data are preserved. Historical recipe
+hashes remain; verified_recipe_sha256 records the current reproduced tools after
+a documentation-only edit. data-semantic-validation.json records that verification.
+
+GPU skinning removes converted meshes' CPU vertex loops and changing vertex
+uploads, while adding GPU vertex work. GPU lighting differs from the software
+normal-quantization path; attachments, costumes, morphs/VFX, palettes, residency
+and frame time need live regression. It is not a reduction of all CPU/GPU work.
+
+MCSM-r247-OPTIMIZED-DATA-CANDIDATE.zip is a 926598445-byte, 36-archive builder add-on
+with hash-bound optimization-manifest.json. The updated data builder verifies
+each replacement and existing baseline, skips absent chapter archives, rejects
+missing/duplicate/altered payloads, verifies copied bytes, preserves the complete
+old folder in its normal transaction backup, and leaves core libraries/settings
+alone. Folder/ZIP, tampering, missing payload, absent chapters and backups are tested.
+
+Performance estimates: isolated instructions and models, not frame time
+---------------------------------------------------------------------
+Three matching pose hits use 2461 instructions versus 3165 for already-warm native
+controllers: 22.24% fewer. Shared hits use 2551 versus 12153/13980/13310 on cold
+clip catch-up: about79-82% fewer. The cold ratio is NOT the steady-state crowd gain.
+Sharing requires exact matching sample keys; different animation times still decode.
+100 transition cases use30924 versus66113 instructions (~53% fewer); 65 property
+cases use3921 versus4759 (~18% fewer). Results/callback order match original ARM.
+Selected static draws simulate3267362 versus3687027 LRU16 misses (~11.4% fewer);
+all four aggregate models improve ~11%. This is not measured SGX vertex/fragment
+time. Generic-job reuse avoids heap alloc/free for admitted jobs; full pool falls
+back. Percentages cannot be summed or applied to the entire game.
+
+Verification
+------------
+Review evidence: _AI_OUTPUTS/Codex/reviews/r247-engine-data/.
+Final production/diagnostic builds are warning-free and packaged ELF identities
+are tied to tests. Seven host suites plus ten ARM suites per configuration comprise
+27 suite runs. Source/GXM/JNI/IO/cache/lifetime/pose/hook cases remain included.
+Supplemental retirement (12 rotations/614 ranges), save fault injection, audio
+teardown, texture upload, quality ABI and data-builder smoke checks pass.
+GCC -fanalyzer covers all62 C units in each configuration. Same five reviewed
+ownership/path-merge warnings as r246: shader rewrite ownership, returned JNI
+array ownership and diagnostic cache-index allocation. No new warnings/suppressions.
+Diagnostic test harness initially lacked watchdog publication and GCC part.0
+endpoint modeling. Both were traced and corrected; runtime code was unchanged
+for these harness fixes. Final optimization retests cover both configurations.
+
+Remaining opportunities, constraints and acceptance
+-------------------------------------------------
+Atlas/material batching has zero identical-material opaque merges in the recovered
+asset inventory. Actual atlases require verified wrap/filter/lightmap/UV/shader
+transforms, PVRTC edges, runtime override and residency contracts; no guessed merge
+is enabled. Persistent typed property bindings require mutation/lifetime ownership
+proof beyond this exact tree search. Cold compiler prewarming requires the actual
+device compiler/program state. Native readiness/transition GC and job ordering are
+retained until dependency/timing evidence supports changes. Frame/fence retirement
+still needs physical GPU validation. The historical mapped-heap writer remains
+unidentified; these reproduced faults are not proof of all previous core causes.
+No claim that every conceivable optimization or every crash is solved is made.
+
+Resolution investigation remains the r246 finding: current defaults/captures are
+720x408/30. Native display allocation is always960x544. Lower scene size adds an
+RGBA/depth-stencil FBO and bilinear native upscale; native bypasses those but shades
+1.778 times as many scene pixels. Draw/skin workloads need not shrink with resolution.
+No identical-scene hardware A/B exists; no resolution setting is changed here.
+The next acceptance run requires exact ELF/data hashes and native960x544/30 scenes,
+frame cadence, CPU/GPU phases, peak memory, visuals/attachments, transitions/saves
+and current cores. Device deployment/run is not authorized in this local-only work.

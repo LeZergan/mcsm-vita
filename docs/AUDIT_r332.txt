@@ -1,0 +1,54 @@
+r332 (2026-12-22) - one script clean-up for a row of closing scenes
+PC only. NOT measured on a Vita. Chosen from the r317 recording of the Episode 4 storm (r317e).
+
+CHANGED (part of gconce=1073741824)
+- Every scene that closes runs a full script collection, about 28 ms in that recording. A scene
+  change closes many scenes in a row (Scene::ShutdownAll) and deletes them from the cache a little
+  later (ObjCacheMgr::ReclaimOld), where each collects again although it is closed and empty.
+  676 ms of collections there in all. A row now collects at its beginning and once behind its
+  last scene. 11 scenes closed and deleted: 24 collections -> 4. Expected: about half a second
+  less in that change. An estimate, not a measurement.
+- Kept: a scene that is still active when the cache deletes it collects first, as before. A
+  scene removed on its own during play: as in r328.
+- Why it is safe (r327 was wrong at this point: it dropped a collection that had work to do):
+  nothing is dropped here, it is done later in the same row. While scenes close, their agents'
+  script objects are destroyed directly, not by the collection; letting go of referenced scenes
+  only lowers counters; and during play such leftovers stay for any time while objects go away.
+  The engine leaves those of the last scene behind; now they are collected too.
+
+TESTS
+- arm_scene_rows_revision.py (new, both builds): the engine's ShutdownAll and ReclaimOld from their
+  three real call sites, 600 rows of up to 14 scenes: same scenes in the same order, never more
+  left behind than in the engine, switch off = engine. How scenes leave script objects behind is
+  a model; a real scene change has only been run on PC in these pieces.
+- arm_frame_walk_revision.py: knows the new entry at 0xbb4eb4.
+- First full run: 161/162. arm_archive_names_revision.py failed on the release build: the emulator
+  ignored the jump of one stand-in (1 of 184; 0 of about 150000 in three other runs) and all after
+  it, in an import stub of the engine that is the same in every build. engine_pair.py now stops
+  there and goes on at the right place; anywhere else it fails and says so. The test's report is
+  the same as in r331. No game code involved.
+
+LOOKED AT, LEFT ALONE
+- remain.py (r316-tools): all three r317 recordings without the work replaced since. No function
+  above 5% of its own time is left that was not replaced or looked at.
+- "EventLogger" in the scene change: names left on the stack. Really the new scene setting up its
+  agents, and the console text already removed in r329.
+- "T3EffectLightsUtil::SetLights" 10% in r317c: also a leftover; its own time is below 1%.
+- PropertySet::RemoveAllCallbacks (0.3 s of the change): about 0.1 s is searching, the rest frees
+  the listeners, which has to happen.
+- The other threads and the waits, same recordings: the render thread uses 13-26% of its time. r317c
+  waits 37% for the screen (frame rate capped). r317e waits 2.5 s for helper jobs, about 1.8 s of
+  it reading archive name lists, kept since r330. The first question after each start still reads
+  one 64 KB page per archive (about 90 to 136). Keeping those answers on the card would save
+  perhaps a second at startup, waiting time and not processor work: not done.
+
+TO MEASURE ON THE VITA
+- A new recording: r326-r332 are all unmeasured.
+- Storm: length of the scene change with and without skip_1_1073741824 (diagnostics build logs
+  "script collections of a row of scenes done as one"). Look for a crash or missing characters
+  right after a scene change, and after loading a save.
+
+RESULT
+- 162/162 on both builds, 0 warnings, package check passes.
+- releases/local-2.0/MCSM-2.0.vpk sha256 f8c9b61ad48cbb531501577cb58d9b93df72bccd7b9c1d2b79732da45d363785
+- r331 kept in releases/local-2.0-r331. Tester kit not changed: still r325.

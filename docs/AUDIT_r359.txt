@@ -1,0 +1,45 @@
+Minecraft Story Mode 2.0 | r359 automatic language | 2026-12-26
+
+../releases/local-2.0/MCSM-2.0.vpk
+SHA-256 02ca14c18ecc2cf8a1b1079d39aa6f899fadca7275bc14f90121fa44fb388bec
+Previous candidate preserved in ../releases/local-2.0-r358/
+
+Automatic reads AppUtil after initialization on the startup thread. A
+failed query gets one retry. A persistent failure or unsupported language
+uses English without replacing the Automatic preference. The next launch
+reads the system language again. Settings previews stay separate until
+saved. Settings, game configuration, Android locale and Lua resolve the
+same committed selection. Existing explicit overrides remain authoritative.
+Older builder output with language = en is indistinguishable from an
+explicit choice. Select Automatic once in General to follow the system.
+
+Verification on PC
+
+17 targeted checks passed including six against the production ARM loader.
+The optional Windows data builder also passed its synthetic smoke tests.
+Both default language files now support auto. The builder is separate from
+the VPK.
+
+* The linked startup, Settings translation, JNI getLocale and both Lua
+  language hooks agreed for all 20 SDK IDs plus unknown, transient error
+  and persistent error. Both Portuguese IDs use pt_BR, both Chinese IDs
+  use zh_CN. The game writing back the same language preserved Automatic.
+* 140 combinations of manual settings and temporary previews across 20
+  system languages. Repeated launches with the same preference record,
+  text edits, legacy language fallback and migration covered.
+* 20 Automatic renders using the current language resolver and menu code.
+  Compared the detected-language caption pixels. All 72 existing renderer
+  previews matched r358 exactly.
+* The initial ARM controls fixture encountered an unmodeled AppUtil call
+  while loading configuration directly. Added the system-language response
+  to the emulator and reran all six ARM checks. No controls code changed.
+
+Only eboot.bin changed among 27 package entries. Both VPKs passed CRC,
+member hash, version and title checks. No console access or gameplay,
+real save changes, installation, upload or publication. Native game text
+and audio playback still need hardware verification. The full 212-test run
+was for r356.
+
+Evidence in ../_AI_OUTPUTS/Codex/reviews/r359/
+  results.txt, first-results.txt, arm-results.txt, builder.log, package.json
+  automatic/log.txt, languages.png, checks/, changes.diff, inputs.json

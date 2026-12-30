@@ -60,7 +60,7 @@ public sealed class MainForm : Form
 
     public MainForm()
     {
-        Text = "MCSM Vita Data Builder  •  v1.9";
+        Text = "MCSM Vita Data Builder  •  v1.10";
         StartPosition = FormStartPosition.CenterScreen;
         MinimumSize = new Size(860, 720);
         Size = new Size(1020, 850);
@@ -155,7 +155,7 @@ public sealed class MainForm : Form
         Label localOnly = new()
         {
             AutoSize = true,
-            Text = "v1.9  •  LOCAL / OFFLINE",
+            Text = "v1.10  •  LOCAL / OFFLINE",
             Font = new Font("Segoe UI Semibold", 8f),
             ForeColor = Info,
             Location = new Point(626, 5),
@@ -376,6 +376,7 @@ public sealed class MainForm : Form
         Label languageLabel = CreateFieldLabel("TEXT LANGUAGE", 398, 123);
         ConfigureCombo(_languageBox, 398, 142, 166);
         _languageBox.Items.AddRange([
+            new Choice("Automatic (Vita)", "auto"),
             new Choice("English", "en"),
             new Choice("French", "fr"),
             new Choice("German", "de"),

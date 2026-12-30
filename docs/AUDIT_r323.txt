@@ -1,0 +1,43 @@
+AUDIT r323 (2026-12-18) - release pass for 2.0
+
+NEW TEST: tools/tests/offline_full_setup_revision.py
+Compiles the real game_data.c, content_layout.c, chapter_import.c, runtime_pack.c
+and mod_zip.c for the PC and runs mcsm_data_prepare() start after start on a card
+folder with the player's real APK, OBBs and episodes 2-8 (hard links, checked to be
+unchanged afterwards). Checks where the game would read every file and its first
+bytes. Stand-ins: dialogs, free space, the DMAC hash, the shader/mod screens.
+
+FOUND WITH IT AND FIXED
+- A zipped chapter was moved into mods/ (every chapter download has _resdesc_
+  files, which setup took as the sign of a mod). Now a modinfo always means a mod;
+  a _resdesc_ only without any chapter-named file. game_data.c holds_mod().
+- Episodes 5 and 7 copied in as downloaded stopped setup with DIFFERENT COPIES:
+  episode 7 carries its own MCSM_android_JesseMale105_dlog and no 107 one. r316
+  only covered files already inside chapters/chapter07. Alone, episode 7's file went
+  to chapter05, so adding episode 5 later failed too. Now such a _dlog stays with
+  the episode of the files next to it. content_layout.c own_episode().
+  Not repaired: an older install that already has episode 7's file in chapter05 and
+  gets episode 5 afterwards still sees the message.
+
+ALSO CHANGED
+- notice_unused_files(): cut-short or foreign OBBs, RAR and 7z in the folder, and ZIPs
+  that failed, are named once when the game can start anyway. Shown again only for
+  something new (compared with the last setup-report.txt).
+- README rewritten for players (old one: docs/history/README-before-2.0.md). It said
+  Balanced is 720x408; the code renders 960x544. Bug report form updated for 2.0.
+- cmake/validate_livearea.ps1 moved out of the ignored tools/ folder: a fresh clone
+  could not build. setup/background.bin is optional. A copy of only the committable
+  files now builds, with and without the art (without the trophy pack: 8 unused
+  warnings in trophies.c).
+- The Vita's LAN address is no longer in CMakeLists.txt (pass -DPSVITAIP=...).
+
+BEFORE PUBLISHING (needs the owner)
+- extras/livearea/ and extras/setup/background.bin are made from game art;
+  .gitignore says such art must not be pushed. Put the placeholder art back first.
+- CLAUDE_CONTINUATION.md and docs/history/AI_START_HERE-* hold local paths.
+- Evil PlayStation's modinfo still says author "test".
+
+RESULT
+- 141/141 on both builds (production, diagnostic), 0 warnings, package check passes.
+- releases/local-2.0/MCSM-2.0.vpk sha256 7a2eb6bd956ca9807dab695cb79ce6fdf1020cda97880a8e712d03c6a907c60c
+- Not run on a Vita. Uncommitted.

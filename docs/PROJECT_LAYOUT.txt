@@ -1,0 +1,147 @@
+<workspace> — important paths (r276, 2026-10-24)
+
+ACTIVE SOURCE / BUILD
+MCSM_VITA_RELEASE/             Canonical loader repository. Build only this source.
+  source/main.c               Startup and native module lifetime.
+  source/patch.c              Fingerprinted engine compatibility hooks.
+  source/reimpl/              Android IO, pthread, memory, audio, system ABI adapters.
+  source/reimpl/futex.c       Blocking Android WAIT/WAKE compatibility with exact waiter lifetime.
+  source/utils/               Rendering, caches, import, configuration, safety guards.
+  source/utils/gxm_state.c    Exact scalar GXM state reuse within one native scene.
+  source/utils/gpu_memory.c   Initialized, validated pool observations with explicit unknown state.
+  source/utils/uniform_pack.c Verified vec4/array write plans and bounded CPU payload spares.
+  source/utils/byte_copy.h    Bounded NEON CPU-cache copies shared by uniforms/poses.
+  source/utils/program_writer.c Bounded shader IO queue; single GL owner/IO consumer.
+  source/utils/material_budget.c Authored material selection; unsupported DOF gate only.
+  source/utils/texture_mips.c  Bounded early authored PVRTC mip uploads.
+  lib/so_util/                ELF validation, relocation, dependency/import lookup.
+  lib/falso_jni/              Android JNI compatibility.
+  third_party/, lib/libdeflate/ Bundled build dependencies.
+  extras/                     LiveArea, runtime preferences, starter shader cache.
+  data-builder/               Windows content preparation utility (separate project).
+  tools/tests/                Local source/ARM regression tests.
+  build_local/                Production build (full observers OFF; folder enables basic logging).
+  build_diagnostics_r277/     Current offline credential/DLC startup diagnostic build.
+  build_diagnostics_r276/     Retained silent boot/language/direct setup diagnostic build.
+  build_diagnostics_r275/     Retained DLC activation diagnostic build.
+  build_diagnostics_r274/     Retained synchronization/DLC boot diagnostic build.
+  build_diagnostics_r273/     Unshipped intermediate stability build.
+  build_diagnostics_r272/     Withheld preliminary diagnostic build; retain evidence.
+  build_diagnostics_r271/     Retained bulk-cache diagnostic build.
+  build_diagnostics_r270/     Retained uniform-array diagnostic build.
+  build_diagnostics_r269/     Retained readability diagnostic build.
+  build_diagnostics_r268/     Retained performance/settings diagnostic build.
+  build_diagnostics_r267/     Retained startup/memory diagnostic build.
+  build_diagnostics_r266/     Retained loader style diagnostic build.
+  build_diagnostics_r265/     Retained runtime systems diagnostic build.
+  build_diagnostics_r264/     Retained loading lifecycle diagnostic build.
+  build_diagnostics_r263/     Retained themed loading/recovery diagnostic build.
+  build_diagnostics_r262/     Retained prior refinement diagnostic build.
+  build_diagnostics_r261/     Retained recovery diagnostic build.
+  docs/AUDIT_r277.txt          Native offline credential wait removal and Vita3K Vulkan correction.
+  docs/AUDIT_r276.txt          Silent startup, one-time native language and direct APK installation.
+  docs/AUDIT_r275.txt          Retained DLC activation correction and PC validation.
+  docs/AUDIT_r274.txt          Retained synchronization/DLC boot candidate validation.
+  docs/AUDIT_r273.txt          Final synchronization/PC validation and package integrity.
+  docs/AUDIT_r272.txt          Blocking waits, direct pthread error ABI, whole-loader PC validation.
+  docs/AUDIT_r271.txt          Bulk copies/pose-cache tester, exact ARM/ABI/bounds checks.
+  docs/AUDIT_r270.txt          Bounded array packing and exact linked ARM checks.
+  docs/AUDIT_r269.txt          Large readable text, centering and focused UI verification.
+  docs/AUDIT_r268.txt          Retained performance/settings audit.
+  docs/AUDIT_r267.txt          Retained startup/heap-query evidence.
+  docs/FEATURE_INVENTORY_r271.txt Source-backed feature and interaction acceptance checklist.
+  docs/HARDWARE_VALIDATION_r261.txt Physical test plan; not executed.
+  docs/history/               Preserved old notes and retired experiments.
+_AI_NAVIGATION/active/active_port_source -> MCSM_VITA_RELEASE
+_AI_NAVIGATION/active/active_port_source_legacy -> old Claude port (reference)
+
+FINISHED VPK COPY
+D:\Мой диск\MCSM VITA     Finished production and separately labeled diagnostic VPKs.
+
+CURRENT OUTPUTS / EVIDENCE
+_AI_OUTPUTS/Codex/vpk/r276/    Current silent boot/setup/language tester candidate.
+_AI_OUTPUTS/Codex/reviews/r276-silent-boot/  Exact-build setup/language native and component proof.
+_AI_OUTPUTS/LATEST_SHARED/vpk/MCSM-1.50-r276-TESTER.vpk Current tester.
+_AI_OUTPUTS/Codex/vpk/r275/    Retained DLC activation tester candidate.
+_AI_OUTPUTS/Codex/reviews/r275-dlc-activation/  Exact-build component and native activation proof.
+_AI_OUTPUTS/LATEST_SHARED/vpk/MCSM-1.50-r275-TESTER.vpk Retained prior tester.
+_AI_OUTPUTS/Codex/vpk/r274/    Retained synchronization/DLC candidate.
+_AI_OUTPUTS/Codex/reviews/r274-stability-dlc/  Final exact-build PC validation.
+_AI_OUTPUTS/LATEST_SHARED/vpk/MCSM-1.50-r274-TESTER.vpk Retained prior tester.
+r273 remained an unshipped intermediate; no frozen package or shared alias.
+_AI_OUTPUTS/Codex/reviews/r273-stability/  Fresh final whole-loader PC evidence.
+No r273 tester alias was created.
+_AI_OUTPUTS/Codex/vpk/r272/    Withheld preliminary package; no shared promotion.
+_AI_OUTPUTS/Codex/reviews/r272-stability/  Fresh whole-loader tests, analyses, sanitizers and bounded PC observation.
+r272 was withheld before shared promotion; no r272 tester alias was created.
+_AI_OUTPUTS/Codex/vpk/r271/    Current bulk-cache tester; physical acceptance pending.
+_AI_OUTPUTS/Codex/reviews/r271-bulk-cache/  Exact-ELF bulk-copy/pose/ABI/bounds and native-output checks.
+_AI_OUTPUTS/LATEST_SHARED/vpk/MCSM-1.50-r271-TESTER.vpk Verified production tester copy.
+_AI_OUTPUTS/Codex/vpk/r270/    Retained uniform-array baseline.
+_AI_OUTPUTS/Codex/reviews/r270-uniform-arrays/  Exact-ELF array, fallback and instruction checks.
+_AI_OUTPUTS/Codex/vpk/r269/    Retained readable UI candidate and runtime comparison baseline.
+_AI_OUTPUTS/Codex/reviews/r269-readable-ui/  Native-size previews, UI/input checks and sanitizers.
+_AI_OUTPUTS/Codex/vpk/r268/    Retained performance/settings candidate.
+_AI_OUTPUTS/Codex/reviews/r268-performance-ui/  Exact-ELF tests, UI previews, sanitizers and packing benchmark.
+_AI_OUTPUTS/Codex/vpk/r267/    Retained startup and memory candidate.
+_AI_OUTPUTS/Codex/reviews/r267-frame-memory/ Current component checks and final gate.
+_AI_OUTPUTS/Codex/reviews/r266-frame-memory/ Pre-change fault proofs and capture/queue audit.
+_AI_OUTPUTS/Codex/reviews/r266-content-workflow/ Verified builder promotion and local statistics pack.
+_AI_OUTPUTS/LATEST_SHARED/data/MCSM-OFFLINE-CHOICE-DATA.zip Local support update for old minimal kits.
+_AI_OUTPUTS/Codex/tools/MCSM-Vita-Data-Builder.exe Current convenience builder, exact r247 bytes.
+_AI_OUTPUTS/Codex/vpk/r266/    Retained frozen loader style candidate.
+_AI_OUTPUTS/Codex/reviews/r266-loader-style/ Actual-C previews, UI lifecycle checks and exact gate.
+_AI_OUTPUTS/Codex/vpk/r265/    Retained runtime systems candidate.
+_AI_OUTPUTS/Codex/reviews/r265-runtime-systems/ Native job/IO proofs, recorded profile analysis and final gate.
+_AI_OUTPUTS/Codex/vpk/r264/    Retained loading lifecycle source/packages.
+_AI_OUTPUTS/Codex/reviews/r264-loading-lifecycle/ Prior chapter/verifier/presentation proofs and exact gate.
+_AI_OUTPUTS/Codex/vpk/r263/    Retained themed loading/recovery source/packages.
+_AI_OUTPUTS/Codex/reviews/r263-runtime-acceptance/ Prior PC suites and brief predecessor visual check.
+_AI_OUTPUTS/Codex/vpk/r262/    Retained refinement source/packages and recovery point.
+_AI_OUTPUTS/Codex/vpk/r261/    Frozen local audit candidates; release gate BLOCKED.
+_AI_OUTPUTS/Codex/reviews/r261-release-lockdown/ Tests, sanitizer hour, resource/save cycles, emulator comparison and gate.
+_AI_OUTPUTS/Codex/vpk/r260/    Frozen previous production/diagnostic baseline; retain it.
+_AI_OUTPUTS/Codex/vpk/r248/    Frozen prior fragment/overdraw candidate; retain it.
+_AI_OUTPUTS/LATEST_SHARED/vpk/mcsm_latest.vpk  Shared production copy.
+_AI_OUTPUTS/Codex/reviews/r248-fragment-overdraw/  Fragment inventory, decompilation, tests.
+  vitalab_local.py            Authenticated local app API; honors operator permissions.
+_AI_OUTPUTS/Codex/reviews/r260-runtime-crash-audit/  Six frozen-r259 texture/retirement faults, runtime settings and final local validation; NO hardware tests.
+_AI_OUTPUTS/Codex/vpk/r247/    Frozen prior engine/data candidate; retain it.
+_AI_OUTPUTS/Codex/reviews/r247-engine-data/    Prior data candidates, builder and local tests.
+  MCSM-r247-OPTIMIZED-DATA-CANDIDATE.zip       36-archive builder add-on; not active data.
+_AI_OUTPUTS/Codex/vpk/r246/    Frozen prior pose/data candidate; retain it.
+_AI_OUTPUTS/Codex/vpk/r245/    Frozen prior safety candidate; retain it.
+_AI_OUTPUTS/Codex/vpk/r244/    Frozen previous async-cache candidate; retain it.
+_AI_OUTPUTS/Codex/vpk/r243/    Frozen previous save/cache candidate; retain it.
+_AI_OUTPUTS/Codex/vpk/r242/    Frozen previous graphics candidate; retain it.
+_AI_OUTPUTS/Codex/vpk/r241/    Frozen previous full-loader candidate; retain it.
+_AI_OUTPUTS/Codex/vpk/r240/    Frozen engine-removal candidate; retain it.
+_AI_OUTPUTS/Codex/vpk/r239/    Frozen prior source audit; retain it.
+_AI_OUTPUTS/Codex/vpk/r238/    Frozen first second-pass candidate; retain it.
+_AI_OUTPUTS/Codex/vpk/r237/    Frozen first full-audit rollback baseline; retain it.
+_AI_OUTPUTS/Codex/reviews/r237-full-audit/     Original dump analysis and first audit tests.
+_AI_OUTPUTS/Codex/vpk/r236/    Frozen pre-audit rollback baseline; retain it.
+_AI_OUTPUTS/_ARCHIVE/project-cleanup-r237/    Preserved old binaries/build trees;
+                                             moves.jsonl records exact locations.
+
+ORIGINAL DATA / REFERENCES — PRESERVED
+mcsm/                        Supplied Android libraries and existing data/reference.
+Minecraft-Story-Mode-v1-37-PowerVR-unlocked.apk  Original input.
+chapters/, chapters_vita_ready/, com.telltalegames.minecraft100/  Existing chapter inputs.
+_AI_GAME_DATA_CURRENT/, _AI_ASSET_WORK/, mcsm_progcache/  Existing prepared data/cache work.
+new loading screen/, NEW VITA LIVERAEI ASS/, sce_sys/    Existing artwork/reference; active package uses extras/.
+tester kit USE THIS SHIT/, tester kit backup ...  Existing kits; not r245 output.
+port/, port_codex_work/, _refports/, ai port efforts/, efforts/, old clone/backup folders
+                              Legacy/reference work; not active source.
+_AI_VITA_SIMPLE/, ps vita ai dev autonomous/, vita3k/  Existing device/emulator helpers;
+                              Historical helpers; current hardware iteration uses local VitaLab.
+.localtools/                 Existing local tool support.
+
+_AI_OUTPUTS/_ARCHIVE/project-cleanup-r241/  Prior diagnostic build and stale host test binaries;
+                                             exact reversible moves in moves.jsonl.
+
+No original game data, saves, old clones, or backups were deleted. Old root release
+artifacts and obsolete build directories were moved, not discarded. Finished VPKs are delivered to the explicitly requested D: folder; the pinned SDK
+remains read-only. Original logs/cores outside the workspace remain unchanged.
+
+_AI_OUTPUTS/_ARCHIVE/project-cleanup-r245/  Previous latest VPK and r244 diagnostic build; reversible journal.

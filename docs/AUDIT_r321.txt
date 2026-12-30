@@ -1,0 +1,31 @@
+AUDIT r321 (2026-12-18) - release check of version 2.0
+
+FIXED
+- online_cloud.c: remove_backup() drops the backup of a cloud apply that failed
+  and was rolled back. Test fails without the fix, passes with it.
+- game_data.c: game_zip_name() decides which ZIPs outside ux0:data/mcsm are ours;
+  "save"/"backup" names never are. A loose file whose rename fails gets a note.
+- mod_zip.c: size is checked first; off_t is 4 bytes on this SDK, so >= 2 GB can
+  not be read and now says so.
+- crowd_perf.c: single-writer guard and acquire fence on the specular cache.
+  Found by reading; never observed as a fault.
+- CMakeLists.txt: -fmacro-prefix-map. Two FalsoJNI __FILE__ strings put the build
+  PC's C:/Users/... path into the eboot.
+
+TESTS
+- New offline_downloads_revision; offline_online_cloud_revision extended.
+- verify_release_r281.py was still opening a leftover MCSM-1.50.vpk. It now checks
+  MCSM-2.0.vpk, the built-in mods, the build stamp, and unpacks the eboot to look
+  for build paths (fails on the first r321 build, passes on the final one).
+- Run the suite with py -3.12 (plain python is 3.15 here, without lupa.lua52).
+- Suite 140/140 on both final builds, 0 warnings.
+- VPK  ab3e3b92569fdf46fbba25f7569bfa776f6d71a8e72afba02cd79bd446ce2c81
+- Diag b6138fea5ac58935d35362c95cd0e25bd81e34c209b21ea5ab3685102aa6eea4
+
+STILL OPEN
+- r321 has not run on a Vita. Never seen on one: the new LiveArea, first install
+  of the built-in mods, setup-problem notes, Cross on the setup/error dialog.
+- r317-r321 uncommitted (needs the user's OK). extras/livearea_r319_bak is
+  untracked and not ignored: leave it out of the commit.
+- Evil PlayStation's modinfo.json still says author "test".
+- Tester kit is still 1.10 with the old layout (user decision).

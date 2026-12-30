@@ -1,0 +1,61 @@
+r275 — DLC activation corrected, 2026-10-24
+
+Confirmed defect and correction
+Read-only observation of exact r274 native Lua globals showed the first offer
+callback runs before DownloadManager_LocalSize, ServerConnect_Platform and the
+connected-content support functions load. At the real sign-in callback those
+functions are present, but SessionProperties_Set is still absent. r274 required
+all of them, so its cache never activated during the observed title/sign-in flow.
+
+r275 removes the unrelated menu-session dependency and retries preparation in
+the existing cold PlatformRequestSignIn hook before connected-content refresh.
+The marker remains Lua-owned; native stack restoration/protected invocation,
+bounded32-key/128-byte successful-query caching, error retries, preferences
+identity checks and ResetGame shutdown remain. No new proprietary script copy.
+
+The user explicitly confirmed the Telltale Join / Sign In popup. The existing
+typed exact-key PropertyExists/PropertyGet hook reports the optional first
+account splash as already declined. It covers SessionProperties_Get after that
+module loads; cache installation no longer waits for or writes that module.
+The title Press Start screen is retained.
+
+Retained r274 stability work
+Real Android futex WAIT/WAKE and exact waiter cleanup/counts/deadlines; direct
+pthread timeout/deadlock errno translation. Earlier graphics lifetime, bounds,
+CPU packing/copy optimizations and native authored timing/rendering remain.
+720x408 game rendering,30FPS cap, larger settings UI and original display mode.
+
+Verification
+Fresh111 host/final-ARM suites, plus2 native moving-pose mismatch suites.
+Fresh132 C translation-unit analyses across production and diagnostic builds;
+the exact old2 production/3 diagnostic warnings remain, none in changed code.
+Fresh205 Linux sanitizer runs:170 general,30 UI,5 concurrent futex.
+Real Lua5.2 regression now installs with SessionProperties_Set absent, matching
+the native state. Modeled20 refreshes/8episodes still reduce160 size queries to8
+and20 platform refreshes to1. These are call counts, not measured seconds/FPS.
+
+Exact r275 diagnostic85s isolated PC run:12 valid controller samples consumed
+through normal native input, coherent press/hold/release, no executable write,
+no return/register/control-flow override, one BOOTDLC activation log, heartbeat
+1 ->2124 frames in retained samples, no unexpected exit. The trapped process
+and listener were verified as owned copies; all owned processes were stopped.
+
+Limits
+The coarse stage remains NATIVEINIT_CALL; no complete menu/chapter/save-flow,
+visual absence of the account popup, DLC completion timing, sustained Vita FPS
+or physical crash-free acceptance is established. A separate attempt combining
+the older emulator debugger and color-surface export timed out before input;
+it is retained as failed evidence and is not acceptance. The prior r274 visual
+run captured title color surfaces only, not final scanout or a login-flow result.
+All20 broad feature groups remain pending end-to-end acceptance.
+
+Delivery
+Canonical source: MCSM_VITA_RELEASE. Frozen production/diagnostic/source artifacts
+are under _AI_OUTPUTS/Codex/vpk/r275. Latest shared tester is
+_AI_OUTPUTS/LATEST_SHARED/vpk/MCSM-1.50-r275-TESTER.vpk. Finished VPKs are copied
+to D:\Мой диск\MCSM VITA after checksum/source/evidence verification. No physical
+Vita, FTP, remote Drive connector or account messaging was used.
+
+PC evidence: _AI_OUTPUTS/Codex/reviews/r275-dlc-activation.
+Predecessor observations: _AI_OUTPUTS/Codex/reviews/r274-runtime-followup.
+Release remains BLOCKED for full game/hardware acceptance; tester-ready only.

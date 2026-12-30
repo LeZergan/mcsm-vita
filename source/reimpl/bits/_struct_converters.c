@@ -45,7 +45,8 @@ SC_INLINE int oflags_bionic_to_newlib(int flags) {
         out |= O_NONBLOCK;
     if (flags & BIONIC_O_APPEND)
         out |= O_APPEND;
-    if ((flags & BIONIC_O_CREAT) || (flags & BIONIC_O_TMPFILE))
+    if ((flags & BIONIC_O_CREAT) ||
+        (flags & BIONIC_O_TMPFILE) == BIONIC_O_TMPFILE)
         out |= O_CREAT;
     if (flags & BIONIC_O_TRUNC)
         out |= O_TRUNC;
@@ -59,17 +60,16 @@ SC_INLINE int oflags_bionic_to_newlib(int flags) {
  *
  * @param[in] dirent_newlib Pointer to a newlib-format dirent struct
  *
- * @return Pointer to a bionic-format dirent struct.
- *         Must be freed by the caller.
+ * @param[out] ret Caller-owned bionic record, retained by its directory stream.
  */
 SC_INLINE
-dirent64_bionic * dirent_newlib_to_bionic(const struct dirent* dirent_newlib) {
-    dirent64_bionic * ret = malloc(sizeof(dirent64_bionic));
-    strncpy(ret->d_name, dirent_newlib->d_name, sizeof(ret->d_name));
-    ret->d_off = 0;
-    ret->d_reclen = 0;
+void dirent_newlib_to_bionic(const struct dirent* dirent_newlib,
+                             dirent64_bionic *ret) {
+    memset(ret, 0, sizeof(*ret));
+    size_t length = strnlen(dirent_newlib->d_name, sizeof(ret->d_name) - 1);
+    memcpy(ret->d_name, dirent_newlib->d_name, length);
+    ret->d_reclen = sizeof(*ret);
     ret->d_type = SCE_S_ISDIR(dirent_newlib->d_stat.st_mode) ? DT_DIR : DT_REG;
-    return ret;
 }
 
 /**
@@ -79,6 +79,8 @@ dirent64_bionic * dirent_newlib_to_bionic(const struct dirent* dirent_newlib) {
  */
 SC_INLINE
 void stat_newlib_to_bionic(const struct stat * src, stat64_bionic * dst) {
+    /* Android also owns the padding bytes. Do not expose old caller memory. */
+    memset(dst, 0, sizeof(*dst));
     dst->st_dev = src->st_dev;
     dst->__st_ino = src->st_ino;
     dst->st_ino = src->st_ino;

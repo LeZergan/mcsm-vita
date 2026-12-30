@@ -22,7 +22,8 @@ find_package(Python3 COMPONENTS Interpreter QUIET)
 # produces a binary whose calls can disagree about where float arguments live.
 # Reject that toolchain before compiling and print the exact vitaGL archive identity
 # so release builds are attributable to a concrete dependency.
-set(MCSM_VITAGL_ARCHIVE "${VITASDK}/arm-vita-eabi/lib/libvitaGL.a")
+set(MCSM_VITAGL_ARCHIVE "${VITASDK}/arm-vita-eabi/lib/libvitaGL.a"
+    CACHE FILEPATH "Exact vitaGL archive linked into MCSM")
 find_program(MCSM_READELF
              NAMES arm-vita-eabi-readelf
              HINTS "${VITASDK}/bin"
@@ -48,13 +49,32 @@ endif()
 file(SHA256 "${MCSM_VITAGL_ARCHIVE}" MCSM_VITAGL_SHA256)
 set(MCSM_KNOWN_GOOD_VITAGL_SHA256
     "ea9110d0941eb961e09da90f4be034f0aafeaae83d8ace03b69a889fe0f5c913")
-if (MCSM_VITAGL_SHA256 STREQUAL MCSM_KNOWN_GOOD_VITAGL_SHA256)
-  message(STATUS "vitaGL: known-good rollback (${MCSM_VITAGL_SHA256})")
-else()
-  message(WARNING
-          "vitaGL differs from the device-tested rollback: ${MCSM_VITAGL_SHA256}. "
-          "Rendering/orientation/alpha must be hardware-validated before release.")
+if (NOT MCSM_VITAGL_SHA256 STREQUAL MCSM_KNOWN_GOOD_VITAGL_SHA256)
+  message(FATAL_ERROR
+          "Wrong vitaGL archive: ${MCSM_VITAGL_SHA256} at ${MCSM_VITAGL_ARCHIVE}. "
+          "MCSM requires the device-tested no-splash archive "
+          "${MCSM_KNOWN_GOOD_VITAGL_SHA256}. The August 7 SDK archive caused a "
+          "hardware-black display while the engine continued drawing and playing audio.")
 endif()
+message(STATUS "vitaGL: device-tested no-splash archive (${MCSM_VITAGL_SHA256})")
+
+# Expose pinned collector/framebuffer metadata in a build-local copy.
+# Code/data/relocations remain the pinned driver's; the SDK archive is untouched.
+set(MCSM_VITAGL_LINK_ARCHIVE "${CMAKE_BINARY_DIR}/libvitaGL-gc-visible.a")
+execute_process(COMMAND "${CMAKE_OBJCOPY}"
+                --globalize-symbol=frame_purge_clean_idx
+                --globalize-symbol=framebuffers
+                --globalize-symbol=renderbuffers
+                --globalize-symbol=needs_end_scene
+                --globalize-symbol=needs_scene_reset
+                --globalize-symbol=mempool_mspace
+                "${MCSM_VITAGL_ARCHIVE}" "${MCSM_VITAGL_LINK_ARCHIVE}"
+                RESULT_VARIABLE MCSM_GC_VISIBILITY_RC
+                ERROR_VARIABLE MCSM_GC_VISIBILITY_ERROR)
+if (NOT MCSM_GC_VISIBILITY_RC EQUAL 0)
+  message(FATAL_ERROR "Could not expose pinned collector state: ${MCSM_GC_VISIBILITY_ERROR}")
+endif()
+message(STATUS "vitaGL: build-local collector index visibility; native code/data unchanged")
 
 find_program(NETCAT_EXE
              NAMES nc ncat
@@ -68,8 +88,13 @@ endif()
 # Vita application configuration
 set(VITA_APP_NAME "Minecraft: Story Mode")
 set(VITA_TITLEID "MCSM00001")
-set(VITA_VPKNAME "MCSM-1.11")
-set(VITA_VERSION "01.11")
+set(VITA_VPKNAME "MCSM-2.0")
+# ☠ BUMP THIS WITH EVERY RELEASE. It is what the LiveArea and the content manager
+# show, and it is the only version the CONSOLE can see -- the [BOOT] BUILD= stamp in
+# loader.log is loader-internal and invisible from the UI. r151 through r159 all shipped
+# as "01.11" because only the stamp was being moved, which makes two different builds
+# indistinguishable on the device.
+set(VITA_VERSION "02.00") # Version 2.0 (user, 2026-12-17); r330 is the internal build revision.
 set(VITA_MKSFOEX_FLAGS "-d ATTRIBUTE2=12")
 
 # ☠ THE NP COMMUNICATION ID HAS EXACTLY ONE DEFINITION, AND THIS IS IT.
@@ -127,7 +152,7 @@ set(VITA_MKSFOEX_FLAGS "-d ATTRIBUTE2=12")
 set(MCSM_NP_COMM_ID "MCSM00001" CACHE STRING "NP communication id (MCSM00001 = ship, MCSM00003 = test)")
 
 # Optional: used for "send" and "dump" targets
-set(PSVITAIP "192.168.0.198" CACHE STRING "PSVita IP (for FTP access)")
+set(PSVITAIP "" CACHE STRING "PSVita IP (for FTP access); pass -DPSVITAIP=<address>")
 set(PARSECOREPATH "$ENV{PARSECOREPATH}" CACHE STRING "vita-parse-core main.py")
 if ("${PARSECOREPATH}" STREQUAL "")
   set(PARSECOREPATH "${CMAKE_SOURCE_DIR}/tools/vita-parse-core/main.py" CACHE STRING "vita-parse-core main.py" FORCE)
@@ -162,12 +187,13 @@ option(USE_SCELIBC_IO "Use SceLibcBridge for IO and some other std functions" OF
 set(MCSM_FIOS_SOURCE "")
 set(MCSM_FIOS_STUB "")
 if (USE_SCELIBC_IO)
+  message(FATAL_ERROR "r172 original-file setup requires the default newlib IO backend (USE_SCELIBC_IO=OFF).")
   add_definitions(-DUSE_SCELIBC_IO)
   set(MCSM_FIOS_SOURCE lib/fios/fios.c)
   set(MCSM_FIOS_STUB SceFios2_stub)
 endif()
 
-option(ENABLE_TELEMETRY_LOGGING "Enable verbose runtime telemetry in ux0:data/mcsm/loader.log" OFF)
+option(ENABLE_TELEMETRY_LOGGING "Compile verbose telemetry; runtime opt-in is ux0:data/mcsm/logging/" OFF)
 if (ENABLE_TELEMETRY_LOGGING)
   add_definitions(-DDEBUG_SOLOADER -DFALSOJNI_DEBUGLEVEL=2)
 endif()
@@ -232,6 +258,10 @@ add_definitions(-D_GNU_SOURCE -D__POSIX_VISIBLE=999999)
 set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -Wl,-q -mfloat-abi=softfp -mcpu=cortex-a9 -mtune=cortex-a9 -mfpu=neon -std=gnu11 -Wall -Wextra -Wno-unused-parameter -Wno-sign-compare -Wno-unknown-pragmas -Wno-deprecated -fno-unwind-tables -fno-asynchronous-unwind-tables")
 set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -Wl,-q -mfloat-abi=softfp -mcpu=cortex-a9 -mtune=cortex-a9 -mfpu=neon -std=gnu++20 -Wall -Wextra -Wno-unused-parameter -Wno-sign-compare -Wno-unknown-pragmas -Wno-deprecated -Wno-write-strings -Wno-psabi -fno-exceptions -fno-rtti -fno-unwind-tables -fno-asynchronous-unwind-tables")
 
+# Keep the builder's own folder (and user name) out of __FILE__ strings in the VPK.
+set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} \"-fmacro-prefix-map=${CMAKE_SOURCE_DIR}/=\"")
+set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} \"-fmacro-prefix-map=${CMAKE_SOURCE_DIR}/=\"")
+
 if (CMAKE_BUILD_TYPE STREQUAL "Debug")
     set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -O1 -g3")
     set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -O1 -g3")
@@ -247,6 +277,13 @@ if (NOT CMAKE_BUILD_TYPE STREQUAL "Debug")
   set(CMAKE_EXE_LINKER_FLAGS "${CMAKE_EXE_LINKER_FLAGS} -Wl,--gc-sections")
 endif()
 
+add_library(mcsm_deflate STATIC
+            lib/libdeflate/lib/crc32.c
+            lib/libdeflate/lib/deflate_decompress.c
+            lib/libdeflate/lib/utils.c)
+target_include_directories(mcsm_deflate PUBLIC lib/libdeflate)
+target_compile_options(mcsm_deflate PRIVATE -O2 -fno-fast-math)
+
 add_executable(${CMAKE_PROJECT_NAME}
                source/main.c
                source/dynlib.c
@@ -255,23 +292,72 @@ add_executable(${CMAKE_PROJECT_NAME}
                source/reimpl/bits/_ctype.c
                source/reimpl/controls.c
                source/reimpl/controls.h
-                    source/reimpl/fmod_native_probe.c
                     source/reimpl/fmod_output_vita.c
+               source/reimpl/fmod_file_io.c
                 source/reimpl/errno.c
                source/reimpl/io.c
                source/reimpl/log.c
                source/reimpl/mem.c
+               source/utils/small_blocks.c
                source/reimpl/miniz_zlib.c
                source/reimpl/pthr.c
                source/reimpl/sys.c
+               source/reimpl/fastdiv.c
+               source/reimpl/futex.c
                source/reimpl/time64.c
                source/reimpl/asset_manager.cpp
+               source/utils/input_bindings.c
                source/utils/config.c
                source/utils/trophies.c
                source/utils/dialog.c
                source/utils/glutil.c
+               source/utils/program_cache.c
+               source/utils/program_writer.c
+               source/utils/perf_trace.c
+               source/utils/cpu_sampler.c
+               source/utils/crowd_perf.c
+               source/utils/skin_fast.c
+               source/utils/light_fast.c
+               source/utils/vitagl_gc.c
+               source/utils/gpu_completion.c
+               source/utils/gpu_memory.c
+               source/utils/gxm_state.c
+               source/utils/job_dispatch.c
+               source/utils/asset_decompress.c
+               source/utils/lightprobe_guard.c
+               source/utils/archive_read_cache.c
+               source/utils/uniform_pack.c
+               source/utils/buffer_guard.c
+               source/utils/texture_update.c
+               source/utils/texture_storage.c
+                source/utils/texture_mips.c
+                source/utils/material_budget.c
+               source/utils/engine_continuation.c
+               source/utils/animation_clock.c
+               source/utils/property_watch.c
+               source/utils/page_probe.c
+               source/utils/engine_pack.c
+               source/utils/sound_fast.c
+               source/utils/script_gc.c
+        source/utils/load_wait.c
+               source/utils/pack_read_cache.c
+               source/utils/load_memory.c
+               source/utils/kept_reads.c
+               source/utils/late_close.c
+               source/utils/save_pages.c
+               source/utils/frame_work.c
+               source/utils/game_data.c
+               source/utils/content_layout.c
+               source/utils/file_check.c
+               source/utils/runtime_pack.c
+               source/utils/setup_screen.c
+               source/utils/system_dialog.c
+               source/utils/ui_text.c
+               source/utils/plugins.c
+               source/utils/health.c
                source/utils/init.c
                source/utils/launch_state.c
+               source/utils/console_output.c
                source/utils/logger.c
                source/utils/telemetry.c
                source/utils/utils.c
@@ -290,6 +376,17 @@ target_sources(${CMAKE_PROJECT_NAME} PRIVATE
 # comparisons trip -Wtype-limits. Scoped to THIS translation unit rather than added
 # to CMAKE_C_FLAGS, so -Wtype-limits keeps working on code we actually own -- the
 # whole point of turning warnings on is that a clean build makes new ones visible.
+# Bit-exact replacement of engine loops: no reordering of sums. Renaming registers
+# removes the stalls GCC otherwise leaves in the longer loops.
+set_source_files_properties(source/utils/skin_fast.c
+                            PROPERTIES COMPILE_OPTIONS "-fno-fast-math;-frename-registers")
+# Its checks for "not a number" must stay: fast maths alone removes them.
+set_source_files_properties(source/utils/crowd_perf.c
+                            PROPERTIES COMPILE_OPTIONS "-fno-finite-math-only")
+set_source_files_properties(source/utils/light_fast.c
+                            PROPERTIES COMPILE_OPTIONS "-fno-fast-math;-fno-math-errno")
+set_source_files_properties(source/utils/sound_fast.c
+                            PROPERTIES COMPILE_OPTIONS "-O3;-frename-registers")
 set_source_files_properties(source/reimpl/miniz_zlib.c
                             PROPERTIES COMPILE_OPTIONS "-Wno-type-limits")
 
@@ -315,9 +412,107 @@ target_include_directories(${CMAKE_PROJECT_NAME}
                            PUBLIC ${CMAKE_SOURCE_DIR}/source
                            )
 
-target_link_libraries(${CMAKE_PROJECT_NAME}
+# Display-queue timing exists only in diagnostics. Scene/dialog boundaries also
+# invalidate the scalar GXM state cache; their timers compile out in production.
+set(MCSM_PERF_LINK_FLAGS "")
+if (ENABLE_TELEMETRY_LOGGING OR CMAKE_BUILD_TYPE STREQUAL "Debug")
+  set(MCSM_PERF_LINK_FLAGS -Wl,--wrap=sceGxmDisplayQueueAddEntry -Wl,--wrap=sceKernelCreateThread)
+endif()
+target_link_libraries(${CMAKE_PROJECT_NAME} ${MCSM_PERF_LINK_FLAGS}
+                    -Wl,--wrap=sceClibPrintf
+                    -Wl,--wrap=free
+                    -Wl,--wrap=_write_r
+                    -Wl,--wrap=sceIoClose
+                    -Wl,--wrap=vgl_memalign
+                    -Wl,--wrap=vgl_free
+                    -Wl,--wrap=gpu_alloc_texture
+                    -Wl,--wrap=gpu_alloc_cube_texture
+                    -Wl,--wrap=gpu_alloc_compressed_texture
+                    -Wl,--wrap=sceKernelSignalSema
+                    -Wl,--wrap=glDeleteFramebuffers
+                    -Wl,--wrap=glGenFramebuffers
+                    -Wl,--wrap=glBindFramebuffer
+                    -Wl,--wrap=glFramebufferRenderbuffer
+                    -Wl,--wrap=glFramebufferTexture2D
+                    -Wl,--wrap=glCheckFramebufferStatus
+                    -Wl,--wrap=glIsRenderbuffer
+                    -Wl,--wrap=glClear
+                    -Wl,--wrap=glReadPixels
+                    -Wl,--wrap=glBlitFramebuffer
+                    -Wl,--wrap=glGenRenderbuffers
+                    -Wl,--wrap=glDeleteRenderbuffers
+                    -Wl,--wrap=glBindRenderbuffer
+                    -Wl,--wrap=glRenderbufferStorage
+                    -Wl,--wrap=sceKernelDelayThread
+                    -Wl,--wrap=sceGxmEndScene
+                    -Wl,--wrap=sceGxmBeginScene
+                    -Wl,--wrap=sceCommonDialogUpdate
+                    -Wl,--wrap=sceGxmSetTwoSidedEnable
+                    -Wl,--wrap=sceGxmSetFrontDepthFunc
+                    -Wl,--wrap=sceGxmSetBackDepthFunc
+                    -Wl,--wrap=sceGxmSetFrontDepthWriteEnable
+                    -Wl,--wrap=sceGxmSetBackDepthWriteEnable
+                    -Wl,--wrap=sceGxmSetFrontStencilRef
+                    -Wl,--wrap=sceGxmSetBackStencilRef
+                    -Wl,--wrap=sceGxmSetFrontPolygonMode
+                    -Wl,--wrap=sceGxmSetBackPolygonMode
+                    -Wl,--wrap=sceGxmSetCullMode
+                    -Wl,--wrap=sceGxmSetFrontDepthBias
+                    -Wl,--wrap=sceGxmSetBackDepthBias
+                    -Wl,--wrap=sceGxmSetFrontStencilFunc
+                    -Wl,--wrap=sceGxmSetBackStencilFunc
+                    -Wl,--wrap=sceGxmGetNotificationRegion
+                    -Wl,--wrap=glFinish
+                    -Wl,--wrap=_glDrawArrays_CustomShadersIMPL
+                    -Wl,--wrap=_glDrawElements_CustomShadersIMPL
+                    -Wl,--wrap=vglReserveUniformCircularPoolBuffer
+                    -Wl,--wrap=sceGxmSetVertexDefaultUniformBuffer
+                    -Wl,--wrap=sceGxmSetFragmentDefaultUniformBuffer
+                    -Wl,--wrap=sceGxmSetUniformDataF
+                    -Wl,--wrap=glLinkProgram
+                    -Wl,--wrap=glProgramBinary
+                    -Wl,--wrap=glDeleteProgram
+                    -Wl,--wrap=glAttachShader
+                    -Wl,--wrap=glCompileShader
+                    -Wl,--wrap=glShaderBinary
+                      -Wl,--wrap=glGenBuffers
+                      -Wl,--wrap=glGenTextures
+                      -Wl,--wrap=glDeleteTextures
+                      -Wl,--wrap=glBindTexture
+                      -Wl,--wrap=glActiveTexture
+                      -Wl,--wrap=glClientActiveTexture
+                      -Wl,--wrap=glIsTexture
+                      -Wl,--wrap=glBindBuffer
+                      -Wl,--wrap=glDeleteBuffers
+                      -Wl,--wrap=glVertexAttribPointer
+                      -Wl,--wrap=glVertexAttrib1f
+                      -Wl,--wrap=glVertexAttrib2f
+                      -Wl,--wrap=glVertexAttrib3f
+                      -Wl,--wrap=glVertexAttrib4f
+                      -Wl,--wrap=glVertexAttrib1fv
+                      -Wl,--wrap=glVertexAttrib2fv
+                      -Wl,--wrap=glVertexAttrib3fv
+                      -Wl,--wrap=glVertexAttrib4fv
+                      -Wl,--wrap=glEnableVertexAttribArray
+                      -Wl,--wrap=glDisableVertexAttribArray
+                      -Wl,--wrap=glVertexAttribDivisor
+                      -Wl,--wrap=glGetVertexAttribiv
+                      -Wl,--wrap=glGetVertexAttribfv
+                      -Wl,--wrap=glGetVertexAttribPointerv
+                      -Wl,--wrap=glMapBuffer
+                      -Wl,--wrap=glUnmapBuffer
+                      -Wl,--wrap=glGetBufferParameteriv
+                      -Wl,--wrap=glGenVertexArrays
+                      -Wl,--wrap=glBindVertexArray
+                      -Wl,--wrap=glDeleteVertexArrays
+                      -Wl,--wrap=glBufferData
+                      -Wl,--wrap=glNamedBufferData
+                      -Wl,--wrap=glBufferSubData
+                    -Wl,--wrap=glNamedBufferSubData
+                    -Wl,--wrap=glMapBufferRange
+                    -Wl,--wrap=glMapNamedBufferRange
                     -Wl,--whole-archive pthread -Wl,--no-whole-archive
-                    vitaGL
+                    "${MCSM_VITAGL_LINK_ARCHIVE}"
                     m
                     stdc++
                     ${CMAKE_SOURCE_DIR}/lib/kubridge/libkubridge_stub.a
@@ -367,6 +562,9 @@ target_link_libraries(${CMAKE_PROJECT_NAME}
 # the first frame. Reading the PMU needs a taihen kernel plugin. The full write-up is
 # above g_chore_us in source/patch.c; wall-clock phase timing is what we have.
 target_link_libraries(${CMAKE_PROJECT_NAME} vitashark SceShaccCg_stub SceShaccCgExt taihen_stub mathneon)
+target_sources(${CMAKE_PROJECT_NAME} PRIVATE source/utils/chapter_import.c source/utils/boot_settings.c source/utils/mods.c source/utils/mod_zip.c source/utils/online_convert.c source/utils/online_extras.c source/utils/online_http.c source/utils/online_account.c source/utils/online_cloud.c source/utils/ingame_settings.c)
+target_sources(${CMAKE_PROJECT_NAME} PRIVATE source/utils/obb_verify.c)
+target_link_libraries(${CMAKE_PROJECT_NAME} curl ssl crypto sodium png z mcsm_deflate)
 
 if (EXISTS "${CMAKE_SOURCE_DIR}/extras/livearea")
   set(VITA_LIVEAREA_DIR "${CMAKE_SOURCE_DIR}/extras/livearea" CACHE PATH "LiveArea content directory")
@@ -384,6 +582,29 @@ vita_create_self(eboot.bin ${CMAKE_PROJECT_NAME} UNSAFE)
 # before; UnlockAchievement simply has no pack to unlock against. Build one with
 # tools/make_trophy_pack.py. Checked at configure time, so re-run cmake after
 # adding it.
+# Mods built into the VPK as app0:mods/<name>.zip. They install themselves into
+# ux0:data/mcsm/mods on the first start and again when the VPK carries a new
+# copy (see mods.c, bundled_mods). OPTIONAL and git-ignored for the same reason as
+# the trophy pack: they hold edits of the retail game's own art.
+set(MCSM_BUNDLED_MOD_FILES "")
+option(MCSM_VPK_EXTRAS "Package the setup background and built-in mods" ON)
+if (MCSM_VPK_EXTRAS)
+  file(GLOB MCSM_BUNDLED_MOD_ZIPS "${CMAKE_SOURCE_DIR}/bundled-mods/*.zip")
+  set(MCSM_SETUP_BACKGROUND "")
+  if (EXISTS "${CMAKE_SOURCE_DIR}/extras/setup/background.bin")
+    set(MCSM_SETUP_BACKGROUND FILE ${CMAKE_SOURCE_DIR}/extras/setup/background.bin setup/background.bin)
+  endif()
+else()
+  set(MCSM_BUNDLED_MOD_ZIPS "")
+  set(MCSM_SETUP_BACKGROUND "")
+endif()
+foreach(zip ${MCSM_BUNDLED_MOD_ZIPS})
+  get_filename_component(zip_name "${zip}" NAME)
+  list(APPEND MCSM_BUNDLED_MOD_FILES FILE "${zip}" "mods/${zip_name}")
+endforeach()
+if (MCSM_BUNDLED_MOD_ZIPS)
+  message(STATUS "Bundling mods: ${MCSM_BUNDLED_MOD_ZIPS}")
+endif()
 set(MCSM_TROPHY_FILE "")
 if (EXISTS "${CMAKE_SOURCE_DIR}/extras/trophy/TROPHY.TRP")
   set(MCSM_TROPHY_FILE FILE ${CMAKE_SOURCE_DIR}/extras/trophy/TROPHY.TRP
@@ -401,17 +622,35 @@ else()
   # the code path has to be switched off at the same time, from the same fact.
   target_compile_definitions(${CMAKE_PROJECT_NAME} PRIVATE MCSM_HAVE_TROPHY_PACK=0)
   message(STATUS "No extras/trophy/TROPHY.TRP -- building with trophies DISABLED "
-                 "(no context, no setup dialog). See tools/make_trophy_pack.py.")
+                 "(no context, no setup dialog).")
 endif()
 
 vita_create_vpk(${VITA_VPKNAME}.vpk ${VITA_TITLEID} eboot.bin
                 VERSION ${VITA_VERSION}
                 NAME ${VITA_APP_NAME}
+                FILE ${CMAKE_SOURCE_DIR}/LICENSES/libsodium-ISC.txt licenses/libsodium-ISC.txt
+                FILE ${CMAKE_SOURCE_DIR}/LICENSES/libpng.txt licenses/libpng.txt
+                FILE ${CMAKE_SOURCE_DIR}/LICENSES/zlib.txt licenses/zlib.txt
+                FILE ${CMAKE_SOURCE_DIR}/LICENSES/curl.txt licenses/curl.txt
+                FILE ${CMAKE_SOURCE_DIR}/LICENSES/openssl.txt licenses/openssl.txt
+                FILE ${CMAKE_SOURCE_DIR}/LICENSES/libdeflate-MIT.txt licenses/libdeflate-MIT.txt
+                FILE ${CMAKE_SOURCE_DIR}/LICENSES/minecraft-font-OFL.txt licenses/minecraft-font-OFL.txt
+                FILE ${CMAKE_SOURCE_DIR}/third_party/fusion_pixel/OFL.txt licenses/fusion-pixel-font-OFL.txt
+                FILE ${CMAKE_SOURCE_DIR}/extras/runtime/cpuinfo runtime/cpuinfo
+                FILE ${CMAKE_SOURCE_DIR}/extras/runtime/vita_settings.lua runtime/vita_settings.lua
+                FILE ${CMAKE_SOURCE_DIR}/extras/runtime/meminfo runtime/meminfo
+                FILE ${CMAKE_SOURCE_DIR}/extras/runtime/cpu-set runtime/cpu-set
+                FILE ${CMAKE_SOURCE_DIR}/extras/runtime/auxv runtime/auxv
+                FILE ${CMAKE_SOURCE_DIR}/extras/runtime/openssl.cnf runtime/openssl.cnf
+                FILE ${CMAKE_SOURCE_DIR}/extras/shadercache/programs.bin shadercache/programs.bin
+                ${MCSM_SETUP_BACKGROUND}
+                ${MCSM_BUNDLED_MOD_FILES}
                 FILE ${CMAKE_SOURCE_DIR}/extras/livearea/icon0.png sce_sys/icon0.png
                 ${MCSM_TROPHY_FILE}
                 FILE ${CMAKE_SOURCE_DIR}/extras/livearea/pic0.png sce_sys/pic0.png
-                FILE ${CMAKE_SOURCE_DIR}/extras/livearea/bg0.png sce_sys/livearea/contents/bg0.png
-                FILE ${CMAKE_SOURCE_DIR}/extras/livearea/startup.png sce_sys/livearea/contents/startup.png
+                FILE ${CMAKE_SOURCE_DIR}/extras/livearea/ql-bg0.png sce_sys/livearea/contents/ql-bg0.png
+                FILE ${CMAKE_SOURCE_DIR}/extras/livearea/ql-frame1.png sce_sys/livearea/contents/ql-frame1.png
+                FILE ${CMAKE_SOURCE_DIR}/extras/livearea/ql-frame3.png sce_sys/livearea/contents/ql-frame3.png
                 FILE ${CMAKE_SOURCE_DIR}/extras/livearea/template.xml sce_sys/livearea/contents/template.xml
                 )
 

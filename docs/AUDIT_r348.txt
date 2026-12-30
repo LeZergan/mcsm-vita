@@ -1,0 +1,46 @@
+r348 (2026-12-23): the first session on a Vita since r320, and the stutter found there.
+
+HOW IT WAS MEASURED
+- Test save, Episode 1, rewind to chapter 3, about six minutes of dialogue answered by a script, then
+  standing still in the EnderCon market. Diagnostics builds, same save and same answers for every build.
+
+THE STUTTER
+- r347 with the mods Evil PlayStation and PaRappa Jesse on: runs of about ten frames of 100 ms in a row, always right after the camera cut to another group.
+  In them the game thread waits for the render thread, and that one waits in vb_make_inplace_upload_safe
+  for the graphics chip to finish everything (sceGxmFinish), every frame.
+- A crowd writes about 2 MB of vertices per frame and needs three sets of them. All spare sets together
+  were limited to 6 MB, which the group before the cut still held, while 60 MB of graphics memory were free.
+
+CHANGED (source/patch.c)
+- The limit is 20 MB as long as 12 MB of the RAM pool and 6 MB of the VRAM pool stay free (looked up
+  every 30 frames), otherwise 6 MB as before. What is above 6 MB then goes back.
+- Diagnostics build: ux0:data/mcsm/tune/spares_6 keeps the old limit.
+- NOT shown on a Vita: the mods were switched off before r348 ran. With the game's own models r320 did not
+  wait on this route either (0 waits in r320 and in r348). Proven with the PC test below only.
+
+OTHER RESULTS FROM THE VITA
+- r347/r348 with every patch since r326 starts and plays; the pictures look the same as with r320.
+- Market, mods off:              r320 39.1 ms per frame (25.5 fps)    r348 36.4 ms (27.5 fps)
+  Longest loads on the route:    r320 2.3, 4.4, 1.4 s                 r348 1.6, 1.9, 1.2 s
+- Market, r347 with the mods Evil PlayStation and PaRappa Jesse on: 43.9 ms (22.7 fps). Reading their models
+  from the packed archive also gives single freezes of about 230 ms (20 to 28 small reads per character).
+- What is left with the mods off: about 13 to 20 single frames of 77 to 210 ms in five minutes, at camera cuts
+  (r320 much the same), with no single cause in them. The game thread is the limit (34.6 ms), its time is spread over many functions.
+- tune/pages: near 14 ns, one read per 4 KB 28 to 31 ns, the same for engine code, heap and contiguous
+  memory. So contiguous memory is no faster: the pools_12 idea of r342 is closed.
+- tune/pack_1 (r346: engine functions side by side): 35.0 ms against 34.5 ms of processor time in the same
+  spot. No gain, so the trial is closed and stays out of the release.
+- The release build of r348 walked the same route too: same pictures, no crash dump. Its speed was not
+  measured (it writes no logs).
+- Afterwards the Vita got its own saves, sign-in, settings and r320 back.
+
+TESTS
+- New: arm_vertex_spares_revision.py. The linked upload code with a model of the graphics chip that is two
+  frames behind: cuts between three groups with 2 MB each, short memory, memory that gets short later, mixed
+  sizes. At every copy it checks that no picture in flight loses its vertices. r347 waits 81 times in the
+  first case and is refused; r348 never waits.
+
+RESULT
+- 202/202 on both builds, 0 warnings, package check passes.
+- releases/local-2.0/MCSM-2.0.vpk sha256 0c0aa800eaf547c8973726f3df494f31e2ef905b2e84c51a7b4cef81659e6160
+- r345 kept in releases/local-2.0-r345. Tester kit not changed: still r325.

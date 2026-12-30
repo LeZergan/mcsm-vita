@@ -1,0 +1,82 @@
+MCSM 1.50 / r255 framebuffer and buffer ownership
+2026-10-14
+===============================================
+
+User scope: more crash/missing-visual fixes. Local only; Vita testing remains deferred.
+Fixed960x544/30, SELECT-only Minecraft-font settings, authored fidelity, earlier
+crash/choice/save fixes remain. Frozen r250-r254 immutable. Original engines,
+archives, saves, plugins, SDK/vitaGL remain unchanged.
+
+Six concrete frozen-r254 reproductions
+-------------------------------------
+1. Native framebuffer attachment retires owned depth before checking attachment.
+   An invalid enum leaves a queued pointer still owned by the framebuffer.
+2. Native glGenFramebuffers(0) writes an output and claims one permanent slot.
+3. Exhausted native framebuffer generation leaves caller outputs untouched while
+   reporting no error: stale/random names can then reach unsafe native dereferences.
+4. Loader buffer storage replacement calls native NamedBufferData, which frees
+   old storage before allocation. Failure loses a valid existing geometry buffer.
+5. When upload data aliases the old buffer, copying occurs after that source is freed.
+6. Native texture redefinition and submitted-texture streaming cloning update the
+   texture pointer but leave attached framebuffer color surfaces at retired storage.
+   Rendering through those cached pointers can overwrite freed/reused mapped memory.
+
+All six reproduce under actual frozen-r254 ARM/Thumb instruction execution. The
+last is compatible with the supplied heap-corruption symptom, but the core has no
+producer history proving that it was the originating operation in that run.
+
+Fixes
+-----
+Framebuffer generation validates counts/output, handles zero without mutation, and
+fails an exhausted batch with zero IDs and GL_OUT_OF_MEMORY. Successful native104B
+slots are fully initialized. Bind validates native slot/liveness/target before changing
+read/draw bindings. Attachment validation rejects invalid/default-framebuffer calls,
+invalid texture/renderbuffer names and wrong targets/enums before retirement or GXM
+queries. The pinned eight-bit texture reference count cannot wrap at256 attachments.
+Native read/draw targets, valid depth handoff and zero-name detach remain supported.
+
+After successful 2D image/compressed-base/subimage uploads, attached color surfaces
+follow relocated texture storage. Unreferenced textures immediately return; unchanged
+surfaces do no work. Only referenced textures inspect the bounded256 native slots.
+Same-dimension/format relocation updates the GXM surface data pointer directly and
+preserves render target, depth surface and depth contents. It mirrors native attachment's
+in_use_framebuffer/dirty_framebuffer handoff. Dimension/format changes rebuild through
+the pinned attachment routine. Surviving references, pending-delete flags and current
+read/draw bindings are preserved. No per-draw scan, new fence or GPU allocation is added
+by simple relocation; the same native retirement rules apply to real rebuilds.
+
+Buffer storage allocates/copies a private candidate BEFORE retiring the old allocation.
+Failure preserves all20 bytes of current native VBO metadata and old data. Aliased input
+remains alive until the full copy completes; rejected DMA falls back to full CPU copy.
+Successful replacement uses the same static/dynamic mapped heaps, native age<=4 queue
+rule and UINT_MAX unused sentinel. Invalid usage fails before allocation/mutation;
+zero storage becomes defined empty storage. Queue-capacity failure frees only the private
+candidate; producer index is read after any native allocator recovery rotations.
+Tradeoff: replacement briefly needs both old and new storage; failed allocation is honest
+and retains old geometry rather than releasing it to manufacture headroom.
+
+Evidence / validation
+---------------------
+tools/tests/arm_framebuffer_storage_revision.py runs linked loader/driver generation,
+attachment, allocation/upload and retirement code. It compares frozen-r254 failure
+behavior with final r255: OOM and aliased-copy failure; CPU fallback; age0/4/5/unused;
+queue saturation and recovery rotation; pool boundaries; read/draw bindings; invalid
+and default attachments; real texture resize and real submitted streaming clone;
+shared FBOs, unchanged fast path, pending deletion, retained depth and scene flag.
+Allocator, kernel, GXM descriptor getters/setters/color-init are modeled endpoints;
+physical GPU rendering, allocator internals and scheduler behavior are not acceptance.
+
+Required freeze gates: both softfp builds,48 host/final-linked-ARM suites, both64-C-unit
+analyzers with the same five reviewed baseline warnings, supplemental save/audio/
+texture/retirement/quality tests and data-builder smoke tests. Final ARM reports bind
+to exact ELF SHA256; package validates SELF/SFO/VPK/source payload and original
+SDK/engine hashes. Evidence: _AI_OUTPUTS/Codex/reviews/r255-resource-lifetime.
+
+Limits
+------
+No device connection, deployment, main/chapter playthrough, GPU output inspection,
+end-to-end choice reload/carryover, OOM scene recovery or FPS measurement occurred.
+Exact attribution of the earlier supplied core's corruption writer remains unproved.
+No never-crash or release-ready claim. Prior installed external Menu GPU test mod
+remains untouched. Finished production/diagnostic VPK copies to the authorized local
+Drive folder are distinct and hash checked; previous shared latest is preserved.

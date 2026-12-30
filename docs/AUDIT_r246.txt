@@ -1,0 +1,176 @@
+MCSM 1.50 / r246 pose-context repair and GPU-skinning candidate data
+2026-10-09
+===============================================================
+
+Result
+------
+Production/diagnostic loader candidates contain a native pose-context repair,
+correct static quality-setter ABI, bounded hook installation/restoration and
+production trace suppression. Resolution, FPS settings, native decoder math,
+authored clocks/audio and pinned SDK/vitaGL remain unchanged.
+Separate GPU archive candidates implement the substantial crowd/vertex-upload
+change. They are NOT included in the VPK or enabled in existing game data.
+No Vita/Vita3K run, upload, installation, FPS or GPU busy-time measurement occurred.
+Native 960x544 at 30 FPS with zero drops is the acceptance target, not a result.
+
+Decompilation foundation
+-----------------------
+Reviews/20261009-optimization-critical-engine/OPTIMIZATION_HANDOFF.txt records
+the unchanged r245 baseline before implementation: 972 critical engine bodies,
+241 byte-verified linked driver bodies, 107508 focused pseudocode lines; prior
+whole-engine recovery includes 40986 candidate entries. Firmware stubs are not
+firmware implementation. Native schemas, asset scans, ARM/NEON probes and exact
+instruction listings govern the implementation, not guessed Ghidra types.
+The original read-only FULL_AUDIT.txt inventories all 46 existing optimizations.
+
+Loader changes
+--------------
+1. Compressed pose bindings now belong to the controller context. The native
+   clip-global mirror marker caused alternating controllers to rebuild repeatedly
+   and could retain a stale local map when one changed to the shared marker value.
+   Its rebuild wrote a larger compact mapping into smaller old allocations and
+   retained the old decode count. Original-instruction probes reproduced this.
+
+   A coallocated tail after the uint16 map stores mirror mode, skeleton identity,
+   packed-data identity and an EXACT bitset of positive contribution selections.
+   The native 40-byte pool object and its destructor remain compatible. Mapping
+   changes use the native name lookup/group mapping and correctly sized arrays;
+   zero selections and allocation failure publish zero decode bones safely.
+   Positive fade-magnitude changes do not rebuild. SIMD VCGT plus an IEEE scalar
+   tail retain the native >0 selection, including zeros/NaNs, despite fast-math.
+
+   Identical packed data and identical compact codec-group lists retain the old
+   native ring/cursor. This avoids decoding a long clip from frame zero merely
+   because its mirror/output mapping changed. A different group list resets the
+   ring and cursor together; unusable old rings are freed before replacement.
+   All entry/call-site patches are permanent startup patches with complete native
+   fingerprints. There is no hot unpatch/repatch, shared mutable marker, table,
+   lock, controller lifetime interception or replacement codec/matrix arithmetic.
+
+   Cost is not hidden: cached 42-joint zombie probes execute 3518 instructions
+   versus 3165 before (353 extra instructions for binding/selection validation).
+   These are emulator instruction counts, not cycles or milliseconds. Repeated
+   opposing-mirror rebuilds disappear; same-group rebinds retain decoded frames.
+   Full-frame net benefit and actual controller/mask frequency require profiling.
+
+2. RenderConfiguration::SetQuality is STATIC with one enum in r0, not (self,q).
+   The former hook altered unrelated r1. It now forwards the typed 0/1 enum via
+   a permanent continuation relocating its exact LDR/add-PC GOT prefix. Other
+   values retain native policy. Default render_quality=-1 still leaves this
+   production override uninstalled; no default FPS gain is attributed to it.
+
+3. Unaligned Thumb hooks now preserve their original leading halfword. Cold
+   continuation/rollback reconstructs all ten original bytes, including a possible
+   32-bit first instruction, and reapplies the leading NOP plus aligned jump.
+   The continuation field stays at offset24; internal so_hook size becomes32.
+   The generic installer checks the complete mapped 8/10-byte span. An 8-byte
+   unaligned symbol only consumes extra bytes when its two-byte padding is known
+   zero/NOP. Unknown adjacent live instructions are rejected. Hot concurrent
+   fallbacks still require permanent continuations; this is not permission to
+   toggle running render code. Cold installer ABI remains explicit for audits.
+
+4. Every older animation fingerprint read now validates its mapped text span.
+   Current pinned bytes retain their existing scene/palette/output-copy patches.
+   Resolution and the retired r233/r235 math/dirty-state experiments are untouched.
+
+5. Routine trace conditions now compile out along with production counters.
+   Previously zero counters made first-N/periodic tests constant-true, flooding
+   shader-cache and platform/controller logs whenever logging/ existed. Production
+   binaries contain no corresponding routine format strings/counter updates;
+   diagnostic builds retain their throttles. Basic boot/error logging remains.
+
+GPU-skinning conversion
+----------------------
+tools/convert_gpu_skinning.py converts supported MSV5/v18 meshes completely:
+- removes software groups and the CPU vertex stream;
+- builds static position/normal/tangent/smooth-normal streams and bone indices;
+- remaps BoneData symbols to the authored GPU palette; indices are raw U8 register
+  offsets (3*bone), not normalized bytes or guessed packed IDs;
+- retains native single-influence shader selection and removes its unused weights;
+- converts weighted U16 fixed-point values to exact float values divided by65536,
+  matching original NEON VCVT #16 rather than GL's normalized-U16 /65535;
+- preserves all authored materials, textures, local transforms and other data;
+- rejects software-only per-resource scale/identity cases and unsupported inputs.
+
+All 4123 software mesh PREFIX variants in the scanned supplied assets convert.
+Their original vertices total750990; this is not a live-scene/unique-file count.
+The 25 palettes above28 bones split into supported draws, keeping original
+triangle order, winding, material bytes, weights and synchronized vertex streams.
+Only opaque draws may gain extra subdraws; blended draws needing a split reject.
+An independent semantic check proves identity of103041 ordered triangle corners
+across all25 split assets. Shader/normal fields are supported by actual native
+attribute binding and existing packed U7 shaders. No unsupported64-bone toggle.
+
+tools/optimize_gpu_archive.py builds native replacement archives separately,
+preserving original names, resource order/flags, container kind and chunk size.
+All other resource bytes are SHA-identical. Final16 archives verify48617 member
+payloads, convert9882 mesh records (including archive copies), and contain1736816
+converted vertices (including copies). Total824911639 source bytes become
+835407965 candidate bytes. Original game archives and active data are preserved.
+
+Native ARM tests validate attribute types/normalization and palette packing, and
+compare original NEON positions against GPU-input reference math for all eight
+one/two/three/four-influence and one/two-normal variants found in these assets.
+GPU skinning removes CPU vertex loops, per-mesh skin jobs, temporary palettes and
+changing vertex uploads/retirement for those meshes. It increases GPU vertex work.
+The normal inputs remain authored, but GPU shading avoids the software path's
+transformed-normal quantization, so lighting can differ. Split vertex IDs change;
+live attachment/VFX references, runtime morph overrides and scene transforms need
+real scene regression tests. These candidates are not hardware-proven releases.
+
+Remaining big-scene opportunity
+------------------------------
+3953 static mesh variants have structural texture/UV/material batching candidates.
+Exact identical-material opaque merges are zero. Further complete texture identity
+parsing across ALL33055 meshes also finds zero distinct-index groups with identical
+serialized texture entries. Example forestStage_meshesD uses145 different texture
+combinations: a simple section merge cannot reduce those draws correctly.
+Atlas/UV conversion requires preserving wrapping, filtering, shader UV transforms,
+lightmap coordinates, compressed-image edges, runtime overrides and residency.
+It remains unimplemented. Typed property/group bindings and broader clip-sharing
+also remain opportunities with unresolved invalidation/callback contracts.
+No claim that EVERY possible optimization or EVERY crash has been fixed is made.
+
+Resolution investigation
+------------------------
+Current defaults remain720x408/30; all supplied performance captures report720x408.
+No identical-build/scene resolution A/B exists. vglInitExtended always allocates
+the native960x544 display pipeline. Smaller sizes add an RGBA/depth-stencil FBO
+and a native bilinear upscale pass; native960x544 bypasses both.720x408 has56.25%
+of native scene pixels, but adds framebuffer storage (at least2.35MB unaligned
+color+depth/stencil payload) and submission/blit work. Actual driver alignment,
+targets and allocation round-up add overhead. CPU skinning/draw count do not
+automatically decrease with resolution. Lower is not automatically faster in a
+CPU/submission-bound scene; higher increases scene fragment/raster work.
+These are code-path facts, not measured FPS predictions. No resolution changes.
+
+Verification and limits
+-----------------------
+Evidence: _AI_OUTPUTS/Codex/reviews/r246-pose-gpu and the critical-engine review.
+Final builds and local suite reports are SHA-tied at packaging. Six host suites
+and nine linked ARM suites per configuration cover existing IO/cache/JNI/GXM,
+save/choices, async/lifetimes, pose and hook regressions (24 suite runs).
+Three real moving clips match original native output byte-for-byte in both mirror
+modes, repeated times/backward seeks; toggled modes match fresh native references
+while retaining the same ring. Synthetic tests cover group growth/shrink to zero,
+magnitude-only changes, opposing controllers, allocation failures and guard bytes.
+Separate quality tests, archive/member hashes, GPU position/attribute and split
+semantics, prior graphics retirement/texture/save tests and data-builder smoke
+checks are retained. GCC analyzer covers62 C units in BOTH configurations.
+No kernel scheduling, real GPU, visual gameplay or on-card behavior is measured.
+
+The old mapped-GPU-heap corruptor remains unidentified. A later valid PVRTC upload
+PC is not the earlier writer. The pose overwrite is a confirmed candidate, not
+a proven explanation of the historical core. Newest locally found core is r235;
+new crash evidence is needed to investigate current failures precisely.
+GL sync stubs, command-specific fcntl/ioctl behavior, CPU-clock semantics and
+partial compressed updates remain adapter gaps with unproven active callers.
+Native synchronous readiness, forced transition GC, lazy shader compilation,
+job ordering and GPU retirement are retained until real dependencies/timing justify
+changes. Current driver already suppresses its allocator's obsolete one-second
+sleeps; their removal is NOT a new optimization.
+
+Next acceptance run needs the exact packaged ELF/data hashes, existing native
+960x544/30 menu setting, reproducible heavy/crowd scenes, GPU/CPU phase and frame
+cadence/peak-memory evidence, costume/face/attachment/lighting checks, scene/save
+transitions and current cores. No automatic device deployment is authorized here.

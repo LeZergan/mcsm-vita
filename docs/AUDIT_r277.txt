@@ -1,0 +1,86 @@
+r277 — offline credential wait and Vita3K visuals, 2026-10-24
+
+Confirmed root cause and change
+The supplied engine's UserManager_LogIn calls its credential-upload coroutine
+before ConnectedContentManager_Update. The coroutine invokes the native
+NetworkAPIUploadCredentials callback API and waits for completion or the TT
+server timeout. A timing-only r276 baseline took64732ms from sign-in to menu
+handoff. Successful local-size caching cannot remove this
+earlier wait.
+
+The loader-owned boot Lua policy wraps exactly the known no-extra-argument
+UserManager_TTAuthentication_Callback upload. It invokes the existing completion
+with false/Offline immediately and returns zero values. The native login follows
+its ordinary offline path and still refreshes local DLC. No successful remote
+authentication or synchronized credential write is fabricated. Other callback
+names, missing completions and extended signatures pass through unchanged.
+ResetGame ends the shim with the existing boot cache; later APIs remain live.
+The wrapper is owned by its Lua VM; no retained Lua state or new hot native hook.
+
+Visual isolation
+The user-visible r276 OpenGL session reproduced severe stretched menu triangles
+and cyan text. The same production build and copied profile under Vulkan rendered
+normal menu geometry and colors. Diagnostic r276/r277 Vulkan menu and episode
+screens were then observed directly, including character meshes and text. Keep
+this PC profile on Vulkan. No speculative game renderer/shader rewrite was made.
+This comparison does not prove physical Vita visuals or full gameplay acceptance.
+
+Verification
+Fresh112 host/final-ARM suites and132 C analyses pass. The old2 production/3
+diagnostic analyzer warnings are unchanged; none is in the changed files. Fresh
+87 sanitizer runs:34 general,30 UI,5 real-thread futex and18 streaming setup.
+Two additional native moving-pose mismatch suites execute current/frozen ARM
+decoders and match outputs.67 compilation units and846 linked imports inventoried.
+Lua tests cover synchronous false/Offline completion, zero return values, no
+native upload, no fabricated success, unknown/missing/extra-argument fallback,
+reset forwarding and unchanged DLC query/cache semantics.
+
+Native PC observations
+Two exact r277 diagnostic runs record boot sign-in-to-native-menu handoffs of
+4635ms and4700ms, both credential_offline=1. Local DLC refresh and Menu_Main.lua
+handoff run normally. Input records verify native peek success, increasing
+timestamps, consumed buttons and release. Debugger writes are limited to live
+32-byte controller samples; no executable, register, return or control-flow
+override. These timings include debugger/input overhead and are not Vita seconds.
+The before build uses frozen r276 inputs and its unchanged boot policy; only
+patch.c's diagnostic timing/marker observations are added. It records64732ms
+and credential_offline=0 at the same handoff. Its source identity is retained.
+
+The interactive PC run checks menus and episode navigation using an independent
+copied profile. Original user assets/saves and the original emulator profile are
+untouched. Test save data, current screenshots/observations and exact bounded
+runtime limits are recorded in native-acceptance.json in the audit directory.
+The diagnostic run advanced42009 frames, selected an empty slot2, rendered both
+appearance variants, entered the opening narrative and adv_forestTreehouse,
+paused/resumed, and reached the first free-roam HUD.28 existing slot1 files match
+their launch backups. This is a limited opening-scene test, not a whole chapter.
+The exact production VPK was also tested under both backends: OpenGL's cyan
+text/wrong colors reproduce; Vulkan restores normal text and scene colors.
+Continue Episode1 restores the new slot2 into the treehouse. A displayed dialogue
+choice receives native Cross input; left-stick motion moves/turns Jesse and
+right-stick motion changes the camera/interaction view. The bounded debugger
+drivers finish with no remaining breakpoints before the user session launches.
+An initial attempt to reconnect the old single-session GDB stub timed out; it
+made no controller writes. The retained failure led to one persistent, bounded
+session per subsequent run. Those host-tool failures are not game crash evidence.
+
+Source delivery
+The source ZIP now includes every recorded product input and the local kubridge
+linker stub. A clean baseline extraction exposed that earlier snapshots omitted
+extensionless packaged proc-file payloads and the required stub archive. The
+new snapshot verifies these members and their exact current bytes explicitly.
+
+Retained behavior and limits
+Silent routine startup, SELECT-only startup settings, one-time Vita language
+selection, direct authenticated APK setup, original assets,720x408/30 policy and
+existing GPU/thread/save safeguards remain. Physical Vita crashes, sustained
+hardware performance, all chapters and full save/suspend acceptance are unproved.
+The build is tester-ready; the broad release gate remains BLOCKED.
+
+Outputs
+_AI_OUTPUTS/Codex/vpk/r277: production, diagnostic, source snapshot and receipts.
+_AI_OUTPUTS/LATEST_SHARED/vpk: current tester copies after verified promotion.
+D:\Мой диск\MCSM VITA: current tester and separate diagnostic copies.
+Audit: _AI_OUTPUTS/Codex/reviews/r277-render-dlc.
+Package: tools/package_local_r277.py. Gate: tools/offline_login_gate.py.
+Full local suite: tools/tests/run_local_r276.py r277 <audit-directory>.

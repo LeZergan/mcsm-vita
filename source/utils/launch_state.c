@@ -1,4 +1,6 @@
 #include "utils/launch_state.h"
+#include "utils/logger.h"
+#include <psp2/io/fcntl.h>
 
 #include <psp2/kernel/clib.h>
 #include <psp2/kernel/sysmem.h>
@@ -6,6 +8,8 @@
 
 #include <limits.h>
 #include <stdatomic.h>
+#include <string.h>
+#include <strings.h>
 
 #define LS_HISTORY_MAX 32
 
@@ -22,6 +26,7 @@ static atomic_ullong g_last_progress_ms = ATOMIC_VAR_INIT(0);
 static atomic_uint g_present_count = ATOMIC_VAR_INIT(0);
 static atomic_ullong g_last_present_us = ATOMIC_VAR_INIT(0);
 static atomic_int g_scene_active = ATOMIC_VAR_INIT(0);
+static atomic_int g_local_content_ready = ATOMIC_VAR_INIT(0);
 static atomic_ullong g_stage_enter_ms = ATOMIC_VAR_INIT(0);
 static atomic_ullong g_start_ms = ATOMIC_VAR_INIT(0);
 static atomic_uint g_hist_head = ATOMIC_VAR_INIT(0);
@@ -201,6 +206,36 @@ uint64_t launch_state_last_present_age_ms(void) {
 }
 
 #ifdef DEBUG_SOLOADER
+int launch_state_write_probe(void) {
+    if(!mcsm_logging_enabled())return 0;
+    SceKernelFreeMemorySizeInfo memory={0};memory.size=sizeof(memory);
+    int rc=sceKernelGetFreeMemorySize(&memory);
+    const uint64_t uptime=launch_state_uptime_ms();
+    static atomic_uint serial;
+    uint32_t record[16]={0x5043534du,1u,64u,
+        (uint32_t)launch_state_get_stage(),launch_state_get_present_count(),
+        launch_state_get_poll_count(),launch_state_get_progress_count(),
+        (uint32_t)launch_state_scene_active(),
+        (uint32_t)atomic_load_explicit(&g_gl_phase,memory_order_relaxed),
+        (uint32_t)uptime,(uint32_t)(uptime>>32),memory.size_user,memory.size_cdram,
+        (uint32_t)rc,atomic_fetch_add_explicit(&serial,1,memory_order_relaxed)+1u,0};
+    uint32_t hash=2166136261u;
+    for(unsigned i=0;i<60;++i)hash=(hash^((const unsigned char *)record)[i])*16777619u;
+    record[15]=hash;
+    /* Only the existing watchdog writes this optional file, once per five
+     * seconds. No GL/GPU query, new thread, allocation or production hot path.
+     * Readers reject partial records/checksums; this file is never game data. */
+    SceUID fd=sceIoOpen(DATA_PATH "logging/state.bin",SCE_O_WRONLY|SCE_O_CREAT|SCE_O_TRUNC,0644);
+    if(fd<0)return 0;
+    unsigned written=0;
+    while(written<sizeof(record)) {
+        int n=sceIoWrite(fd,(const unsigned char *)record+written,sizeof(record)-written);
+        if(n<=0 || (unsigned)n>sizeof(record)-written)break;
+        written+=(unsigned)n;
+    }
+    int closed=sceIoClose(fd);
+    return written==sizeof(record) && closed>=0;
+}
 void launch_state_mark_gl_phase(int phase) {
     atomic_store_explicit(&g_gl_phase, phase, memory_order_relaxed);
     atomic_store_explicit(&g_gl_phase_tid, (unsigned)sceKernelGetThreadId(), memory_order_relaxed);
@@ -251,6 +286,17 @@ void launch_state_mark_scene_active(void) {
 
 int launch_state_scene_active(void) {
     return atomic_load_explicit(&g_scene_active, memory_order_relaxed) != 0;
+}
+
+void launch_state_note_script_reset(const char *first_script) {
+    if(!first_script || !*first_script)return;
+    const char *name=strrchr(first_script,'/');name=name?name+1:first_script;
+    if(!*name)return;
+    int boot=!strcasecmp(name,"boot.lua") || !strcasecmp(name,"_boot.lua") || !strcasecmp(name,"bootTitle.lua");
+    atomic_store_explicit(&g_local_content_ready,!boot,memory_order_relaxed);
+}
+int launch_state_local_content_ready(void) {
+    return atomic_load_explicit(&g_local_content_ready,memory_order_relaxed)!=0;
 }
 
 void launch_state_snapshot(char *out, size_t out_size) {

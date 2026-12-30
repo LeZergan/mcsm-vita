@@ -1,0 +1,59 @@
+MCSM 1.50 / r266 loader style candidate
+2026-10-18
+====================================
+
+The user requested that every loader visual fit the existing Settings style.
+Startup, progress/install/check/recovery, and loader error pages now share one
+frame: 224-pixel dirt sidebar, dark checkered main canvas, 688-pixel stone panels,
+Minecraft font, green accents, and common title/body/footer alignment. General
+and Mods retain their four exact pre-change raster reference images.
+
+Progress keeps real counted percentages or a bounded moving segment when no
+total is known. Long task names wrap within two rows. Twelve error-detail rows
+remain visible; longer details scroll, with controls outside the body. Failed
+presentation, allocation and unreadable scanout guards remain. Loading pages
+show context only; Settings navigation and controls remain startup-only.
+
+Continue publishes the existing permanent loading latch before replacing the
+launcher with a themed FINDING GAME DATA page. No new thread or buffer is added.
+The existing 4 MiB CPU framebuffer now remains through short/cached preparation
+instead of blanking after Continue. The final data-preparation close remains
+before module mappings and graphics-pool allocation. Renderer queue/scanout
+retirement and all gameplay display ownership remain unchanged. This does not
+claim an uninterrupted themed frame through native graphics initialization.
+
+Only setup_screen.c, boot_settings.c and two revision stamps differ from frozen
+r265 product inputs. Game720x408/30, native960x544 loader UI, intentional purple
+game-menu visuals, DLC/account-splash fixes, renderer, files, jobs and save/audio
+systems are preserved. Native game loading screens and Vita-managed IME/runtime
+fatal dialogs retain their existing owners; no CPU loader UI is drawn over them.
+
+Verification is PC-only. The actual rasterizer produces 24 previews covering
+both launcher selections, long status, General/Mods, counted0/25/50/100, unknown
+movement endpoints, long task names, short/12/13-row errors, scrolling, Latin-1
+and malformed UTF-8. Raster canaries and exact old Settings image hashes pass.
+The shared frame exposed an analyzer ambiguity in the existing nullable-glyph
+loop. Resolving the fallback glyph before the existing EOF/newline flush removes
+that nullable state; all24 PNG bytes remain identical after this small refactor.
+Startup host/final ARM tests check the permanent settings lock before the one
+loading handoff, including display failure and repeated compatibility calls.
+The error fault test retains exact accepted-page counts and control/lifetime
+fields against frozen r263; changed page pixels are intentional and separately
+verified. Fresh focused sanitizers cover the current UI and error fixtures.
+
+Build logs, full current host/final ARM suite results, 64-unit C analyzer results,
+source identities, preview hashes, focused sanitizer results and exact ELF/VPK
+identities are bound by release-gate.json and package-validation.json. Inherited
+r265 evidence is labeled as prior component evidence, with source/report hashes;
+it is never represented as a fresh run or current native gameplay acceptance.
+
+No physical Vita connection, observation, transfer, installation or run occurred.
+No new emulator run was added. The brief r262 emulator observation remains prior
+evidence only. Full20 feature groups remain PENDING and release BLOCKED. Native
+chapter/choice/save/audio/visual/input acceptance, whole-scene OOM recovery,
+physical GPU/card/suspend behavior, sustained FPS and long gameplay are unproved.
+No official-release, crash-free, locked30FPS or all-loads-faster claim is made.
+
+Evidence: _AI_OUTPUTS/Codex/reviews/r266-loader-style.
+Frozen artifacts: _AI_OUTPUTS/Codex/vpk/r266; verified local shared latest aliases.
+Frozen r265 and earlier artifacts remain immutable recovery checkpoints.

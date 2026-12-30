@@ -1,0 +1,56 @@
+r352 (2026-12-24): loading a save searches the event log faster and waits less for the card. No Vita used.
+
+WHERE IT CAME FROM
+- In every recording of a save being loaded from the menu the game stands still for about 1.2 s. About 490 ms of
+  that is the event log (see AUDIT_r351): nine pages, one after the other, each about 20 ms of reading (three
+  quarters of it waiting for the card) and about 20 ms of searching.
+- The search takes each event of a page and compares it with every entry of the list the script asks for.
+- Each save also walks through the whole log three times to find its own mark, 10 to 20 ms each.
+
+CHANGED
+1. The search (crowd_perf.c, "searching the event log"). The two loops of the engine now go straight to the next
+   event that can be an answer, or to the last one of the page. For a list that is looked up in two small tables of
+   bits; they may let a wrong event through, never leave a right one out. The engine then examines the event itself as
+   before, so answers, their order and the loading of pages are its own. The surrounding instructions are checked
+   first; if anything differs nothing is changed.
+2. Reading ahead (save_pages.c, reimpl/io.c). When the small .estore file of a log is opened, a helper thread reads its
+   pages from the card in their order into memory. The game gets a page from there if it is ready, waits for it if it
+   is about to be (0.4 s at most), and otherwise opens the file as before.
+   - Each page is handed out once. A change to a file, an opening for writing, a rename or delete throws it away.
+   - Not within a second of a change to any page, not for more than 48 pages, 128 KB a page or 1.5 MB in all.
+   - Pages nobody asks for are given back after 5 s.
+   - Size and date come from the folder list, so the look at each file that r351 added is not needed here.
+3. A page file written by anything but a save of the game (a copied slot) no longer counts as "being written" for good.
+   It had no effect in r351; here it would have kept such pages from being read ahead.
+- Diagnostics build: folders ux0:data/mcsm/tune/find_0 and tune/ahead_0 = as r351.
+
+WHAT IT BRINGS
+- Instructions of the engine's own functions on real pages from a phone: list of 180 entries 7.9 -> 1.8 million, one
+  name 75 -> 21 thousand, the mark of a save 51 -> 11 thousand. The pieces were shortened for the test.
+- EXPECTED from the recorded times, for a save from the middle of the game: some 0.2 to 0.3 s less when a save is
+  loaded, about 15 ms less for each save.
+- NOT MEASURED on a Vita. How much of the reading really overlaps with the game's work is not known. The frame rate
+  in play does not change.
+
+LOOKED AT, NOTHING CHANGED
+- What is left of that stop is the old scene being taken down, the script engine's clean-up and the first use of
+  textures and materials. Spread thin.
+
+TESTS
+- New: arm_event_log_search_revision.py. The engine's two functions as a whole, with and without the change, on real
+  pages and on 60 random logs with 360 questions (1506 answers, 82 places to delete from): what the script gets, which
+  pages are loaded and when, and what would be deleted are the same. Also with all patches at once and with the engine
+  copy moved.
+- New: arm_event_log_ahead_revision.py. The loader's real file layer and helper thread taking turns on a clock: nine
+  ways to fail, limits, long-open files, and 40 random games that read, write, rename, cut and delete pages at any
+  moment. Every page read was what its file held when it was opened, and all memory came back.
+- Nine deliberate mistakes in the new code: eight noticed. The ninth (0 and -0 as the same number) has no effect with
+  the present tables; the line stays as a safeguard.
+- arm_event_log_pages_revision.py: a page without a print is still never taken for one of the game's.
+- Five older tests know the new call and the larger file record; offline_revision.py also reads a page from memory
+  (parts, past the end, moved position), and no file is touched for it.
+
+RESULT
+- 212/212 on both builds, 0 warnings, package check passes.
+- releases/local-2.0/MCSM-2.0.vpk sha256 35846bfc39152114717a111d84e13ef3041e7757fbea6a5e04f71a0949eacb4d
+- r351 kept in releases/local-2.0-r351. Tester kit not changed: still r325.

@@ -1,0 +1,41 @@
+r329 (2026-12-22) - small engine routines that cost far more than they do
+PC only. NOT measured on a Vita. Chosen from the r317 recordings (share of the game
+thread's busy time there; r326 already removed part of the storm's pool and archive work).
+
+CHANGED (crowd_perf.c, one bit: routines=2147483648 for tune/skip_1_<bits>, cmpa/cmpb, crowd-)
+- GPool::Free divided by the entry size in software on every free (0.8% crowd, 2.0% storm in
+  the division alone). Now a multiplication; checked against the entry's start, and anything
+  that is not an entry goes to the engine. 104 -> 71 instructions without the locks.
+- TTArchive2::_FindResource (0.6% / 2.2%): the names are evenly spread hashes, so the search
+  starts where the name says instead of in the middle. Memory lines read per search:
+  700 names 8.8 -> 3.5, 6000 names 11.8 -> 3.9. Small archives run a few more instructions.
+- Symbol::c_str (0.3% every frame in the crowd, 0.9% storm): sprintf("%llu") with a software
+  64-bit division per digit. Now about 370 instructions, same text, same buffer.
+- ConsoleBase << Symbol made that text and threw it away. Returns at once. (start only)
+- TTArchive2::_GetResources and Activate cleared 128 KB and twice 64 KB one byte at a time
+  with a null test per byte (0.9% storm). Now memset. (start only)
+- The in-play compare reads part masks as unsigned: bit 31 was lost before.
+
+TRIED AND TAKEN OUT AGAIN
+- GPool::Alloc rewritten: 126088 -> 128613 instructions, no gain.
+- T3EffectParameterGroup::Initialize rewritten: 193446 -> 191559, not worth it.
+
+LOOKED AT, NOTHING CHEAP LEFT
+- PropertySet::GetKeyInfo (2%), CRC64 of names (1%), PropertySet::AddCallbackBase (1%, scene
+  set-up): plain tree, table and list walks, waiting for memory.
+
+TESTS
+- arm_small_routines_revision.py (new): the engine's code and the replacements side by side,
+  same results and same memory: 4420 pool operations, 2682 searches (uneven, doubled and
+  empty tables), 541 numbers, all clears, and both versions taking turns on one pool. It
+  fails if the replacement did not run: its first version compared the engine with itself.
+- engine_pair.py: the shared set-up, also used by arm_frame_walk_revision.py.
+
+TO MEASURE ON THE VITA
+- Storm and crowd: cmpa/cmpb with and without 2147483648; scene-change hitches with
+  skip_1_2147483648 (the clears are decided at start).
+
+RESULT
+- 150/150 on both builds, 0 warnings, package check passes.
+- releases/local-2.0/MCSM-2.0.vpk sha256 e1d9e68f3055514e040e4a26155f0850e44d643783a13f8cebb239e55921dc39
+- r328 kept in releases/local-2.0-r328. Tester kit not changed: still r325.

@@ -25,12 +25,18 @@
  */
 
 #include <stdint.h>
+#include <stdatomic.h>
+#include "utils/lifecycle.h"
+#include "utils/crowd_perf.h"
+#include "reimpl/pthr.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 #include <psp2/audioout.h>
 #include <psp2/kernel/threadmgr.h>
+#include <kubridge.h>
+#include <so_util/so_util.h>
 
 #include "../utils/logger.h"
 #include "../utils/audio_gain.h"
@@ -68,6 +74,8 @@ typedef struct {
 
 #define FMOD_SOUND_FORMAT_PCM16_T 2
 
+_Static_assert(ATOMIC_INT_LOCK_FREE == 2, "audio admission must not allocate locks");
+
 /* ---- ring buffer shared between FMOD's mixer thread and our drain thread ---- */
 static struct {
     int16_t     *ring;          /* interleaved PCM16                      */
@@ -77,8 +85,8 @@ static struct {
     int          rate;
     int          port;
     volatile unsigned play_cursor;   /* frames consumed by hardware  */
-    volatile int      running;
-    volatile int      started;
+    atomic_int        running;
+    atomic_int        started;
     SceUID       thread;
     /* Diagnostics: the chain is FMOD mixer -> lock -> unlock -> our ring ->
      * drain thread -> sceAudioOutOutput. Silence means it breaks somewhere in
@@ -88,52 +96,368 @@ static struct {
     volatile unsigned nz_frames;   /* non-silent frames seen leaving the ring */
     FMOD_OUTPUT_STATE_T *state;    /* needed to call readfrommixer            */
     volatile unsigned n_read, n_readfail;
-    volatile int      thread_exited;
-    volatile int      in_mixer;      /* 1 while inside readfrommixer, lock not held */
+    atomic_int        thread_exited;
+    volatile int      teardown_failed; /* old drain UID still live; never start another */
+    atomic_int        in_callback;   /* admitted grain, through output completion */
+    unsigned          generation;    /* stop invalidates pending PCM; lock protected */
     unsigned          ring_capacity; /* frames the allocation can hold          */
     /* ★ 2026-08-11 — SLOT ROTATION. See the crunch note in drain_thread(): the
      * mixer must never write into the grain the hardware is currently streaming. */
     unsigned          slots;         /* grain-sized buffers available (>= 2)    */
     unsigned          slot;          /* which one the next mix goes into        */
     SceUID            lock;          /* serialises mixer access vs teardown     */
+
+    /* ★★★ 2026-08-17 — AUDIO HEALTH, AND IT IS **NOT** #ifdef DEBUG_SOLOADER.
+     *
+     * Every counter above this block is debug-only and none of them is ever reported
+     * anywhere, so "the audio is crackly" has had exactly zero telemetry behind it for
+     * the entire life of this port -- the one subsystem whose failures are audible to
+     * the player and invisible to us. These four are always compiled in (four unsigned
+     * increments on a loop that runs ~47 times a second is free) and are printed by
+     * mcsm_audio_health_report(), which the frame loop calls periodically.
+     *
+     * What each one distinguishes, because they fail for different reasons:
+     *   underruns   the mixer had nothing ready when the hardware needed a grain. This
+     *               is a SCHEDULING problem -- the sim starved FMOD -- and it tracks
+     *               load, frame rate and ARM clock.
+     *   clipped     samples the gain stage had to saturate. This is a LEVEL problem and
+     *               tracks nothing about the system, which is exactly why the crunch it
+     *               caused looked inexplicable. Non-zero here means audio_gain > 100.
+     *   outfail     sceAudioOutOutput refused the buffer.
+     *   grains      total grains delivered, so the others can be read as a rate. */
+    volatile unsigned health_underruns;
+    volatile unsigned health_clipped;
+    volatile unsigned health_outfail;
+    volatile unsigned health_grains;
+
+    /* ★★★ 2026-08-18 — SIGNAL MEASUREMENT, BECAUSE THE PIPELINE MEASURED CLEAN.
+     *
+     * The first instrumented device log settled the easy half: 58 reports, zero
+     * underruns, zero clipping, zero output failures, and 431 grains per 10s = exactly
+     * 44100Hz. The output stage delivers every sample the mixer produces, on time and
+     * unaltered -- and the audio was still bad. That rules out this file and points at
+     * what FMOD HANDS US, which nothing was looking at.
+     *
+     * These four describe the actual waveform, and each one names a different fault:
+     *   peak   full-scale (32767) means the mix is already clipped BEFORE our gain
+     *          stage ever sees it -- distortion baked in upstream, which our clip
+     *          counter cannot see because it only counts what OUR multiply saturates.
+     *   sumsq  with the sample count gives RMS. RMS close to peak (a low crest factor)
+     *          is the signature of a squared-off, distorted waveform; music and speech
+     *          normally sit far below their peak.
+     *   dc     a persistent non-zero mean is a DC offset, heard as a click at every
+     *          buffer boundary and as general harshness.
+     *   runs   consecutive identical samples. A large count means repeated or stuck
+     *          data -- a buffer being replayed, or the mixer returning stale memory --
+     *          which is heard as buzzing and is invisible to every other counter here. */
+    volatile unsigned health_peak;
+    volatile unsigned long long health_sumsq;
+    volatile long long health_dc;
+    volatile unsigned health_runs;
+    volatile unsigned health_samples;
+
+    /* Real hardware-underrun detection: see the timing block in drain_thread(). A grain
+     * is grain/rate seconds of audio, so a delivery gap longer than that means the
+     * speaker had nothing to play for the difference. */
+    uint64_t          last_submit_us;
+    volatile unsigned health_late_grains;
+    volatile unsigned health_worst_late_us;
 } g_out;
 
+#ifdef DEBUG_SOLOADER
+/* Where a late grain's time goes. readfrommixer runs FMOD's whole mixer on this
+ * thread, so a slow mix is either real mixing work (CPU time close to wall time)
+ * or waiting: a lock held elsewhere, or higher-priority threads on every core.
+ * The sampler looks at this thread while a mix is overdue (cpu_sampler.c). */
+volatile uint32_t mcsm_audio_mix_since;   /* start time | 1 while mixing, else 0 */
+volatile SceUID mcsm_audio_tid;
+static volatile unsigned mix_n, mix_slow, mix_max_us, mix_sum_us, mix_slow_cpu_us, mix_slow_wall_us;
+/* FMOD's file reads (voice and music streams, bank loads) through the engine's
+ * archive layer, timed. A stream holds about a second of audio; a read that
+ * stalls longer than what is buffered is heard as a dropout even though the
+ * output above reports clean. Installed in diagnostics builds only. */
+static volatile unsigned sread_n, sread_bytes, sread_max_us, sread_50ms, sread_200ms;
+typedef int (*sound_read_fn)(void *, void *, unsigned, unsigned *, void *);
+static sound_read_fn native_sound_read;
+static int timed_sound_read(void *handle, void *buffer, unsigned size, unsigned *got, void *user) {
+    const uint64_t t0 = sceKernelGetSystemTimeWide();
+    const int rc = native_sound_read(handle, buffer, size, got, user);
+    const unsigned us = (unsigned)(sceKernelGetSystemTimeWide() - t0);
+    sread_n++; sread_bytes += size;
+    if (us > sread_max_us) sread_max_us = us;
+    if (us > 50000u) sread_50ms++;
+    if (us > 200000u) sread_200ms++;
+    return rc;
+}
+/* SoundFileIO2::Initialize hands FMOD its read callback as pc + literal; the
+ * literal (+0x88) is rewritten to reach the wrapper instead. Cold, runs once. */
+void mcsm_sound_read_timing_patch(so_module *engine) {
+    const uintptr_t init = so_symbol(engine, "_ZN19SoundSystemInternal12SoundFileIO210InitializeEPN4FMOD6SystemE");
+    if (!init || init - engine->text_base != 0x92e474u) return;
+    const uint32_t *w = (const uint32_t *)init;
+    if (w[0x68/4] != 0xe08f3003u || w[0x88/4] != 0x00000274u || w[0x6c/4] != 0xebf023aau) {
+        l_warn("AUDIOREAD: SoundFileIO2::Initialize layout mismatch (%08X %08X %08X); reads not timed",
+               (unsigned)w[0x68/4], (unsigned)w[0x6c/4], (unsigned)w[0x88/4]);
+        return;
+    }
+    const uintptr_t pc = init + 0x68u + 8u;
+    native_sound_read = (sound_read_fn)(pc + 0x274u);
+    const uint32_t lit = (uint32_t)((uintptr_t)timed_sound_read - pc);
+    kuKernelCpuUnrestrictedMemcpy((void *)(init + 0x88u), &lit, 4);
+    kuKernelFlushCaches((void *)(init + 0x88u), 4);
+    l_info("AUDIOREAD: FMOD stream reads timed (native read 0x%X)", (unsigned)(pc + 0x274u - engine->text_base));
+}
+static uint64_t thread_cpu_us(void) {
+    SceKernelThreadInfo info; info.size = sizeof(info);
+    return sceKernelGetThreadInfo(sceKernelGetThreadId(), &info) >= 0 ? *(const uint64_t *)&info.runClocks : 0;
+}
+#endif
+
+/* Approximate read-only snapshot; the mixer never waits for the log writer. */
+void mcsm_audio_perf_snapshot(unsigned values[7]) {
+    values[0]=(unsigned)g_out.rate; values[1]=g_out.grain;
+    values[2]=g_out.health_grains; values[3]=g_out.health_underruns;
+    values[4]=g_out.health_outfail; values[5]=g_out.health_late_grains;
+    values[6]=g_out.health_worst_late_us;
+}
+
+/* ★ THE AUDIO VERDICT, IN ONE LINE. Called periodically from the frame loop.
+ *
+ * Reports DELTAS, not totals: a rate is what distinguishes "it glitched once during a
+ * chapter load" from "it is glitching continuously", and a total buries the second in
+ * the first after a few minutes of play. Reads the volatile counters without a lock --
+ * they are unsigned 32-bit increments on one thread and this is a diagnostic, so a torn
+ * read costs an inaccurate line and nothing else.
+ *
+ * How to read it:
+ *   underruns > 0   the mixer missed its deadline. SCHEDULING. Tracks load/clock/fps;
+ *                   expect a few at scene loads, a steady rate means the sim is
+ *                   starving FMOD.
+ *   clipped   > 0   the gain stage saturated. LEVEL, not load. Only possible with
+ *                   audio_gain > 100 in game.txt; this is the "crunchy" cause and is
+ *                   identical with the overclock on or off.
+ *   outfail   > 0   sceAudioOutOutput rejected a buffer; the port is in a bad state. */
+void mcsm_audio_health_report(void) {
+#ifdef DEBUG_SOLOADER
+    static unsigned last_under = 0, last_clip = 0, last_fail = 0, last_grain = 0;
+
+    const unsigned under = g_out.health_underruns;
+    const unsigned clip  = g_out.health_clipped;
+    const unsigned fail  = g_out.health_outfail;
+    const unsigned grain = g_out.health_grains;
+
+    const unsigned d_under = under - last_under;
+    const unsigned d_clip  = clip  - last_clip;
+    const unsigned d_fail  = fail  - last_fail;
+    const unsigned d_grain = grain - last_grain;
+    last_under = under; last_clip = clip; last_fail = fail; last_grain = grain;
+    {
+        /* Mix time per grain. "slow" = more than half the grain's playing time;
+         * cpu% of those says working (near 100) or waiting (low). */
+        const unsigned n = mix_n, sum = mix_sum_us, mx = mix_max_us, slow = mix_slow,
+                       sw = mix_slow_wall_us, sc = mix_slow_cpu_us;
+        mix_n = 0; mix_sum_us = 0; mix_max_us = 0; mix_slow = 0; mix_slow_wall_us = 0; mix_slow_cpu_us = 0;
+        if (n) l_info("AUDIOMIX: %u mixes avg=%uus max=%uus slow=%u (cpu %u%% of their %ums)",
+                      n, sum / n, mx, slow, sw ? (unsigned)((uint64_t)sc * 100u / sw) : 0u, sw / 1000u);
+        const unsigned rn = sread_n, rkb = sread_bytes >> 10, rmax = sread_max_us, r50 = sread_50ms, r200 = sread_200ms;
+        sread_n = 0; sread_bytes = 0; sread_max_us = 0; sread_50ms = 0; sread_200ms = 0;
+        {
+            extern void mcsm_fmod_usage(int *, float[5]);
+            int playing; float cpu[5]; mcsm_fmod_usage(&playing, cpu);
+            if (playing >= 0) l_info("AUDIOVOICES: %d playing | FMOD cpu dsp=%.1f%% stream=%.1f%% update=%.1f%% total=%.1f%%",
+                                     playing, (double)cpu[0], (double)cpu[1], (double)cpu[3], (double)cpu[4]);
+        }
+        if (rn) l_info("AUDIOREAD: %u stream reads %uKB max=%ums over50ms=%u over200ms=%u",
+                       rn, rkb, rmax / 1000u, r50, r200);
+    }
+
+    if (d_grain == 0u && d_under == 0u && d_fail == 0u) {
+        /* Nothing was played at all since the last report. Worth one line, because
+         * silent-and-idle and silent-because-broken look identical from the couch. */
+        l_warn("AUDIODIAG: no grains delivered since the last report (port=%d started=%d "
+               "thread_exited=%d) — audio is not running", g_out.port, g_out.started,
+               g_out.thread_exited);
+        return;
+    }
+
+    /* --- the waveform itself, reset each window so every line is about THIS window --- */
+    const unsigned           peak    = g_out.health_peak;
+    const unsigned long long sumsq   = g_out.health_sumsq;
+    const long long          dc_sum  = g_out.health_dc;
+    const unsigned           runs    = g_out.health_runs;
+    const unsigned           samples = g_out.health_samples;
+    g_out.health_peak = 0; g_out.health_sumsq = 0; g_out.health_dc = 0;
+    g_out.health_runs = 0; g_out.health_samples = 0;
+
+    unsigned rms = 0, crest_x10 = 0, run_pct = 0;
+    long long dc_avg = 0;
+    if (samples) {
+        unsigned long long mean_sq = sumsq / samples;
+        /* Integer sqrt: this is a diagnostic, and the drain thread has no business
+         * pulling in floating point. */
+        unsigned long long r = 0, bit = 1ull << 30;
+        while (bit > mean_sq) bit >>= 2;
+        while (bit) {
+            if (mean_sq >= r + bit) { mean_sq -= r + bit; r = (r >> 1) + bit; }
+            else r >>= 1;
+            bit >>= 2;
+        }
+        rms = (unsigned)r;
+        if (rms) crest_x10 = (unsigned)((peak * 10u) / rms);
+        dc_avg = dc_sum / (long long)samples;
+        run_pct = (unsigned)((unsigned long long)runs * 100ull / samples);
+    }
+
+    /* A distorted waveform is a WARNING even when every pipeline counter is clean --
+     * that combination is precisely what the first instrumented log produced, and it is
+     * the case this block exists to catch. Full-scale peak with a low crest factor is
+     * clipping that happened before we ever saw the samples. */
+    /* Read-and-reset, so these are per-window like everything else here. No separate
+     * "last" tracking is needed precisely because they are cleared on read. */
+    const unsigned late_grains = g_out.health_late_grains;
+    const unsigned worst_late  = g_out.health_worst_late_us;
+    g_out.health_late_grains = 0;
+    g_out.health_worst_late_us = 0;
+
+    /* ☠ runs% ONLY MEANS ANYTHING ON AUDIBLE SIGNAL. The first version flagged any
+     * window above 40% identical consecutive samples, and the device log immediately
+     * produced runs=96% with rms=48 and peak=730 -- which is not a stuck buffer, it is
+     * QUIET. Near-silence is mostly equal samples by definition, so the check fired on
+     * every quiet moment and turned 8 reports into false alarms. Gate it on the signal
+     * being loud enough for repetition to be meaningful. */
+    const int signal_audible = (rms > 800u);
+    const int signal_suspect = (peak >= 32700u && crest_x10 && crest_x10 < 25u) ||
+                               (dc_avg > 400 || dc_avg < -400) ||
+                               (signal_audible && run_pct > 60u);
+
+    if (d_under == 0u && d_clip == 0u && d_fail == 0u && late_grains == 0u &&
+        !signal_suspect) {
+        l_info("AUDIODIAG: clean — %u grains, no underruns/clipping/output failures, "
+               "none delivered late | signal peak=%u rms=%u crest=%u.%u dc=%lld runs=%u%% "
+               "(rate=%d ch=%d grain=%u slots=%u)",
+               d_grain, peak, rms, crest_x10 / 10u, crest_x10 % 10u, dc_avg, run_pct,
+               g_out.rate, g_out.channels, g_out.grain, g_out.slots);
+        return;
+    }
+
+    l_warn("AUDIODIAG: ★ %u grains | underruns=%u (readfrommixer returned nothing) | "
+           "LATE=%u worst +%uus (delivered after the speaker had already run dry — this "
+           "is the one that is HEARD as crunch on heavy loads, and it is a SCHEDULING "
+           "problem: the mix runs inline on the audio thread, so a starved sim starves "
+           "audio) | clipped=%u | outfail=%u || SIGNAL peak=%u rms=%u crest=%u.%u "
+           "dc=%lld runs=%u%% | rate=%d ch=%d grain=%u slots=%u",
+           d_grain, d_under, late_grains, worst_late, d_clip, d_fail,
+           peak, rms, crest_x10 / 10u, crest_x10 % 10u, dc_avg, run_pct,
+           g_out.rate, g_out.channels, g_out.grain, g_out.slots);
+
+    if (signal_suspect) {
+        l_warn("AUDIODIAG: ☠ THE WAVEFORM ITSELF LOOKS WRONG, and the pipeline above is "
+               "clean — so this was already true when FMOD handed us the samples, "
+               "BEFORE our gain stage. peak=%u (32767 = full scale) crest=%u.%u "
+               "(music/speech normally 4.0+; under 2.5 with a full-scale peak means a "
+               "squared-off, clipped waveform) dc=%lld (a persistent offset clicks at "
+               "every buffer edge) runs=%u%% identical consecutive samples (high = "
+               "repeated or stale buffers, heard as buzzing). Suspect the engine-side "
+               "mix: set `audio_rate = engine` in graphics.txt to stop the loader "
+               "overriding FMOD's software mix rate, and compare.",
+               peak, crest_x10 / 10u, crest_x10 % 10u, dc_avg, run_pct);
+    }
+#endif
+}
+
+/* FMOD owns its hardware port. Android AudioQuit/AudioDeviceClose can close
+ * the independent Java AudioTrack port without invalidating this stream. Only
+ * the drain thread (or init/close after joining it) changes this port. */
+static uint64_t last_port_retry_us;
+static void output_port_close(void) {
+    if (g_out.port >= 0) sceAudioOutReleasePort(g_out.port);
+    g_out.port = -1;
+}
+
+static int output_port_open(int allow_rate_fallback) {
+    int rate = g_out.rate;
+    const SceAudioOutMode mode = g_out.channels == 1 ?
+        SCE_AUDIO_OUT_MODE_MONO : SCE_AUDIO_OUT_MODE_STEREO;
+    int port = sceAudioOutOpenPort(SCE_AUDIO_OUT_PORT_TYPE_BGM, g_out.grain, rate, mode);
+    if (port < 0 && allow_rate_fallback && rate != 48000) {
+        rate = 48000;
+        port = sceAudioOutOpenPort(SCE_AUDIO_OUT_PORT_TYPE_BGM, g_out.grain, rate, mode);
+    }
+    /* MAIN is valid only at 48 kHz; recovery never changes the mix rate. */
+    if (port < 0 && rate == 48000)
+        port = sceAudioOutOpenPort(SCE_AUDIO_OUT_PORT_TYPE_MAIN, g_out.grain, rate, mode);
+    if (port < 0) return port;
+    int volume[2] = {SCE_AUDIO_VOLUME_0DB, SCE_AUDIO_VOLUME_0DB};
+    sceAudioOutSetVolume(port,
+        (SceAudioOutChannelFlag)(SCE_AUDIO_VOLUME_FLAG_L_CH | SCE_AUDIO_VOLUME_FLAG_R_CH), volume);
+    g_out.port = port;
+    g_out.rate = rate;
+    g_out.last_submit_us = 0;
+    return 0;
+}
+
+static void output_port_recover(int rc) {
+    /* Invalid ports cannot recover by resubmitting. Do not reopen on BUSY,
+     * pointer/size errors or a single scheduling failure. */
+    if (g_out.port >= 0 && (unsigned)rc != SCE_AUDIO_OUT_ERROR_NOT_OPENED &&
+        (unsigned)rc != SCE_AUDIO_OUT_ERROR_INVALID_PORT) return;
+    const uint64_t now = sceKernelGetSystemTimeWide();
+    if (last_port_retry_us && now - last_port_retry_us < 1000000ULL) return;
+    last_port_retry_us = now;
+    output_port_close();
+    int open_rc = output_port_open(0);
+    l_warn("FMODOUT: own-port recovery output=0x%08X reopen=0x%08X port=%d rate=%d",
+           (unsigned)rc, (unsigned)open_rc, g_out.port, g_out.rate);
+}
+
 static int drain_thread(SceSize args, void *argp) {
+    mcsm_thread_storage_reset();
+    mcsm_apply_thread_core_mask("audio mixer");
+#ifdef DEBUG_SOLOADER
+    mcsm_audio_tid = sceKernelGetThreadId();
+#endif
     (void)args; (void)argp;
+    int16_t *pending_pcm = NULL;
+    unsigned pending_frames = 0;
+    unsigned pending_generation = 0;
     /* sceAudioOutOutput BLOCKS until the grain has been consumed, so it is the
      * clock. No sleeping, no polling, no guessing -- the hardware sets the pace
      * and play_cursor advances in lockstep with what was actually heard, which
      * is exactly what getposition must report for FMOD to write ahead correctly. */
     while (g_out.running) {
-        /* TEARDOWN RACE (2026-07-29). Previously this snapshotted g_out.state,
-         * passed the NULL check, and THEN called into the mixer. FMOD tears its
-         * output down and rebuilds it whenever audio is reconfigured -- which is
-         * exactly what happens on a load and on entering a menu -- so stop/close
-         * could land in that window and FMOD would free the state while we were
-         * inside readfrommixer holding the old pointer. Checking the pointer and
-         * using it are two separate operations, and nothing made them atomic.
-         *
-         * Take the lock around BOTH. close() takes the same lock before it clears
-         * the state, so a teardown either happens entirely before this iteration
-         * or waits for it to finish -- never in the middle of it. The blocking
-         * sceAudioOutOutput stays OUTSIDE the lock so teardown is never stuck
-         * behind a full buffer of hardware latency. */
-        /* Claim the mixer under the lock, then RELEASE it before calling in.
-         * Holding it across readfrommixer was a lock-order inversion: this thread
-         * held g_out.lock and then took FMOD's internal mixer lock, while FMOD
-         * called out_stop/out_close holding that same internal lock and blocked on
-         * g_out.lock with an infinite timeout. The in_mixer flag preserves the
-         * teardown guarantee without the inversion -- close clears the state under
-         * the lock, then waits for in_mixer to drain. */
-        if (g_out.lock >= 0) sceKernelLockMutex(g_out.lock, 1, NULL);
+        /* Keep the already mixed grain across suspend/output errors. Pulling
+         * another grain after each rejected write silently fast-forwards FMOD
+         * and rotates back into the buffer the hardware may still be reading. */
+        if (mcsm_lifecycle_background()) {
+            g_out.last_submit_us = 0;
+            sceKernelDelayThread(5000);
+            continue; /* running is checked again, so close can still join */
+        }
+        /* Admission and stop share this short lock. No loader lock is held
+         * across native mixing or hardware output. Stop closes admission first,
+         * then waits for the release below before native FMOD destroys anything.
+         * Pending retries must use this same gate, even when no mixing is needed. */
+        sceKernelLockMutex(g_out.lock, 1, NULL);
         FMOD_OUTPUT_STATE_T *st = g_out.state;
-        if (!g_out.started || g_out.port < 0 || !g_out.ring || !st) {
-            if (g_out.lock >= 0) sceKernelUnlockMutex(g_out.lock, 1);
+        if (!g_out.started || !g_out.running || !g_out.ring || !st) {
+            sceKernelUnlockMutex(g_out.lock, 1);
+            g_out.last_submit_us = 0;
             sceKernelDelayThread(5000);
             continue;
         }
-        g_out.in_mixer = 1;
-        if (g_out.lock >= 0) sceKernelUnlockMutex(g_out.lock, 1);
+        if (pending_generation != g_out.generation) pending_pcm = NULL;
+        pending_generation = g_out.generation;
+        atomic_store_explicit(&g_out.in_callback, 1, memory_order_relaxed);
+        sceKernelUnlockMutex(g_out.lock, 1);
+        if (pending_pcm) goto submit_pending;
+        if (g_out.port < 0) {
+            output_port_recover((int)SCE_AUDIO_OUT_ERROR_NOT_OPENED);
+            if (g_out.port < 0) {
+                atomic_store_explicit(&g_out.in_callback, 0, memory_order_release);
+                sceKernelDelayThread(5000);
+                continue;
+            }
+        }
         /* CALLBACK-BASED OUTPUT (2026-07-29). polling=1 was wrong for this build:
          * device counters showed getposition/lock/unlock called ZERO times while
          * our drain thread happily pushed 264 empty buffers. FMOD never started a
@@ -190,7 +514,24 @@ static int drain_thread(SceSize args, void *argp) {
         g_out.slot = (g_out.slot + 1u) % nslots;
         int pulled = 0;
         if (st->readfrommixer) {
+#ifdef DEBUG_SOLOADER
+            const uint64_t mix_t0 = sceKernelGetSystemTimeWide(), mix_c0 = thread_cpu_us();
+            mcsm_audio_mix_since = (uint32_t)mix_t0 | 1u;
+#endif
             int rrc = st->readfrommixer(st, src, chunk);
+#ifdef DEBUG_SOLOADER
+            {
+                mcsm_audio_mix_since = 0;
+                const unsigned wall = (unsigned)(sceKernelGetSystemTimeWide() - mix_t0);
+                const unsigned budget = g_out.rate > 0 ? (unsigned)((uint64_t)chunk * 1000000u / (unsigned)g_out.rate) : 42666u;
+                mix_n++; mix_sum_us += wall;
+                if (wall > mix_max_us) mix_max_us = wall;
+                if (wall > budget / 2u) {
+                    mix_slow++; mix_slow_wall_us += wall;
+                    mix_slow_cpu_us += (unsigned)(thread_cpu_us() - mix_c0);
+                }
+            }
+#endif
             if (rrc == FMOD_OK_T) {
 #ifdef DEBUG_SOLOADER
                 g_out.n_read++;
@@ -203,13 +544,13 @@ static int drain_thread(SceSize args, void *argp) {
 #endif
             }
         }
-        /* Clearing in_mixer is what makes close()'s drain wait mean anything. A
-         * previous edit left a second sceKernelUnlockMutex here instead -- an
-         * unlock of a mutex this thread had already released at the top, issued
-         * ~47x/second, and the flag was consequently never cleared, so the drain
-         * wait always burned its full 400ms and proved nothing. */
-        g_out.in_mixer = 0;
-        if (!pulled) { sceKernelDelayThread(2000); continue; }
+        if (!pulled) {
+            g_out.health_underruns++;
+            /* Use the grain already reserved above. Advancing again on mixer
+             * failure could overwrite the hardware's current grain with two slots. */
+            memset(src, 0, (size_t)chunk * (unsigned)g_out.channels * sizeof(int16_t));
+        }
+
 #ifdef DEBUG_SOLOADER
         /* Is the mixer actually giving us signal, or are we faithfully playing
          * silence? Diagnostic sampling is not part of the production mix path. */
@@ -232,58 +573,172 @@ static int drain_thread(SceSize args, void *argp) {
              * belt-and-braces because the failure mode is loud enough to hurt. */
             const int g = pulled ? audio_gain_q8() : 256;
             if (g != 256) {
+                /* COUNT THE SATURATIONS. Gain above unity on an already-full-scale mix
+                 * flat-tops peaks, which is heard as crunch, and nothing used to say so
+                 * -- the clamp did its job silently. Comparing before and after is one
+                 * extra register compare on a loop that already touches every sample,
+                 * and only runs at all when the player has raised the gain. */
                 const unsigned n = chunk * (unsigned)g_out.channels;
-                for (unsigned i = 0; i < n; i++) src[i] = audio_apply_gain_i16(src[i], g);
+#ifdef DEBUG_SOLOADER
+                unsigned clipped = 0;
+                for (unsigned i = 0; i < n; i++) {
+                    const int16_t in = src[i];
+                    const int16_t out = audio_apply_gain_i16(in, g);
+                    if (((int32_t)in * g) >> 8 != (int32_t)out) clipped++;
+                    src[i] = out;
+                }
+                g_out.health_clipped += clipped;
+#else
+                audio_gain_block(src, src, n, g);
+#endif
             }
         }
-        int rc = sceAudioOutOutput(g_out.port, (void *)src);
+        /* ★ MEASURE THE WAVEFORM WE ARE ABOUT TO PLAY. Sampled, not exhaustive: every
+         * 8th frame is plenty to characterise peak/RMS/DC over a 10s window, and keeps
+         * this to a few hundred cheap integer ops per grain on a loop that runs ~43
+         * times a second. Done AFTER the gain stage so it describes exactly what the
+         * hardware receives. */
+#ifdef DEBUG_SOLOADER
+        {
+            const unsigned n = chunk * (unsigned)g_out.channels;
+            unsigned peak = g_out.health_peak;
+            unsigned long long sumsq = 0;
+            long long dc = 0;
+            unsigned runs = 0;
+            unsigned counted = 0;
+            int16_t prev = 0;
+            for (unsigned i = 0; i < n; i += 8u) {
+                const int32_t v = src[i];
+                const uint32_t a = (uint32_t)(v < 0 ? -v : v);
+                if (a > peak) peak = a;
+                sumsq += (unsigned long long)((int64_t)v * v);
+                dc += v;
+                if (counted && src[i] == prev) runs++;
+                prev = src[i];
+                counted++;
+            }
+            g_out.health_peak    = peak;
+            g_out.health_sumsq  += sumsq;
+            g_out.health_dc     += dc;
+            g_out.health_runs   += runs;
+            g_out.health_samples += counted;
+        }
+
+#endif /* waveform inspection remains debug-only */
+        /* ★★★ 2026-08-19 — DETECT A REAL HARDWARE UNDERRUN, WHICH health_underruns
+         * CANNOT SEE.
+         *
+         * `health_underruns` counts one thing: readfrommixer failing to hand us data.
+         * That is NOT the same as the speaker running dry, and the device log proved the
+         * gap -- 128 reports with underruns=0 while the player still heard crunching on
+         * heavy loads. The reason is that readfrommixer runs FMOD's whole mixer INLINE on
+         * this thread, so when the sim starves us the mix still succeeds, just LATE, and
+         * the hardware has already run out of queued audio by the time we deliver.
+         * Nothing downstream of that is observable from a return code.
+         *
+         * It IS observable from a clock. A grain is exactly grain/rate seconds of audio,
+         * so back-to-back deliveries must average that. If the wall-clock gap between one
+         * delivery and the next exceeds it, the port had nothing to play for the
+         * difference -- that silence is the crunch. Measured on the submit side, before
+         * the blocking call, so it captures the time WE spent rather than the time the
+         * hardware made us wait. */
+        pending_pcm = src;
+        pending_frames = chunk;
+submit_pending:
+        if (mcsm_lifecycle_background() || !g_out.running || !g_out.started) {
+            atomic_store_explicit(&g_out.in_callback, 0, memory_order_release);
+            continue;
+        }
+        if (g_out.port < 0) {
+            output_port_recover((int)SCE_AUDIO_OUT_ERROR_NOT_OPENED);
+            if (g_out.port < 0) {
+                atomic_store_explicit(&g_out.in_callback, 0, memory_order_release);
+                sceKernelDelayThread(10000);
+                continue;
+            }
+        }
+        {
+            const uint64_t now_us = sceKernelGetSystemTimeWide();
+            if (g_out.last_submit_us && g_out.rate > 0) {
+                const uint64_t budget_us =
+                    ((uint64_t)pending_frames * 1000000ull) / (uint64_t)g_out.rate;
+                const uint64_t gap = now_us - g_out.last_submit_us;
+                /* 1.5x the grain duration: generous enough that ordinary scheduling
+                 * jitter never counts, tight enough that a genuine dropout always does. */
+                if (budget_us && gap > budget_us + (budget_us / 2ull)) {
+                    g_out.health_late_grains++;
+                    const unsigned overshoot = (unsigned)(gap - budget_us);
+                    if (overshoot > g_out.health_worst_late_us) {
+                        g_out.health_worst_late_us = overshoot;
+                    }
+                }
+            }
+            g_out.last_submit_us = now_us;
+        }
+
+        int rc = sceAudioOutOutput(g_out.port, pending_pcm);
 #ifdef DEBUG_SOLOADER
         g_out.last_out_rc = rc;
         if (rc < 0) g_out.n_outfail++;
 #endif
-        if (rc < 0) { sceKernelDelayThread(2000); continue; }
+        if (rc < 0) {
+            g_out.health_outfail++;
+            output_port_recover(rc);
+            /* Failed output does not provide hardware pacing. Retry this exact
+             * PCM after one grain, without more mixing, gain or slot rotation. */
+            g_out.last_submit_us = 0;
+            unsigned retry_us = g_out.rate > 0 ?
+                (unsigned)((uint64_t)pending_frames * 1000000u / (unsigned)g_out.rate) : 10000u;
+            atomic_store_explicit(&g_out.in_callback, 0, memory_order_release);
+            sceKernelDelayThread(retry_us < 5000u ? 5000u : retry_us);
+            continue;
+        }
 #ifdef DEBUG_SOLOADER
         g_out.n_out++;
 #endif
-        g_out.play_cursor += chunk;
+        g_out.health_grains++;
+        g_out.play_cursor += pending_frames;
+        pending_pcm = NULL;
+        atomic_store_explicit(&g_out.in_callback, 0, memory_order_release);
     }
     g_out.thread_exited = 1;
     return 0;
 }
 
-/* Stop the drain thread and make its state unreachable. Shared by out_close() and
- * out_init()'s double-init guard so there is exactly ONE teardown sequence and the
- * bounds below cannot drift apart again.
+/* FMOD 1.06.08 calls stop at 0x36d8c BEFORE destroying its mixer resources;
+ * close is later. The other stop site at 0x44ab4 also precedes destruction.
+ * Both ignore callback errors. A timed-out reader cannot be made safe by
+ * retaining our ring/UID: native FMOD still owns and frees its graph and state.
  *
- * Every wait here is bounded on purpose. FMOD calls out_close/out_init from its own
- * thread while holding its internal mixer lock, and the drain thread may be inside
- * readfrommixer waiting for that same lock -- so an untimed join is a guaranteed
- * deadlock, not a theoretical one. A stranded thread is recoverable; a hung game is
- * not, so a wait that expires is reported and leaked rather than waited out. */
-static void drain_thread_stop(void) {
-    /* Clearing these under the lock guarantees no readfrommixer is in flight and
-     * none can start: any iteration already inside holds the lock and finishes
-     * first. Without this, FMOD could free the state we were mid-call on. */
+ * The native output callback contract requires stopping the stream here. The
+ * inspected paths release their mixer/command locks before calling stop;
+ * SystemLockScope is a separate API mutex (+0x1552c), not mixer locks 0/2/3.
+ * Never hold g_out.lock while waiting. Do not add calls to native FMOD here.
+ * An abnormal stuck native callback remains a hang to diagnose, not permission
+ * to return into destruction with a live reader. Log once without busy-spinning. */
+static void output_quiesce(int closing) {
     if (g_out.lock >= 0) sceKernelLockMutex(g_out.lock, 1, NULL);
     g_out.started = 0;
-    g_out.running = 0;
-    g_out.state   = NULL;
-    if (g_out.lock >= 0) sceKernelUnlockMutex(g_out.lock, 1);
-
-    /* State is now unreachable to NEW iterations; drain any call already inside.
-     * readfrommixer runs FMOD's entire mixer inline -- DSP graph traversal,
-     * resampling, codec decode -- so on a scene load with the ARM at its floor a
-     * single call can run for a long time, and FMOD frees the state as soon as we
-     * return. 2s makes this a real barrier; exceeding it is reported, because at
-     * that point we are knowingly returning while a reader is live. */
-    {
-        int waited = 0;
-        for (; waited < 1000 && g_out.in_mixer; waited++) sceKernelDelayThread(2000);
-        if (g_out.in_mixer) {
-            l_error("FMODOUT: readfrommixer STILL in flight after %dms — FMOD is about "
-                    "to free state we are inside; expect a fault if this recurs", waited * 2);
-        }
+    ++g_out.generation;
+    if (closing) {
+        g_out.running = 0;
+        g_out.state = NULL;
     }
+    if (g_out.lock >= 0) sceKernelUnlockMutex(g_out.lock, 1);
+    unsigned waited = 0;
+    while (atomic_load_explicit(&g_out.in_callback, memory_order_acquire)) {
+        sceKernelDelayThread(2000);
+        if (++waited == 1000u)
+            l_error("FMODOUT: stop waiting for an admitted audio callback; "
+                    "native resources must remain alive until it returns");
+    }
+}
+
+/* Once admission is closed and the callback released, a bounded OS join is
+ * safe: a late thread can only leave a sleep/return, never re-enter native FMOD.
+ * Keep the UID/port/ring on failure, and refuse init until the actual join. */
+static int drain_thread_stop(void) {
+    output_quiesce(1);
 
     if (g_out.thread >= 0) {
         /* The thread can be inside a blocking sceAudioOutOutput of up to one grain,
@@ -292,12 +747,21 @@ static void drain_thread_stop(void) {
         SceUInt to = 3000000;
         if (sceKernelWaitThreadEnd(g_out.thread, NULL, &to) >= 0) {
             sceKernelDeleteThread(g_out.thread);
+            g_out.thread = -1;
+            g_out.teardown_failed = 0;
         } else {
-            l_error("FMODOUT: drain thread would not join — leaking uid 0x%08X rather than hanging",
+            /* Keep the UID and latch the failure. Clearing thread=-1 here allowed the
+             * next init to set running=1 and start a second drain while this old one
+             * could still wake and re-enter the new mixer state. Refuse re-init until
+             * the real thread has joined. */
+            g_out.teardown_failed = 1;
+            l_error("FMODOUT: drain thread would not join — retaining uid 0x%08X and "
+                    "blocking re-init rather than risking two mixer threads",
                     (unsigned)g_out.thread);
+            return 0;
         }
-        g_out.thread = -1;
     }
+    return 1;
 }
 
 static FMOD_RESULT_T out_getnumdrivers(FMOD_OUTPUT_STATE_T *s, int *n) { (void)s; if (n) *n = 1; return FMOD_OK_T; }
@@ -318,20 +782,23 @@ static FMOD_RESULT_T out_init(FMOD_OUTPUT_STATE_T *s, int driver, unsigned int f
     (void)driver; (void)flags; (void)extra;
 
     if (g_out.lock < 0) g_out.lock = sceKernelCreateMutex("mcsm_fmod_out", 0, 0, NULL);
-
-    /* DOUBLE-INIT GUARD. FMOD may init again without an intervening close. The
-     * old code would then start a SECOND drain thread while the first was live:
-     * two threads pulling the same mixer into the same ring and pushing the same
-     * audio port. Tear any existing one down first -- through the SAME bounded
-     * teardown close() uses. This path used to do its own thing and ended in
-     * sceKernelWaitThreadEnd(..., NULL) -- an INFINITE join, the exact deadlock
-     * close() was rewritten to avoid: FMOD calls us holding its mixer lock while
-     * the drain thread is inside readfrommixer waiting for that same lock. */
-    if (g_out.thread >= 0) {
-        l_warn("FMODOUT: init with a live drain thread — tearing the old one down first");
-        drain_thread_stop();
+    if (g_out.lock < 0) {
+        l_error("FMODOUT: mixer teardown mutex creation failed uid=0x%08X — refusing "
+                "an output that cannot be synchronized", (unsigned)g_out.lock);
+        return FMOD_ERR_INTERNAL_T;
     }
 
+    /* Reconfiguration must join the old drain before reusing its ring/port.
+     * This also covers an init retry without an intervening successful close. */
+    if (g_out.thread >= 0) {
+        l_warn("FMODOUT: init with a live drain thread — tearing the old one down first");
+        if (!drain_thread_stop()) {
+            l_error("FMODOUT: old drain thread is still live — refusing double-init");
+            return FMOD_ERR_INTERNAL_T;
+        }
+    }
+
+    output_port_close();
     int rate = (outputrate && *outputrate > 0) ? *outputrate : 48000;
     int chans = 2;
 
@@ -343,12 +810,9 @@ static FMOD_RESULT_T out_init(FMOD_OUTPUT_STATE_T *s, int driver, unsigned int f
     if (grain > 8192u) grain = 8192u;
     if (nbuf  < 2u)    nbuf  = 2u;
 
-    extern int audio_open_port(int sample_rate, int channels, int desired_frames);
-    int actual_grain = audio_open_port(rate, chans, (int)grain);
-    if (actual_grain > 0) grain = (unsigned)actual_grain;
-
-    extern int mcsm_audio_port_id(void);
-    g_out.port     = mcsm_audio_port_id();
+    /* sceAudioOut requires a multiple of 64 frames. */
+    grain = (grain + 63u) & ~63u;
+    g_out.port = -1;
     g_out.grain    = grain;
     g_out.channels = chans;
     g_out.rate     = rate;
@@ -383,26 +847,24 @@ static FMOD_RESULT_T out_init(FMOD_OUTPUT_STATE_T *s, int driver, unsigned int f
      * what we actually own. It was published above before the allocation, so a
      * failed realloc previously left a large grain against a small ring -- FMOD
      * writing grain frames into a buffer sized for fewer. Clamp it here. */
-    if (g_out.grain > g_out.frames) {
-        l_warn("FMODOUT: grain %u > ring %u after failed grow — clamping", g_out.grain, g_out.frames);
-        g_out.grain = g_out.frames;
-    }
-    /* How many whole grains the allocation actually holds. The drain loop rotates
-     * through these so the mixer never writes into the grain sceAudioOut is still
-     * streaming; two is the minimum that guarantees it, and FMOD normally asks for
-     * four. Recomputed here rather than trusted from nbuf, because a failed realloc
-     * above can leave us with fewer frames than were requested. */
-    g_out.slots = (g_out.grain > 0u) ? (g_out.frames / g_out.grain) : 1u;
+    /* Hardware and mixer must agree on the grain, and hardware may retain
+     * the previous grain after Output returns. Never degrade to one slot or
+     * change the grain behind the port when memory is tight. */
+    g_out.slots = g_out.grain ? g_out.frames / g_out.grain : 0;
     if (g_out.slots < 2u) {
-        l_warn("FMODOUT: ring holds only %u grain(s) — audio will single-buffer and "
-               "may tear under mixer load", g_out.slots);
-        g_out.slots = 1u;
+        g_out.state = NULL;
+        l_error("FMODOUT: retained ring cannot hold two hardware grains");
+        return FMOD_ERR_INTERNAL_T;
     }
     g_out.slot = 0u;
     memset(g_out.ring, 0, (size_t)g_out.frames * chans * sizeof(int16_t));
     g_out.play_cursor = 0;
+    g_out.last_submit_us = 0;
 
-    if (!g_out.ring || g_out.port < 0) {
+    last_port_retry_us = 0;
+    int port_rc = output_port_open(1);
+    rate = g_out.rate;
+    if (!g_out.ring || port_rc < 0) {
         l_error("FMODOUT: init FAILED ring=%p port=%d", (void *)g_out.ring, g_out.port);
         return FMOD_ERR_INTERNAL_T;
     }
@@ -450,6 +912,7 @@ static FMOD_RESULT_T out_init(FMOD_OUTPUT_STATE_T *s, int driver, unsigned int f
         if (g_out.thread >= 0) { sceKernelDeleteThread(g_out.thread); g_out.thread = -1; }
         g_out.running = 0;
         g_out.state = NULL;
+        output_port_close();
         return FMOD_ERR_INTERNAL_T;
     }
 
@@ -458,13 +921,19 @@ static FMOD_RESULT_T out_init(FMOD_OUTPUT_STATE_T *s, int driver, unsigned int f
     return FMOD_OK_T;
 }
 
-static FMOD_RESULT_T out_start(FMOD_OUTPUT_STATE_T *s) { (void)s; g_out.started = 1; l_info("FMODOUT: start"); return FMOD_OK_T; }
+static FMOD_RESULT_T out_start(FMOD_OUTPUT_STATE_T *s) {
+    if (g_out.lock < 0) return FMOD_ERR_INTERNAL_T;
+    sceKernelLockMutex(g_out.lock, 1, NULL);
+    int ready = g_out.state == s && g_out.running && g_out.thread >= 0;
+    if (ready) g_out.started = 1;
+    sceKernelUnlockMutex(g_out.lock, 1);
+    if (!ready) return FMOD_ERR_INTERNAL_T;
+    l_info("FMODOUT: start");
+    return FMOD_OK_T;
+}
 static FMOD_RESULT_T out_stop (FMOD_OUTPUT_STATE_T *s) {
     (void)s;
-    /* Under the lock, so this cannot land mid-mixer-call. */
-    if (g_out.lock >= 0) sceKernelLockMutex(g_out.lock, 1, NULL);
-    g_out.started = 0;
-    if (g_out.lock >= 0) sceKernelUnlockMutex(g_out.lock, 1);
+    output_quiesce(0);
     l_info("FMODOUT: stop");
     return FMOD_OK_T;
 }
@@ -475,11 +944,12 @@ static FMOD_RESULT_T out_close(FMOD_OUTPUT_STATE_T *s) {
     (void)s;
     l_info("FMODOUT: close ENTER (read=%u out=%u) — stopping drain thread",
            g_out.n_read, g_out.n_out);
-    drain_thread_stop();
+    const int stopped = drain_thread_stop();
+    if (stopped) output_port_close();
     /* Deliberately NOT freeing g_out.ring: it is reused by the next init. See the
      * note there -- freeing it here is what crashed the game after menu load. */
-    l_info("FMODOUT: close DONE (buffer retained for reuse)");
-    return FMOD_OK_T;
+    l_info("FMODOUT: close DONE (buffer retained for reuse, stopped=%d)", stopped);
+    return stopped ? FMOD_OK_T : FMOD_ERR_INTERNAL_T;
 }
 
 /* The hardware play cursor, in frames, wrapped to the ring. FMOD subtracts this

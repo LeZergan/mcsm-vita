@@ -1,0 +1,51 @@
+Minecraft Story Mode 2.0 | r361 language fallback and review of r353-r360 | 2026-12-26
+
+WHAT WAS REVIEWED
+r353 to r360 (written by Codex) read in full against the r352 source: save
+pages, save recovery, setup, mods, settings, language. Saves, recovery and
+setup are sound. r360 was not finished: never packaged, no audit. Its good
+parts are in r361. Four faults were found and fixed.
+
+FIXED
+1. In-game language (r360 fault). r360 turned a language the game does not have
+   into English, but did not know the engine's own names "Simple Chinese" and
+   "Traditional Chinese", so a request with one of them gave a Chinese player
+   English. Codes such as "zh_CN" and "pt_BR" were passed on unchanged and the
+   engine, which looks for a resource set of exactly that name, used English too.
+   Now: a known language always reaches the engine under the name its files have;
+   any other name becomes English; the saved choice is not changed by either.
+   Shown on the r360 build: "Simple Chinese" -> "English", "pt_BR" -> "pt_BR".
+2. Clock set back (r356 fault). The runtime pack counted as unverified while its
+   receipt was older than itself. After an empty battery resets the clock, every
+   start read the whole pack again, and a pack that differed asked for the APK.
+   Now only a receipt from the same moment as the pack asks for the extra check
+   (the case r356 was made for; it is still caught).
+3. The setting said it changes "spoken dialogue". The game has one voice file per
+   episode, in English. It now says menus and subtitles change and voices do not.
+4. With a Vita language the game lacks, General said "Same as the Vita: English".
+   It now says the game does not have the Vita's language and uses English.
+
+BETTER
+- The drawn loading and error pages are translated in Russian and Chinese too
+  (the font has had the letters since r358; the pages still used English).
+- The drawn error page breaks lines at spaces, not inside a word.
+
+LEFT ALONE ON PURPOSE
+- Saving settings closes the game: the user's decision of 2026-11-01.
+- Nothing in rendering, frame pacing, sound, controls or save writing changed.
+
+TESTS
+New cases: engine names and locale codes on the ARM build, all 20 Vita language
+IDs for "missing", a clock set back by a day (fails with the r356 line), 15 new
+reference pictures (looked at one by one or on sheets), line breaking, and every
+loading step fits its panel in all 7 languages.
+Only eboot.bin differs from r359 among the 27 files; MCSM00001, version 02.00.
+
+NOT CHECKED
+Nothing here has run on a Vita. How the game looks in each language, and a
+language request from the game in real play, still need a console.
+
+RESULT
+- 212/212 on both builds, 0 warnings, package check passes.
+- releases/local-2.0/MCSM-2.0.vpk sha256 8592dfc45f90b0c6d7a291a0fa9654c0c00b02ba775a1e3ad3c5a68532cc8b1c
+- r359 kept in releases/local-2.0-r359. Tester kit not changed: still r325.

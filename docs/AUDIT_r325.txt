@@ -1,0 +1,37 @@
+r325 (2026-12-20) - chapter loading read through for a new tester kit
+PC only. Nothing from r321-r325 has run on a Vita.
+
+HOW AN EPISODE STARTS
+setup (game_data.c) indexes the files -> the engine runs every _resdesc_50_*.lua it
+finds in assets/ -> DLCStatus.lua sets Installed = ResourceSetExists("Minecraft10N")
+-> Menu_EpisodeSelect -> SubProject_Switch -> ResetGame with that set.
+
+CHECKED
+- The 211 descriptors in chapters-original: every archive they name exists.
+- Real files of episodes 1-8 through the real setup code: 144 base files and 168
+  chapter archives found and readable (offline_full_setup_revision.py).
+
+FIXED
+- Installed came from the descriptor script alone. With the script there and the
+  archives missing, the menu offered the episode: Restart deleted its saves
+  (SaveLoad_RestartEpisode runs first), then SubProject_Switch returned and the
+  screen stayed empty. Cases: only scripts arrived; a descriptor this loader had
+  made itself, left in assets/ after the episode was deleted.
+  patch.c hook_lua_resource_set_exists now answers no unless mcsm_episode_shown().
+- chapterN=off did not hide an installed episode (same cause). chapterN=on / all
+  showed an episode without files; "on" now means the same as auto.
+- Setup names the missing files of an episode of which only the scripts arrived.
+- The two writers of fallback descriptors are one, saved atomically; a cut-short
+  one is written again.
+
+TESTS
+- arm_episode_menu_revision.py (new): the linked hooks, 135 answers. Fails on r324.
+- offline_full_setup_revision.py: only the scripts arrived.
+
+RESULT
+- 144/144 on both builds, 0 warnings, package check passes.
+- releases/local-2.0/MCSM-2.0.vpk sha256 c83e8a512ed079cfe9cb1886abdc96c7895c1e41a16b76f81d245f61350d2724
+- Tester kit: "tester kit USE THIS SHIT" and releases/MCSM-2.0-r325-tester-kit.zip.
+  Final form, same day: VPK, mcsm/ (APK, both OBBs), README. No plugins (user). The 1.10 kit is in backups/legacy-tester-kit-1.10.
+- Not in it: the two loading-pause ideas from the engine source (4 ms load poll,
+  AddCallbackBase index). Not built, not measured.

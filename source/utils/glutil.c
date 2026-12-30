@@ -1,3 +1,5 @@
+#include "utils/cpu_sampler.h"
+#include "utils/perf_trace.h"
 /*
  * Copyright (C) 2021      Andy Nguyen
  * Copyright (C) 2021      Rinnegatamante
@@ -8,14 +10,30 @@
  */
 
 #include "utils/glutil.h"
+#include "utils/health.h"
+#include "utils/program_cache.h"
+#include "utils/byte_equal.h"
+#include "utils/uniform_pack.h"
+#include "utils/gxm_state.h"
+#include "utils/gpu_completion.h"
+#include "utils/gpu_memory.h"
+#include "utils/buffer_guard.h"
+#include "utils/texture_mips.h"
+#include "utils/texture_pressure.h"
+#include "utils/texture_guard.h"
+#include "utils/texture_update.h"
+#include "utils/lifecycle.h"
 
 #include "reimpl/egl.h"
 #include "utils/utils.h"
 #include "utils/config.h"
+#include "utils/display_layout.h"
 #include "utils/dialog.h"
 #include "utils/logger.h"
 #include "utils/launch_state.h"
 #include "java_runtime.h"
+#include "utils/setup_screen.h"
+#include "utils/boot_settings.h"
 #ifdef USE_PVR_PSP2
 #include <GLES2/gl2ext.h>
 #ifndef GL_DEPTH24_STENCIL8
@@ -26,18 +44,20 @@
 #include <stdio.h>
 #include <malloc.h>
 #include <stdint.h>
+#include <arm_neon.h>
 #include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
+#include "compressed_upload.h"
 #include <psp2/kernel/sysmem.h>
 #include <psp2/kernel/threadmgr.h>
 #include <psp2/kernel/processmgr.h>   /* sceKernelPowerTick — keep the Vita awake while the game runs */
 #include <psp2/io/stat.h>
 #include <psp2/io/fcntl.h>
+#include "utils/crowd_perf.h"
 #include <psp2/display.h>            /* sceDisplayWaitVblankStartMulti — exact frame pacing */
 
 // Helpers for our handling of shaders
-GLboolean skip_next_compile = GL_FALSE;
 char next_shader_fname[256];
 void load_shader(GLuint shader, const char * string, size_t length);
 
@@ -100,7 +120,82 @@ static const char k_glsl_version[] = "OpenGL ES GLSL ES 1.00";
 static int g_gl_identity_logged = 0;
 static int g_gl_real_identity_logged = 0;
 static int g_gl_extensions_logged = 0;
-static char g_sync_sentinel = 0;
+/* GL-owner-only. Handles never alias a deleted object. Notification tokens
+ * refer to submitted scenes, not CPU draw submission or display cadence. */
+typedef struct {
+    uint32_t name,token,epoch,complete;
+    volatile uint32_t *notification;
+} McsmSync;
+static McsmSync g_sync_objects[64];
+static uint32_t g_sync_serial;
+static void sync_error(GLenum error);
+#ifndef USE_PVR_PSP2
+extern GLenum mcsm_framebuffer_texture_changed(GLuint);
+extern int mcsm_framebuffer_draw_valid(void);
+extern void mcsm_framebuffer_texture_deleted(GLuint);
+#endif
+#ifndef USE_PVR_PSP2
+extern SceGxmContext *gxm_context;
+extern SceGxmNotification query_fence;
+extern unsigned char needs_end_scene,needs_scene_reset;
+extern void __real_glFinish(void);
+/* The pinned sceneReset/vglSwapBuffers state machine was recovered in full.
+ * End the current scene and let its NEXT ordinary sceneReset open a fresh one.
+ * Keep render targets, queries, native pools and their four-frame retirement. */
+static int mcsm_gl_submit_scene(void) {
+    if (!gxm_context) return 0;
+    if (!needs_end_scene) return 1;
+    ++query_fence.value;
+    if (sceGxmEndScene(gxm_context,NULL,&query_fence)<0) { --query_fence.value; return 0; }
+    needs_end_scene=0;needs_scene_reset=1;
+    return 1;
+}
+/* Ending a scene in the middle of a frame restarts rendering on the same
+ * surfaces, so do it only for a caller that has to see the GPU finish. A fence
+ * made while a scene is open belongs to that scene: query_fence advances by
+ * exactly one at its EndScene, whoever performs it. */
+static int sync_unsubmitted(const McsmSync *sync) {
+    return !sync->complete && sync->notification && needs_end_scene &&
+           sync->token-query_fence.value-1u<0x7fffffffu;
+}
+void __wrap_glFinish(void) {
+    /* Real glFinish must include commands in the currently open scene. The
+     * pinned implementation only called sceGxmFinish, without submitting it. */
+    if (!mcsm_gl_submit_scene()) sync_error(GL_INVALID_OPERATION);
+    __real_glFinish();
+}
+#endif
+static void sync_error(GLenum error) {
+#ifndef USE_PVR_PSP2
+    extern GLenum vgl_error;
+    if (vgl_error==GL_NO_ERROR) vgl_error=error;
+#else
+    (void)error;
+#endif
+}
+static int sync_slot(GLsync sync) {
+    const uint32_t token=(uint32_t)(uintptr_t)sync;
+    if (!token) return -1;
+    for (unsigned i=0;i<64;++i) if (g_sync_objects[i].name==token) return (int)i;
+    return -1;
+}
+static int sync_complete(McsmSync *sync) {
+    if (sync->complete) return 1;
+#ifndef USE_PVR_PSP2
+    if (sync->epoch!=mcsm_gpu_notification_epoch()) {
+        /* Native query reset invalidated the old notification token. Every
+         * fence scene was already submitted: finish that context once. */
+        glFinish_soloader();sync->complete=1;return 1;
+    }
+#endif
+    if (sync->notification && *sync->notification-sync->token<0x80000000u) {
+#ifndef USE_PVR_PSP2
+        __asm__ volatile("dmb sy" ::: "memory");
+#endif
+        sync->complete=1;return 1;
+    }
+    return 0;
+}
 static char g_gl_extensions_spoof[4096];
 
 enum {
@@ -119,43 +214,47 @@ enum {
 
 typedef struct shader_diag_entry {
     GLuint shader;
+    GLboolean skip_compile;
 #ifdef DEBUG_SOLOADER
     uint32_t flags;
     char stage[8];
     char sha1[48];
     char source_path[256];
     char preview[224];
+    uint32_t src_hash;
 #endif
     char *owned_source;
     size_t owned_source_len;
 } shader_diag_entry;
 
-/* RAISED 512->2048 (2026-07-17): the progcache key hashes each attached shader's
- * owned_source held here; if this table evicts a live shader (shader_id % CAP
- * collision) before glLinkProgram, its source is freed and the key can't be
- * computed -> that program becomes permanently UNCACHEABLE (recompiles every
- * session). A full-game playthrough compiles ~1001 unique shaders, so 512 was far
- * too small. 2048 covers the whole shader population with no eviction. */
+/* One entry per pinned native shader slot. Deleted-but-attached shaders keep
+ * their keys until native allocation actually reuses the name. */
 #define SHADER_DIAG_CAP 2048
 static shader_diag_entry g_shader_diag[SHADER_DIAG_CAP];
 
-#define PROGRAM_CACHE_CAP 32
+#define PROGRAM_CACHE_CAP 192
 #define PROGRAM_UNIFORM_CAP 192
 #define PROGRAM_UNIFORM_NAME_CAP 64
+#define REGISTER_INDEX_BITS 13u
+#define REGISTER_INDEX_MASK ((1u << REGISTER_INDEX_BITS) - 1u)
 
-typedef struct program_uniform_entry {
-    GLint location;
-    char name[PROGRAM_UNIFORM_NAME_CAP];
-} program_uniform_entry;
+typedef struct program_uniform_table {
+    struct { unsigned key; GLint location; } entries[PROGRAM_UNIFORM_CAP];
+    uint8_t by_key[256]; /* one-based entry numbers, at most 75% full */
+} program_uniform_table;
 
 typedef struct program_uniform_cache {
     GLuint program;
     int valid;
     int uniform_count;
-    program_uniform_entry uniforms[PROGRAM_UNIFORM_CAP];
+    unsigned stamp;
+    program_uniform_table *table;
 } program_uniform_cache;
 
+static program_uniform_table g_program_tables[PROGRAM_CACHE_CAP];
+
 static program_uniform_cache g_program_uniform_cache[PROGRAM_CACHE_CAP];
+static unsigned g_program_cache_clock = 0;
 static GLuint g_uniform_current_program = 0;
 
 #ifndef MCSM_FAST_FINAL_RUNTIME
@@ -229,12 +328,13 @@ static GLuint g_uniform_current_program = 0;
 #endif
 
 static int has_extension_token(const char *extensions, const char *name) {
-    const size_t name_len = strlen(name);
-    const char *cur = extensions;
-
-    if (!extensions || !name || name_len == 0) {
+    if (!extensions || !name) {
         return 0;
     }
+
+    const size_t name_len = strlen(name);
+    const char *cur = extensions;
+    if (name_len == 0) return 0;
 
     while ((cur = strstr(cur, name)) != NULL) {
         const int starts_at_token = (cur == extensions) || (cur[-1] == ' ');
@@ -277,6 +377,19 @@ static const char *get_augmented_extension_string(const char *extensions) {
 }
 
 static shader_diag_entry *get_shader_diag_entry(GLuint shader, int create) {
+    if (!shader) return NULL;
+#ifndef USE_PVR_PSP2
+    /* Pinned vitaGL shader names are slots 1..2048. The source/key lookup is
+     * needed even with diagnostics off; a linear scan here cost thousands of
+     * comparisons per source/compile/link. Direct slots retain every live key. */
+    if (shader > SHADER_DIAG_CAP) return NULL;
+    shader_diag_entry *entry = &g_shader_diag[shader-1];
+    if (entry->shader == shader) return entry;
+    if (!create) return NULL;
+    memset(entry, 0, sizeof(*entry));
+    entry->shader = shader;
+    return entry;
+#else
     shader_diag_entry *free_slot = NULL;
 
     for (size_t i = 0; i < SHADER_DIAG_CAP; ++i) {
@@ -304,7 +417,27 @@ static shader_diag_entry *get_shader_diag_entry(GLuint shader, int create) {
     memset(free_slot, 0, sizeof(*free_slot));
     free_slot->shader = shader;
     return free_slot;
+#endif
 }
+
+static void shader_skip_compile(GLuint shader, GLboolean skip) {
+    shader_diag_entry *entry = get_shader_diag_entry(shader, 1);
+    if (entry) entry->skip_compile = skip;
+}
+
+GLuint glCreateShader_soloader(GLenum type) {
+    GLuint shader=glCreateShader(type);
+    shader_diag_entry *entry=get_shader_diag_entry(shader,0);
+    /* Only a native allocation can prove an old name's lifetime has ended.
+     * Deleting an attached shader earlier must retain its program-cache key. */
+    if (entry) {
+        free(entry->owned_source);
+        memset(entry,0,sizeof(*entry));
+        entry->shader=shader;
+    }
+    return shader;
+}
+
 
 #ifdef DEBUG_SOLOADER
 static uint32_t analyze_shader_source_flags(const char *source) {
@@ -450,7 +583,7 @@ static void track_shader_source(GLuint shader, const char *source, size_t length
     char *sha1 = NULL;
 #endif
 
-    if (!source || length == 0) {
+    if (!source) {
         return;
     }
 
@@ -470,9 +603,6 @@ static void track_shader_source(GLuint shader, const char *source, size_t length
         if (nul) {
             length = (size_t)((const char *)nul - source);
         }
-    }
-    if (length == 0) {
-        return;
     }
 
     entry = get_shader_diag_entry(shader, 1);
@@ -499,14 +629,14 @@ static void track_shader_source(GLuint shader, const char *source, size_t length
 
     entry->sha1[0] = '\0';
     entry->source_path[0] = '\0';
-    if (!shader_file_diag_enabled()) {
+    if (!mcsm_logging_enabled() || !shader_file_diag_enabled()) {
         return;
     }
 
     sha1 = str_sha1sum(source, length);
     if (sha1) {
         snprintf(entry->sha1, sizeof(entry->sha1), "%s", sha1);
-        snprintf(entry->source_path, sizeof(entry->source_path), DATA_PATH "diag/shaders/%s.glsl", sha1);
+        snprintf(entry->source_path, sizeof(entry->source_path), DATA_PATH "logging/shaders/%s.glsl", sha1);
         if (!file_exists(entry->source_path)) {
             file_mkpath(entry->source_path, 0777);
             file_save(entry->source_path, (const uint8_t *)source, length);
@@ -717,15 +847,18 @@ static void normalize_uniform_name(const GLchar *src, char *dst, size_t dst_size
 }
 
 static program_uniform_cache *program_cache_get(GLuint program, int create) {
+    static program_uniform_cache *last;
     program_uniform_cache *free_slot = NULL;
 
     if (program == 0) {
         return NULL;
     }
-
+    if (last && last->program == program) { last->stamp=++g_program_cache_clock; return last; }
     for (int i = 0; i < PROGRAM_CACHE_CAP; ++i) {
         if (g_program_uniform_cache[i].program == program) {
-            return &g_program_uniform_cache[i];
+            last = &g_program_uniform_cache[i];
+            last->stamp=++g_program_cache_clock;
+            return last;
         }
         if (create && !free_slot && g_program_uniform_cache[i].program == 0) {
             free_slot = &g_program_uniform_cache[i];
@@ -736,95 +869,86 @@ static program_uniform_cache *program_cache_get(GLuint program, int create) {
         return NULL;
     }
     if (!free_slot) {
-        free_slot = &g_program_uniform_cache[program % PROGRAM_CACHE_CAP];
-    }
-    memset(free_slot, 0, sizeof(*free_slot));
-    free_slot->program = program;
-    return free_slot;
-}
-
-static void program_cache_add_uniform(GLuint program, const char *name, GLint location) {
-    if (!name || name[0] == '\0' || location < 0) {
-        return;
-    }
-
-    program_uniform_cache *cache = program_cache_get(program, 1);
-    if (!cache) {
-        return;
-    }
-
-    for (int i = 0; i < cache->uniform_count; ++i) {
-        if (cache->uniforms[i].location == location ||
-            strcmp(cache->uniforms[i].name, name) == 0) {
-            cache->uniforms[i].location = location;
-            return;
-        }
-    }
-
-    if (cache->uniform_count >= PROGRAM_UNIFORM_CAP) {
-        return;
-    }
-
-    program_uniform_entry *entry = &cache->uniforms[cache->uniform_count++];
-    entry->location = location;
-    snprintf(entry->name, sizeof(entry->name), "%s", name);
-}
-
-static const char *program_cache_name_for_location(GLuint program, GLint location) {
-    program_uniform_cache *cache = program_cache_get(program, 0);
-    if (!cache || !cache->valid || location < 0) {
-        return NULL;
-    }
-    for (int i = 0; i < cache->uniform_count; ++i) {
-        if (cache->uniforms[i].location == location) {
-            return cache->uniforms[i].name;
-        }
-    }
-    return NULL;
-}
-
-static GLint program_cache_location_for_name(GLuint program, const char *name) {
-    program_uniform_cache *cache = program_cache_get(program, 0);
-    if (!name || name[0] == '\0') {
-        return -1;
-    }
-    if (cache && cache->valid) {
-        for (int i = 0; i < cache->uniform_count; ++i) {
-            if (strcmp(cache->uniforms[i].name, name) == 0) {
-                return cache->uniforms[i].location;
+        /* An evicted table can be repopulated without discarding resolved splits. */
+        free_slot = &g_program_uniform_cache[0];
+        for (int i = 1; i < PROGRAM_CACHE_CAP; ++i) {
+            if ((unsigned)(g_program_cache_clock-g_program_uniform_cache[i].stamp) >
+                (unsigned)(g_program_cache_clock-free_slot->stamp)) {
+                free_slot = &g_program_uniform_cache[i];
             }
         }
     }
-
-    GLint location = glGetUniformLocation(program, name);
-    if (location >= 0) {
-        program_cache_add_uniform(program, name, location);
-    }
-    return location;
+    memset(free_slot, 0, sizeof(*free_slot));
+    free_slot->table = &g_program_tables[free_slot - g_program_uniform_cache];
+    memset(free_slot->table->by_key, 0, sizeof(free_slot->table->by_key));
+    free_slot->program = program;
+    free_slot->stamp = ++g_program_cache_clock;
+    last = free_slot;
+    return last;
 }
 
-static int parse_telltale_register_name(const char *name, int *bank_out, int *index_out) {
-    if (!name || name[0] != 'U') {
-        return 0;
+/* Zero is the miss sentinel. The extra 63 indices above 4096 allow a
+ * whole split to be addressed by adding i without crossing into another bank. */
+static unsigned register_key(const char *name) {
+    if (!name || *name++ != 'U' || *name < '0' || *name > '9') return 0;
+    unsigned bank = 0, index = 0;
+    if (*name == '0' && name[1] != '_') return 0;
+    while (*name >= '0' && *name <= '9') {
+        bank = bank * 10u + (unsigned)(*name++ - '0');
+        if (bank > 999u) return 0;
     }
+    if (*name++ != '_' || *name < '0' || *name > '9') return 0;
+    if (*name == '0' && name[1]) return 0;
+    while (*name >= '0' && *name <= '9') {
+        index = index * 10u + (unsigned)(*name++ - '0');
+        if (index > 4096u + 63u) return 0;
+    }
+    if (*name) return 0;
+    return 1u + (bank << REGISTER_INDEX_BITS) + index;
+}
 
-    char *end = NULL;
-    long bank = strtol(name + 1, &end, 10);
-    if (!end || *end != '_') {
-        return 0;
-    }
-    long index = strtol(end + 1, &end, 10);
-    if (!end || *end != '\0' || bank < 0 || bank > 999 || index < 0 || index > 4096) {
-        return 0;
-    }
+static unsigned register_slot(const program_uniform_table *table, unsigned key) {
+    unsigned slot = (key * 2654435761u) >> 24;
+    while (table->by_key[slot] &&
+           table->entries[table->by_key[slot] - 1u].key != key)
+        slot = (slot + 1u) & 255u;
+    return slot;
+}
 
-    if (bank_out) {
-        *bank_out = (int)bank;
+static void program_cache_add_register(program_uniform_cache *cache, unsigned key, GLint location) {
+    if (!cache || !key || location < 0) return;
+    program_uniform_table *table = cache->table;
+    unsigned slot = register_slot(table, key);
+    unsigned id = table->by_key[slot];
+    if (!id) {
+        if (cache->uniform_count >= PROGRAM_UNIFORM_CAP) return;
+        id = (unsigned)++cache->uniform_count;
+        table->by_key[slot] = (uint8_t)id;
+        table->entries[id - 1u].key = key;
     }
-    if (index_out) {
-        *index_out = (int)index;
-    }
-    return 1;
+    table->entries[id - 1u].location = location;
+}
+
+static unsigned program_register_for_location(const program_uniform_cache *cache, GLint location) {
+    if (!cache || !cache->valid || location < 0) return 0;
+    for (int i = 0; i < cache->uniform_count; ++i)
+        if (cache->table->entries[i].location == location)
+            return cache->table->entries[i].key;
+    return 0;
+}
+
+static GLint program_register_location(program_uniform_cache *cache, unsigned key) {
+    const program_uniform_table *table = cache->table;
+    const unsigned id = table->by_key[register_slot(table, key)];
+    if (id) return table->entries[id - 1u].location;
+    /* A truncated active list can omit registers. Query GL only for those
+     * holes, preserving sparse and mixed array spans. */
+    char name[PROGRAM_UNIFORM_NAME_CAP];
+    snprintf(name, sizeof(name), "U%u_%u", (key - 1u) >> REGISTER_INDEX_BITS,
+             (key - 1u) & REGISTER_INDEX_MASK);
+    GLint location = glGetUniformLocation(cache->program, name);
+    program_cache_add_register(cache, key, location);
+    return location;
 }
 
 /* Drop every memoised uniform-array split for `program`.
@@ -840,7 +964,7 @@ static int parse_telltale_register_name(const char *name, int *bank_out, int *in
  * uniforms to the wrong slots: wrong-looking shading, no error, nothing logged. */
 static void uniform_split_memo_forget(GLuint program);
 
-static void program_cache_refresh(GLuint program) {
+static void program_cache_populate(GLuint program) {
     GLint link_status = GL_FALSE;
     GLint active_uniforms = 0;
     GLint max_name_len = 0;
@@ -850,9 +974,7 @@ static void program_cache_refresh(GLuint program) {
     GLint size = 0;
     GLenum type = 0;
 
-    /* Invalidate BEFORE repopulating: the memo describes the OLD layout. */
-    uniform_split_memo_forget(program);
-
+    /* Only a true relink invalidates the split memo. */
     program_uniform_cache *cache = program_cache_get(program, 1);
     if (!cache) {
         return;
@@ -860,6 +982,7 @@ static void program_cache_refresh(GLuint program) {
 
     cache->valid = 0;
     cache->uniform_count = 0;
+    memset(cache->table->by_key,0,sizeof(cache->table->by_key));
 
     glGetProgramiv(program, GL_LINK_STATUS, &link_status);
     if (link_status != GL_TRUE) {
@@ -885,27 +1008,60 @@ static void program_cache_refresh(GLuint program) {
                            &size,
                            &type,
                            name_buf);
+        if (out_len<=0 || out_len>=(GLsizei)sizeof(name_buf)-1)continue;
         normalize_uniform_name(name_buf, norm_name, sizeof(norm_name));
-        if (norm_name[0] == '\0') {
-            continue;
-        }
-        GLint location = glGetUniformLocation(program, norm_name);
-        if (location >= 0) {
-            program_cache_add_uniform(program, norm_name, location);
-        }
+        unsigned key=register_key(norm_name);
+        if(key)program_cache_add_register(cache,key,glGetUniformLocation(program,norm_name));
     }
 
     cache->valid = 1;
 #ifdef DEBUG_SOLOADER
     static unsigned s_logged = 0;
-    if (s_logged++ < 64U || program == 19U) {
-        l_info("glLinkProgram(%u): cached %d active uniforms (reported=%d maxName=%d)",
-               program,
+    if (s_logged++ < 400U || program == 19U) {
+        GLuint lsh[4]; GLsizei lnsh = 0; unsigned lh[2] = {0, 0};
+        glGetAttachedShaders(program, 4, &lnsh, lsh);
+        for (GLsizei i = 0; i < lnsh && i < 2; ++i) { shader_diag_entry *e = get_shader_diag_entry(lsh[i], 0); if (e) lh[i] = e->src_hash; }
+        l_info("glLinkProgram(%u): shaders %08X %08X cached %d active uniforms (reported=%d maxName=%d)",
+               program, lh[0], lh[1],
                cache->uniform_count,
                active_uniforms,
                max_name_len);
     }
 #endif
+}
+
+static void program_cache_refresh(GLuint program) {
+    uniform_split_memo_forget(program);
+    program_cache_populate(program);
+}
+
+/* Rebuild an evicted layout without invalidating the split memo. For
+ * truncated active lists we can still recover an omitted base by location. */
+static unsigned split_base(GLuint program, GLint location, program_uniform_cache **out) {
+    program_uniform_cache *cache=program_cache_get(program,0);
+    if(!cache || !cache->valid) {
+        program_cache_populate(program);
+        cache=program_cache_get(program,0);
+    }
+    *out=cache;
+    if(!cache || !cache->valid)return 0;
+    unsigned key=program_register_for_location(cache,location);
+    if(key)return key;
+    GLint active=0;
+    glGetProgramiv(program,GL_ACTIVE_UNIFORMS,&active);
+    for(GLint i=0;i<active;i++) {
+        char name[PROGRAM_UNIFORM_NAME_CAP],norm[PROGRAM_UNIFORM_NAME_CAP];
+        GLsizei len=0; GLint size=0; GLenum type=0;
+        glGetActiveUniform(program,i,sizeof(name),&len,&size,&type,name);
+        if(len<=0 || len>=(GLsizei)sizeof(name)-1)continue;
+        normalize_uniform_name(name,norm,sizeof(norm));
+        key=register_key(norm);
+        if(key && glGetUniformLocation(program,name)==location) {
+            program_cache_add_register(cache,key,location);
+            return key;
+        }
+    }
+    return 0;
 }
 
 GLint glGetUniformLocation_soloader(GLuint program, const GLchar *name) {
@@ -919,13 +1075,13 @@ GLint glGetUniformLocation_soloader(GLuint program, const GLchar *name) {
         return -1;
     }
 
-    GLint location = glGetUniformLocation(program, name);
-    if (location >= 0) {
-        char norm_name[PROGRAM_UNIFORM_NAME_CAP];
-        normalize_uniform_name(name, norm_name, sizeof(norm_name));
-        program_cache_add_uniform(program, norm_name, location);
+    const unsigned key=register_key(name);
+    if(key) {
+        program_uniform_cache *cache=program_cache_get(program,0);
+        if(cache && cache->valid)return program_register_location(cache,key);
     }
-    return location;
+    /* Preserve exact driver semantics for ordinary names and array suffixes. */
+    return glGetUniformLocation(program,name);
 }
 
 typedef struct UniformSplitMemo {
@@ -935,31 +1091,130 @@ typedef struct UniformSplitMemo {
     signed char state; /* 0 empty, 1 split, 2 no-split */
     unsigned used;
     GLint el[64];
+    uint8_t span[64]; /* zero = optimized-out register or an array continuation */
 } UniformSplitMemo;
 
-static UniformSplitMemo g_uniform_split_memo[256];
-static unsigned g_uniform_split_clock = 0;
-static unsigned g_uniform_split_index[1024];
+/* Four ways per bucket: no 256-entry scan on a crowded-scene cache miss.
+ * Mix all pointer bits before choosing a bucket; locations are aligned pointers. */
+#define UNIFORM_SPLIT_SETS 256u
+#define UNIFORM_SPLIT_WAYS 4u
+static UniformSplitMemo g_uniform_split_memo[UNIFORM_SPLIT_SETS * UNIFORM_SPLIT_WAYS];
+static unsigned g_uniform_split_clock;
+#ifdef DEBUG_SOLOADER
+static unsigned g_uniform_split_hits, g_uniform_split_misses;
+static unsigned g_uniform_value_same, g_uniform_value_write;
+#endif
 
-/* See the note on program_cache_refresh(). Linear over 256 slots, but this runs only
- * on a link -- a handful of times per boot -- never on the per-draw path. The direct-
- * mapped index is cleared alongside, or a stale slot number could still be reached
- * through it after the slot is reused for a different program. */
 static void uniform_split_memo_forget(GLuint program) {
-    for (unsigned i = 0; i < sizeof(g_uniform_split_memo) / sizeof(g_uniform_split_memo[0]); i++) {
-        if (g_uniform_split_memo[i].state && g_uniform_split_memo[i].prog == program) {
+    for (unsigned i = 0; i < sizeof(g_uniform_split_memo) / sizeof(g_uniform_split_memo[0]); ++i) {
+        if (g_uniform_split_memo[i].prog == program)
             g_uniform_split_memo[i].state = 0;
-            g_uniform_split_memo[i].prog = 0;
-            g_uniform_split_memo[i].loc = -1;
-            g_uniform_split_memo[i].cnt = 0;
+    }
+}
+
+void glDeleteProgram_soloader(GLuint program) {
+    uniform_split_memo_forget(program);
+    for (unsigned i = 0; i < PROGRAM_CACHE_CAP; ++i) {
+        if (g_program_uniform_cache[i].program == program)
+            memset(&g_program_uniform_cache[i], 0, sizeof(g_program_uniform_cache[i]));
+    }
+    glDeleteProgram(program);
+}
+
+/* Exact pinned vitaGL ABI, checked against glUniform4fv in libvitaGL.a:
+ * location = -uniform_address, data at +4, scalar capacity at +8.
+ * Compare the driver's CURRENT bytes, not a shadow cache: relinks, other setters
+ * and program switches cannot leave stale remembered values behind. Unchanged
+ * writes preserve existing dirty flags; glUseProgram still runs normally. */
+typedef struct {
+    const void *parameter;
+    void *data;
+    uint32_t scalars;
+    GLboolean fragment;
+    GLboolean vertex;
+} McsmVglUniformPrefix;
+
+/* These are the byte flags written by the pinned archive's glUniform4fv at
+ * +0x30/+0x40. The current vitaGL source has different names/layout: the linked
+ * binary and its exported symbols are the authority for this guarded path. */
+extern GLboolean dirty_vert_unifs;
+extern GLboolean dirty_frag_unifs;
+
+static int uniform_prefix_abi_matches(void) {
+    static int abi_checked, abi_matches;
+    if (!abi_checked) {
+        const uint32_t *code = (const uint32_t *)((uintptr_t)glUniform4fv & ~(uintptr_t)1);
+        const uint16_t *ops = (const uint16_t *)code;
+        abi_matches = code[0] == 0x1C44B510u && code[1] == 0xD9212C01u &&
+            ops[0x16/2] == 0x68a2u && ops[0x26/2] == 0x6860u &&
+            ops[0x2c/2] == 0x7b63u && ops[0x3c/2] == 0x7b23u &&
+            ops[0x3a/2] == 0x701au && ops[0x4a/2] == 0x701au &&
+            ops[0x4c/2] == 0xbd10u;
+        abi_checked = 1;
+        l_info("CROWD: uniform byte comparison ABI=%s", abi_matches ? "matched" : "native fallback");
+    }
+    return abi_matches;
+}
+
+static unsigned uniform_register_span(GLint location) {
+    if (location <= 0 || !uniform_prefix_abi_matches()) return 0;
+    const McsmVglUniformPrefix *u =
+        (const McsmVglUniformPrefix *)(uintptr_t)(0u - (uint32_t)location);
+    return (u->scalars + 3u) / 4u;
+}
+
+static void uniform4fv_if_changed(GLint location, GLsizei count, const GLfloat *value) {
+    if (uniform_prefix_abi_matches() && location > 0 && value && count > 0 && count <= 256) {
+        McsmVglUniformPrefix *u =
+            (McsmVglUniformPrefix *)(uintptr_t)(0u - (uint32_t)location);
+        unsigned scalars = (unsigned)count * 4u;
+        if (scalars > u->scalars) scalars = u->scalars;
+        const unsigned bytes = scalars * sizeof(GLfloat);
+        if (u->data && bytes && bytes <= 64u && !(bytes & 15u)) {
+            /* Small vectors/matrices compare and update in one pass. Work on
+             * the driver's current bytes, so other setters and relinks remain
+             * authoritative. Only changed chunks are stored; dirty flags are
+             * never cleared. Byte operations preserve NaNs and signed zero. */
+            unsigned changed = 0;
+            for (unsigned offset = 0; offset < bytes; offset += 16u) {
+                uint8x16_t old=vld1q_u8((const uint8_t *)u->data + offset);
+                uint8x16_t next=vld1q_u8((const uint8_t *)value + offset);
+                uint32x4_t difference=vreinterpretq_u32_u8(veorq_u8(old,next));
+                uint32x2_t folded=vorr_u32(vget_low_u32(difference),vget_high_u32(difference));
+                unsigned different=vget_lane_u32(folded,0) | vget_lane_u32(folded,1);
+                if (different) {
+                    vst1q_u8((uint8_t *)u->data + offset,next);
+                    changed = 1;
+                }
+            }
+            if (!changed) {
+#ifdef DEBUG_SOLOADER
+                ++g_uniform_value_same;
+#endif
+                return;
+            }
+            if (u->vertex) dirty_vert_unifs=GL_TRUE;
+            if (u->fragment) dirty_frag_unifs=GL_TRUE;
+#ifdef DEBUG_SOLOADER
+            ++g_uniform_value_write;
+#endif
+            return;
+        }
+        /* Compare exactly the native scalar capacity, including partial vec4
+         * tails. Rounding down could skip a changed tail or copy just the first
+         * vector of a six-scalar uniform. Include ordinary 84-vec4 bone palettes
+         * in the equality check; changed large uploads keep the native copy. */
+        if (u->data && bytes && mcsm_bytes_equal(u->data, value, bytes)) {
+#ifdef DEBUG_SOLOADER
+            ++g_uniform_value_same;
+#endif
+            return;
         }
     }
-    for (unsigned h = 0; h < sizeof(g_uniform_split_index) / sizeof(g_uniform_split_index[0]); h++) {
-        const unsigned slot1 = g_uniform_split_index[h];
-        if (slot1 && !g_uniform_split_memo[slot1 - 1].state) {
-            g_uniform_split_index[h] = 0;
-        }
-    }
+#ifdef DEBUG_SOLOADER
+    ++g_uniform_value_write;
+#endif
+    glUniform4fv(location, count, value);
 }
 
 /* Keep the large name/location scratch arrays off the ~860-call/frame cached-hit
@@ -967,52 +1222,82 @@ static void uniform_split_memo_forget(GLuint program) {
  * save merely because the first-encounter resolver lives in the same function. */
 __attribute__((noinline))
 static int gl_uniform4fv_split_resolve(GLuint program, GLint location, GLsizei count,
-                                       const GLfloat *value, unsigned hkey, int empty) {
-    const char *base_name = program_cache_name_for_location(program, location);
-    int bank = 0, base_index = 0;
+                                       const GLfloat *value, int slot) {
+    program_uniform_cache *cache;
+    const unsigned key=split_base(program,location,&cache);
     GLint element_locations[64];
-    int splittable = parse_telltale_register_name(base_name, &bank, &base_index);
-    for (GLsizei i = 0; splittable && i < count; ++i) {
-        char element_name[PROGRAM_UNIFORM_NAME_CAP];
-        snprintf(element_name, sizeof(element_name), "U%d_%d", bank, base_index + (int)i);
-        GLint el = program_cache_location_for_name(program, element_name);
-        if (el < 0) { splittable = 0; break; }
+    uint8_t spans[64] = {0};
+    int splittable = key && ((key-1u)&REGISTER_INDEX_MASK)<=4096u;
+    /* A real array owns contiguous storage. A register bank can instead contain
+     * separate values, arrays and optimized-out gaps. Falling back for one gap
+     * made the driver truncate the entire bank to its first uniform. */
+    const unsigned base_span = uniform_register_span(location);
+    if (!base_span || base_span >= (unsigned)count) splittable = 0;
+    for (GLsizei i = 0; splittable && i < count;) {
+        GLint el= i==0 ? location : program_register_location(cache,key+(unsigned)i);
+        if (el < 0) { ++i; continue; }
+        unsigned span = uniform_register_span(el);
+        if (!span) { splittable = 0; break; }
+        if (span > (unsigned)(count-i)) span = (unsigned)(count-i);
         element_locations[i] = el;
+        spans[i] = (uint8_t)span;
+        i += (GLsizei)span;
     }
 
-    int slot = empty;
-    if (slot < 0) {                                          /* full -> evict LRU */
-        unsigned oldest = UINT_MAX;
-        slot = 0;
-        for (int i = 0; i < 256; ++i) {
-            if (g_uniform_split_memo[i].used < oldest) {
-                oldest = g_uniform_split_memo[i].used;
-                slot = i;
-            }
-        }
-    }
     g_uniform_split_memo[slot].prog = program;
     g_uniform_split_memo[slot].loc = location;
     g_uniform_split_memo[slot].cnt = count;
     g_uniform_split_memo[slot].used = ++g_uniform_split_clock;
-    g_uniform_split_index[hkey] = (unsigned)(slot + 1);
     if (splittable) {
         g_uniform_split_memo[slot].state = 1;
         for (GLsizei i = 0; i < count; ++i) {
-            g_uniform_split_memo[slot].el[i] = element_locations[i];
+            g_uniform_split_memo[slot].el[i] = spans[i] ? element_locations[i] : -1;
+            g_uniform_split_memo[slot].span[i] = spans[i];
         }
         for (GLsizei i = 0; i < count; ++i)
-            glUniform4fv(element_locations[i], 1, value + ((size_t)i * 4U));
+            if (spans[i]) uniform4fv_if_changed(element_locations[i], spans[i], value + ((size_t)i * 4U));
+        static unsigned logged;
+        if (logged++ < 4u)
+            _log_print(LT_INFO, "UNIFORM: register bank U%d_%d count=%d uses scattered/array storage",
+                       (int)((key-1u)>>REGISTER_INDEX_BITS), (int)((key-1u)&REGISTER_INDEX_MASK), count);
         return 1;
     }
     g_uniform_split_memo[slot].state = 2;
     return 0;
 }
 
+/* Large bone palettes are normally real arrays and go straight to the driver.
+ * A larger scattered bank still needs every live register, even beyond the
+ * small-plan memo limit. This uncommon path allocates no scratch storage. */
+__attribute__((noinline))
+static int gl_uniform4fv_split_large(GLuint program, GLint location, GLsizei count, const GLfloat *value) {
+    unsigned base_span=uniform_register_span(location);
+    if (!base_span || base_span >= (unsigned)count) return 0;
+    program_uniform_cache *cache;
+    const unsigned key=split_base(program,location,&cache);
+    if(!key || ((key-1u)&REGISTER_INDEX_MASK)+(unsigned)count>4096u)return 0;
+    for (GLsizei i=0; i<count;) {
+        GLint el=i==0 ? location : program_register_location(cache,key+(unsigned)i);
+        if (el<0) { ++i; continue; }
+        unsigned span=uniform_register_span(el);
+        if (!span) span=1;
+        if (span>(unsigned)(count-i)) span=(unsigned)(count-i);
+        uniform4fv_if_changed(el,(GLsizei)span,value+(size_t)i*4u);
+        i+=(GLsizei)span;
+    }
+    return 1;
+}
+
+/* Keep the memo probe's register saves out of scalar and real-array uploads. */
+__attribute__((noinline))
 static int gl_uniform4fv_split_telltale(GLint location, GLsizei count, const GLfloat *value) {
-    if (count <= 1 || location < 0 || !value || count > 64) {
+    if (count <= 1 || location < 0 || !value) {
         return 0;
     }
+
+    /* Real arrays need neither a program lookup nor a split-memo probe. The
+     * capacity comes from the current location, not a remembered program. */
+    if (uniform_register_span(location) >= (unsigned)count) return 0;
 
     GLuint program = g_uniform_current_program;
     if (program == 0) {
@@ -1026,52 +1311,38 @@ static int gl_uniform4fv_split_telltale(GLint location, GLsizei count, const GLf
         return 0;
     }
 
-    /* MEMOIZE (2026-07-17): the split verdict + resolved element locations are stable
-     * per (program, base location, count). Capacity 256 covers the measured full-game
-     * key set; a 1024-slot direct index makes steady-state lookup approximately O(1),
-     * with a full-key-checked linear fallback so collisions cannot return bad state. */
-    const unsigned hkey = (((unsigned)program * 2654435761u) ^
-                           ((unsigned)location * 40503u) ^
-                           ((unsigned)count * 2246822519u)) & 1023u;
-    int hit = -1;
-    int empty = -1;
-    {
-        const int cand = (int)g_uniform_split_index[hkey] - 1;
-        if (cand >= 0 && g_uniform_split_memo[cand].state &&
-            g_uniform_split_memo[cand].prog == program &&
-            g_uniform_split_memo[cand].loc == location &&
-            g_uniform_split_memo[cand].cnt == count) {
-            hit = cand;
-        }
-    }
-    if (hit < 0) {
-        for (int i = 0; i < 256; ++i) {
-            if (g_uniform_split_memo[i].state &&
-                g_uniform_split_memo[i].prog == program &&
-                g_uniform_split_memo[i].loc == location &&
-                g_uniform_split_memo[i].cnt == count) {
-                hit = i;
-                break;
-            }
-            if (!g_uniform_split_memo[i].state && empty < 0) {
-                empty = i;
-            }
-        }
-    }
-    if (hit >= 0) {
-        g_uniform_split_index[hkey] = (unsigned)(hit + 1);
-        g_uniform_split_memo[hit].used = ++g_uniform_split_clock;
-        if (g_uniform_split_memo[hit].state == 2) {
-            return 0;
-        }
-        for (GLsizei i = 0; i < count; ++i) {
-            glUniform4fv(g_uniform_split_memo[hit].el[i], 1,
-                         value + ((size_t)i * 4U));
-        }
-        return 1;
-    }
+    if (count > 64) return gl_uniform4fv_split_large(program,location,count,value);
 
-    return gl_uniform4fv_split_resolve(program, location, count, value, hkey, empty);
+    uint32_t h = (uint32_t)location ^ (program * 2654435761u) ^ ((uint32_t)count * 2246822519u);
+    h ^= h >> 16; h *= 0x7feb352du; h ^= h >> 15;
+    const unsigned base = (h & (UNIFORM_SPLIT_SETS - 1u)) * UNIFORM_SPLIT_WAYS;
+    int empty = -1;
+    unsigned victim = base;
+    for (unsigned i = base; i < base + UNIFORM_SPLIT_WAYS; ++i) {
+        UniformSplitMemo *m = &g_uniform_split_memo[i];
+        if (m->state && m->prog == program && m->loc == location && m->cnt == count) {
+            m->used = ++g_uniform_split_clock;
+#ifdef DEBUG_SOLOADER
+            ++g_uniform_split_hits;
+#endif
+            if (m->state == 2) return 0;
+            for (GLsizei j = 0; j < count;) {
+                const unsigned span = m->span[j];
+                if (!span) { ++j; continue; }
+                uniform4fv_if_changed(m->el[j], (GLsizei)span, value + (size_t)j * 4u);
+                j += (GLsizei)span;
+            }
+            return 1;
+        }
+        if (!m->state && empty < 0) empty = (int)i;
+        if ((unsigned)(g_uniform_split_clock - m->used) >
+            (unsigned)(g_uniform_split_clock - g_uniform_split_memo[victim].used)) victim = i;
+    }
+#ifdef DEBUG_SOLOADER
+    ++g_uniform_split_misses;
+#endif
+    return gl_uniform4fv_split_resolve(program, location, count, value,
+                                       empty >= 0 ? empty : (int)victim);
 }
 
 static int resolve_tex_storage_format(GLenum internalformat, GLenum *format_out, GLenum *type_out) {
@@ -1127,33 +1398,66 @@ static int resolve_tex_storage_format(GLenum internalformat, GLenum *format_out,
     return 1;
 }
 
-/* Per-frame draw stats exist only in builds that can emit DIP-RENDER. */
+/* GL-owner counters: published once per present, no per-draw atomics. */
 #ifdef DEBUG_SOLOADER
-unsigned int g_frame_draw_calls = 0;
-unsigned long g_frame_draw_verts = 0;
+static unsigned int g_frame_draw_calls;
+static unsigned g_draws_rejected[3];
+unsigned mcsm_frame_draws(void) { return g_frame_draw_calls; }
+#define REJECT_DRAW(kind) do { ++g_draws_rejected[kind]; return; } while (0)
+static unsigned long g_frame_draw_verts;
+#else
+#define REJECT_DRAW(kind) return
 #endif
+
+/* r320: libshacccg.suprx is a signed SCE module (about 3.4 MB, "SCE\0" header).
+ * A zero-byte or half-copied file used to pass the exists() check and then fail
+ * at shark_init, which only logged a warning: the game started with no shader
+ * compiler and drew nothing. Check the bytes, and say exactly what to do. */
+#define SHACCCG_ROOT     "ur0:data/libshacccg.suprx"
+#define SHACCCG_EXTERNAL "ur0:data/external/libshacccg.suprx"
+enum { SHACCCG_ABSENT = 0, SHACCCG_OK = 1, SHACCCG_DAMAGED = -1 };
+static int shader_compiler_file(const char *path) {
+    SceUID fd = sceIoOpen(path, SCE_O_RDONLY, 0);
+    if (fd < 0) return SHACCCG_ABSENT;
+    const SceOff size = sceIoLseek(fd, 0, SCE_SEEK_END);
+    unsigned char magic[4] = {0};
+    const int ok = size >= 512 * 1024 && sceIoPread(fd, magic, sizeof(magic), 0) == (int)sizeof(magic) &&
+                   !memcmp(magic, "SCE\0", 4);
+    sceIoClose(fd);
+    l_info("shader compiler: %s size=%lld %s", path, (long long)size, ok ? "OK" : "DAMAGED");
+    return ok ? SHACCCG_OK : SHACCCG_DAMAGED;
+}
+int mcsm_shader_compiler_state(void) {
+    const int root = shader_compiler_file(SHACCCG_ROOT);
+    const int external = shader_compiler_file(SHACCCG_EXTERNAL);
+    if (root == SHACCCG_OK || external == SHACCCG_OK) return 1;
+    return root == SHACCCG_DAMAGED || external == SHACCCG_DAMAGED ? -1 : 0;
+}
+/* Before the first-time setup (init.c) and again before vglInit. */
+void mcsm_check_shader_compiler(void) {
+    const int root = shader_compiler_file(SHACCCG_ROOT);
+    const int external = shader_compiler_file(SHACCCG_EXTERNAL);
+    if (root == SHACCCG_OK || external == SHACCCG_OK) return;
+    if (root == SHACCCG_ABSENT && external == SHACCCG_ABSENT)
+        fatal_loader_error("The shader compiler (libshacccg.suprx) is not installed. The game cannot draw without it.\n\n"
+                           "To fix it: install the ShaRKBR33D app from VitaDB and open it once (it needs Wi-Fi). "
+                           "It places the file in ur0:data. Then reopen the game.");
+    fatal_loader_error("The shader compiler (libshacccg.suprx) is damaged or is the wrong file.\n\n"
+                       "To fix it: with VitaShell, delete libshacccg.suprx from ur0:data and from ur0:data/external. Then open the ShaRKBR33D app once (it needs Wi-Fi) to extract the file again, and reopen the game.");
+}
 
 #ifndef USE_PVR_PSP2
 void gl_preload() {
-    // vitaGL's startShaderCompiler() (called during vglInit) looks for the
-    // shader compiler module at ur0:data/external/libshacccg.suprx but the
-    // file lives at ur0:/data/libshacccg.suprx (no external/ folder).  If
-    // vitaGL's internal call fails, it sets compiler_initialized=false and
-    // glCompileShader silently returns failure for EVERY shader (even trivial
-    // fallbacks).  Copy the file to where vitaGL expects it before vglInit
-    // so the driver's own init path works and sets the flag correctly.
-    if (file_exists("ur0:/data/libshacccg.suprx")
-        && !file_exists("ur0:/data/external/libshacccg.suprx")) {
-        // Create the external dir and copy the compiler module
-        sceIoMkdir("ur0:/data/external", 0777);
-        int rc = file_copy("ur0:/data/libshacccg.suprx",
-                           "ur0:/data/external/libshacccg.suprx");
-        l_info("copy libshacccg.suprx -> ur0:/data/external/ -> %d (%s)",
-               rc, rc == 0 ? "OK" : "FAIL");
-    } else if (!file_exists("ur0:/data/libshacccg.suprx")
-               && !file_exists("ur0:/data/external/libshacccg.suprx")) {
-        fatal_error("Error: libshacccg.suprx is not installed. "
-                    "Google \"ShaRKBR33D\" for quick installation.");
+    /* vitaGL's startShaderCompiler() (called during vglInit) looks for the
+     * compiler at ur0:data/external/, ShaRKBR33D writes it to ur0:data/. Keep a
+     * good copy at both. A damaged external copy is replaced from a good root
+     * copy; shark_init below also falls back to the root path. */
+    mcsm_check_shader_compiler();
+    if (shader_compiler_file(SHACCCG_ROOT) == SHACCCG_OK &&
+        shader_compiler_file(SHACCCG_EXTERNAL) != SHACCCG_OK) {
+        sceIoMkdir("ur0:data/external", 0777);
+        const bool copied = file_copy(SHACCCG_ROOT, SHACCCG_EXTERNAL);
+        l_info("copy libshacccg.suprx -> ur0:data/external/ -> %s", copied ? "OK" : "FAIL");
     }
 
 #ifdef USE_GLSL_SHADERS
@@ -1161,27 +1465,24 @@ void gl_preload() {
 #endif
 }
 
-/* ---- Render-scale (settings/graphics.txt `resolution = WxH`) ----------------
- * Render the game into a low-res FBO and bilinear-upscale it to the native
- * 960x544 display on present. Fewer fragment-shaded pixels => higher fps on this
- * fragment-bound 3D engine, while the picture stays native/fullscreen.
- * SAFE BY DEFAULT: with no override file the game's render res == native, so this
- * stays inactive and rendering goes straight to the display (the working path).
- * TUNABLE with no rebuild: edit graphics.txt (resolution) (e.g. 640x363, 576x326, 480x272). */
-#define RS_NATIVE_W 960
-#define RS_NATIVE_H 544
+/* One target per launch, only below the native 960x544 default. Keep the physical UI native. */
+#define RS_NATIVE_W MCSM_DISPLAY_WIDTH
+#define RS_NATIVE_H MCSM_DISPLAY_HEIGHT
 static GLboolean g_rs_active = GL_FALSE;
 static GLuint g_rs_fbo = 0, g_rs_color = 0, g_rs_depth = 0;
 static int g_rs_w = 0, g_rs_h = 0;
-static GLint g_rs_blit_filter = GL_LINEAR;   /* graphics.txt `upscale` */
+static GLint g_rs_blit_filter = GL_LINEAR;
 static int g_rs_blit_flip = 0;               /* immutable after config load */
 
 
-static void rs_init(int w, int h) {
+static int rs_init(int w, int h) {
+    GLenum st = 0;
     glGenTextures(1, &g_rs_color);
+    if (!g_rs_color || glGetError() != GL_NO_ERROR) goto failed;
     glBindTexture(GL_TEXTURE_2D, g_rs_color);
     glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
-    /* graphics.txt `upscale`. Applied to the FBO texture AND the blit below so both
+    if (glGetError() != GL_NO_ERROR) goto failed;
+    /* Applied to the FBO texture AND the blit below so both
      * sampling points agree. NEAREST keeps glyph edges hard; LINEAR smears them. */
     const McsmCfg *cfg = mcsm_cfg();
     g_rs_blit_filter = cfg->upscale_nearest ? GL_NEAREST : GL_LINEAR;
@@ -1192,23 +1493,40 @@ static void rs_init(int w, int h) {
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
 
     glGenRenderbuffers(1, &g_rs_depth);
+    if (!g_rs_depth || glGetError() != GL_NO_ERROR) goto failed;
     glBindRenderbuffer(GL_RENDERBUFFER, g_rs_depth);
     glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH24_STENCIL8, w, h);
+    if (glGetError() != GL_NO_ERROR) goto failed;
 
     glGenFramebuffers(1, &g_rs_fbo);
+    if (!g_rs_fbo || glGetError() != GL_NO_ERROR) goto failed;
     glBindFramebuffer(GL_FRAMEBUFFER, g_rs_fbo);
     glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, g_rs_color, 0);
     glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, g_rs_depth);
     glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_STENCIL_ATTACHMENT, GL_RENDERBUFFER, g_rs_depth);
 
-    GLenum st = glCheckFramebufferStatus(GL_FRAMEBUFFER);
-    if (st == GL_FRAMEBUFFER_COMPLETE) {
+    st = glCheckFramebufferStatus(GL_FRAMEBUFFER);
+    if (st == GL_FRAMEBUFFER_COMPLETE && glGetError() == GL_NO_ERROR) {
         g_rs_active = GL_TRUE; g_rs_w = w; g_rs_h = h;
         l_info("render-scale ACTIVE: game renders %dx%d -> upscaled to %dx%d native", w, h, RS_NATIVE_W, RS_NATIVE_H);
         /* leave g_rs_fbo bound: the game's first frame renders straight into it */
+        glBindTexture(GL_TEXTURE_2D, 0);
+        glBindRenderbuffer(GL_RENDERBUFFER, 0);
+        return 1;
     } else {
-        l_warn("render-scale FBO incomplete (status=0x%X) -> rendering native instead", (unsigned)st);
+failed:
+        l_warn("render-scale allocation failed (status=0x%X)", (unsigned)st);
         glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        glBindRenderbuffer(GL_RENDERBUFFER, 0);
+        glBindTexture(GL_TEXTURE_2D, 0);
+        /* Failed setup must not retain the color/depth VRAM it just reserved. */
+        if (g_rs_fbo) glDeleteFramebuffers(1,&g_rs_fbo);
+        if (g_rs_depth) glDeleteRenderbuffers(1,&g_rs_depth);
+        if (g_rs_color) glDeleteTextures(1,&g_rs_color);
+        g_rs_fbo=g_rs_depth=g_rs_color=0;
+        g_rs_active=GL_FALSE;
+        g_rs_w=g_rs_h=0;
+        return 0;
     }
 }
 
@@ -1251,12 +1569,14 @@ static int g_present_period_us = 0;   /* whole-microsecond part of the present p
  *     vblanks 1:114 2:306 3:142 4:34   <- frames landing on one, two, three and four
  * The right question is whether the DISPLAY can express the rate: 60 % fps == 0. */
 static int g_present_vb_whole = 0;
+static int g_present_vb_rem, g_present_vb_acc;
 static int g_present_period_rem = 0;  /* numerator of the leftover fraction (rem/den us) */
 static int g_present_period_den = 0;  /* denominator; 0 = no fractional part */
 
 /* Owned by the render thread. Lifecycle code only sets the atomic reset request
  * above, which gl_swap consumes before consulting any of these deadlines. */
-static unsigned g_present_next_vc = 0;
+static unsigned g_present_last_vc = 0;      /* vcount at the previous frame SUBMIT   */
+static int g_present_have_last_vc = 0;
 static uint64_t g_present_target_us = 0;
 static int g_present_rem_acc = 0;
 static uint64_t g_present_last_us = 0;
@@ -1268,20 +1588,68 @@ static uint64_t g_present_last_us = 0;
  * submission cost). 0 = not yet measured. */
 volatile uint32_t g_mcsm_present_dt_us = 0;
 
+/* Truthful short-window frame time for the in-game FPS query.  Publish only the
+ * final 32-bit mean so a Lua/script read cannot tear a 64-bit accumulator on ARM. */
+#define PRESENT_FPS_WINDOW 30u
+static uint32_t g_present_fps_ring[PRESENT_FPS_WINDOW];
+static uint64_t g_present_fps_sum_us = 0;
+static uint32_t g_present_fps_pos = 0;
+static uint32_t g_present_fps_count = 0;
+static volatile uint32_t g_present_fps_mean_us = 0;
+
+float mcsm_present_average_frame_time(void) {
+    const uint32_t mean = g_present_fps_mean_us;
+    return mean ? (float)mean / 1000000.0f : 0.0f;
+}
+
+/* Present-cadence distribution for the health block. Owned by the render thread and
+ * drained (read + reset) by mcsm_pace_take(), so every report describes ONLY the window
+ * since the previous one. See the accumulation site in gl_swap for why a single sample
+ * and a plain average both hide the frames that matter. */
+#ifdef DEBUG_SOLOADER
+static uint64_t g_pace_sum_us = 0;
+static uint32_t g_pace_count  = 0;
+static uint32_t g_pace_max_us = 0;
+static uint32_t g_pace_min_us = 0;
+static uint32_t g_pace_late   = 0;
+static uint32_t g_pace_stall  = 0;
+
+void mcsm_pace_take(uint32_t *count, uint32_t *mean_us, uint32_t *min_us,
+                    uint32_t *max_us, uint32_t *late, uint32_t *stall) {
+    const uint32_t n = g_pace_count;
+    if (count)   *count   = n;
+    if (mean_us) *mean_us = n ? (uint32_t)(g_pace_sum_us / n) : 0u;
+    if (min_us)  *min_us  = g_pace_min_us;
+    if (max_us)  *max_us  = g_pace_max_us;
+    if (late)    *late    = g_pace_late;
+    if (stall)   *stall   = g_pace_stall;
+    g_pace_sum_us = 0; g_pace_count = 0; g_pace_max_us = 0;
+    g_pace_min_us = 0; g_pace_late = 0; g_pace_stall = 0;
+}
+#endif
+
 static void mcsm_present_timing_apply_reset(void) {
     if (!atomic_exchange_explicit(&g_present_timing_reset_pending, 0u,
                                   memory_order_acq_rel)) {
         return;
     }
 
-    g_present_next_vc = 0;
+    g_present_last_vc = 0;
+    g_present_have_last_vc = 0;
     g_present_target_us = 0;
     g_present_rem_acc = 0;
+    g_present_vb_acc = 0;
     g_present_last_us = 0;
     g_mcsm_present_dt_us = 0;
+    g_present_fps_sum_us = 0;
+    g_present_fps_pos = 0;
+    g_present_fps_count = 0;
+    g_present_fps_mean_us = 0;
+    for (uint32_t i = 0; i < PRESENT_FPS_WINDOW; ++i) g_present_fps_ring[i] = 0;
 }
 
 void gl_init() {
+    mcsm_boot_settings_check();
     /* The game renders at its (override) resolution into a matching FBO; the FBO is
      * then upscaled to the native 960x544 display. DPI is scaled with the res
      * (java.c) so UI lays out at native proportions. The display surface is native. */
@@ -1358,7 +1726,35 @@ void gl_init() {
      * configure step prints the linked archive hash for unambiguous provenance. */
     l_info("gl_init: vitaGL scratch pool DISABLED (known-good compatibility rollback)");
 
-    vglInitExtended(0, RS_NATIVE_W, RS_NATIVE_H, ram_reserve_mb * 1024 * 1024, SCE_GXM_MULTISAMPLE_NONE);
+    /* The pinned driver returns whether it CLAMPED the requested resolution,
+     * not initialization success. A normal native-size boot returns GL_FALSE.
+     * Check created objects, and reject any resolution fallback explicitly. */
+    extern SceGxmShaderPatcher *gxm_shader_patcher;
+    /* vglInitExtended is this same call with phycont_threshold fixed at 0, so it
+     * took the whole 26 MB PHYCONT partition and left the system none. The r277
+     * device log shows phycont_kb=0 for the entire session while the pool itself
+     * never had more than ~0.2 MB in use in any sample. On 2026-12-14 the USB
+     * debug service stopped answering ~35s into play; its known failure is a
+     * PHYCONT allocation error. Return part of the unused pool. CDRAM (0) and
+     * common-dialog (0x8C6000) thresholds match what vglInitExtended passes. */
+    GLboolean resolution_fallback=vglInitWithCustomThreshold(0, RS_NATIVE_W, RS_NATIVE_H,
+                         ram_reserve_mb * 1024 * 1024, 0,
+                         mcsm_cfg()->phycont_reserve * 1024 * 1024, 0x8C6000,
+                         SCE_GXM_MULTISAMPLE_NONE);
+    l_info("gl_init: resolution_fallback=%u context=%p patcher=%p",
+           (unsigned)resolution_fallback,(void *)gxm_context,(void *)gxm_shader_patcher);
+    if (resolution_fallback || !gxm_context || !gxm_shader_patcher) {
+        mcsm_setup_error("The graphics could not start.\n\nTo fix it: reboot the Vita and reopen the game. "
+                         "If it happens again, turn off overclock or overlay plugins and try once more.");
+    }
+    mcsm_targets_start((unsigned)render_w,(unsigned)render_h);
+    _log_print(LT_INFO,"GC: direct serialized retirement; same native four-list delay, no worker wake/wait");
+#ifdef DEBUG_SOLOADER
+    size_t free_vram;
+    const int free_vram_valid=mcsm_gpu_memory_free(VGL_MEM_VRAM,&free_vram);
+    mcsm_perf_renderer(render_w,render_h,(unsigned)vglMemTotal(VGL_MEM_VRAM),
+                       (unsigned)free_vram,free_vram_valid);
+#endif
     /* vsync ON (helps a little) + a steady 30fps pacing cap in the game loop
      * (see hook_gameengine_loop / mcsm_pace_frame) is the real judder fix. Plain
      * vsync alone beats 17ms<->34ms (60<->30) because the GPU renders just under
@@ -1424,61 +1820,34 @@ void gl_init() {
         }
         l_info("gl_init: forced is_shark_online=1 (runtime shader compiler up via malloc)");
     } else {
-        l_warn("gl_init: shark_init FAILED (%d) — shaders will not compile", sk);
+        /* No compiler = no shaders = a black or broken game. Stop here instead. */
+        l_fatal("gl_init: shark_init FAILED (0x%08X)", (unsigned)sk);
+        fatal_loader_error("The shader compiler (libshacccg.suprx) could not be started (error 0x%08X).\n\n"
+                           "To fix it: with VitaShell, delete libshacccg.suprx from ur0:data and from ur0:data/external. Then open the ShaRKBR33D app once (it needs Wi-Fi) to extract the file again, and reopen the game. If it still fails, reboot the Vita first.", (unsigned)sk);
     }
 
-    /* Only spin up the low-res FBO if the game's render res is BELOW native
-     * (graphics.txt (resolution) set it). Otherwise leave the direct-to-display path alone. */
+    /* Only create a render FBO for a selected size below the native display. */
     if (render_w < RS_NATIVE_W || render_h < RS_NATIVE_H) {
-        rs_init(render_w, render_h);
+        if (!rs_init(render_w, render_h))
+            fatal_loader_error("Not enough graphics memory for the game display.\n\nTo fix it: reboot the Vita and reopen the game. "
+                               "If it happens again, turn off overclock or overlay plugins and try once more.");
     }
 
-    /* Present-side frame cap from graphics.txt (read once, here, where file I/O
-     * is safe — NOT in gl_swap). */
+    /* Vblank cadence for every menu rate, including 24 = alternating 2/3
+     * vblanks. The display queue is asynchronous; it cannot supply a caller's
+     * missing wait. No early-wake fudge or catch-up debt after a slow frame. */
     {
         int fps = mcsm_cfg()->fps_cap;
         if (fps > 0 && fps <= 120) {
-                /* VBLANK-QUANTIZED PRESENT LOCK (2026-07-17): a plain 1000000/fps
-                 * period lands the sleep-release right ON a vblank boundary; adaptive
-                 * vsync then misses it by a hair and snaps to the NEXT vblank -> idle
-                 * 30fps frames were beating to 50ms (20fps). Quantize to the nearest
-                 * whole vblank count and UNDERSHOOT by ~2.5ms so the frame is always
-                 * ready before the target vblank and vsync catches it cleanly. This
-                 * makes fps_cap=30 (or 33) both resolve to a rock-steady 30fps. */
-                /* EXACT-TIMELINE PACING (2026-07-29). The quantize-to-whole-vblanks
-                 * rule above cannot express a rate whose period is not a whole
-                 * number of vblanks -- 24fps needs 60/24 = 2.5 -- so fps_cap=24
-                 * rounded to k=2 and silently delivered 30. Rates that are not
-                 * 60/N were therefore unreachable.
-                 *
-                 * Track the IDEAL presentation timeline instead of a fixed period:
-                 * advance a target timestamp by the exact fractional period each
-                 * frame and present at the first vblank at or after it. For 24fps
-                 * the targets land at 2.5, 5.0, 7.5, 10.0 vblanks, so vsync catches
-                 * them on vblanks 3, 5, 8, 10 -- a repeating 3:2:3:2 cadence
-                 * averaging exactly 24.000fps with no drift, which is precisely how
-                 * 24fps film is shown on 60Hz displays.
-                 *
-                 * Whole-vblank rates are unaffected: 30fps still lands on every 2nd
-                 * vblank and 20fps on every 3rd, identical to before, and they gain
-                 * drift-free long-term accuracy since the target advances by the
-                 * exact period rather than an integer approximation.
-                 *
-                 * g_present_period_us keeps its old meaning (nominal period, used
-                 * as the enable flag and for the catch-up clamp); the fractional
-                 * remainder rides alongside it. */
-                g_present_period_us  = 1000000 / fps;
-                g_present_period_rem = 1000000 % fps;   /* exact period = whole + rem/fps */
-                g_present_period_den = fps;
-                g_present_vb_whole   = (fps > 0 && fps <= 60 && (60 % fps) == 0) ? (60 / fps) : 0;
+            g_present_period_us = 1000000 / fps;
+            g_present_period_rem = 1000000 % fps;
+            g_present_period_den = fps;
+            g_present_vb_whole = fps <= 60 ? 60 / fps : 0;
+            g_present_vb_rem = fps <= 60 ? 60 % fps : 0;
         }
-        if (g_present_vb_whole > 0)
-            l_info("present frame-lock = %d vblanks/frame (%d fps, EXACT — paced by vblank count)",
-                   g_present_vb_whole, 60 / g_present_vb_whole);
-        else
-            l_info("present frame-lock = %d+%d/%d us per frame (fractional cadence — not a whole "
-                   "number of vblanks, so it rides a pulldown)", g_present_period_us,
-                   g_present_period_rem, g_present_period_den ? g_present_period_den : 1);
+        l_info("PACING: cap=%d; vblanks=%d+%d/%d; resolution=%dx%d", fps,
+               g_present_vb_whole, g_present_vb_rem, fps > 0 ? fps : 1,
+               render_w, render_h);
     }
 
     /* TROPHIES — must be here, and only here. sceNpTrophy's one-time setup dialog is
@@ -1509,7 +1878,17 @@ void gl_init() {
     }
 }
 
+static void targets_home(void);
 void gl_swap() {
+    mcsm_lifecycle_wait_foreground();
+    static int boot_complete;
+    if(!boot_complete) {
+        /* Settings were locked before loading. The first present also resets
+         * frame pacing after startup and shader/resource initialization. */
+        mcsm_boot_settings_finish();
+        boot_complete=1;
+        mcsm_present_timing_reset();
+    }
 #ifdef DEBUG_SOLOADER
     static unsigned int s_swap_counter = 0;
 #endif
@@ -1541,31 +1920,21 @@ void gl_swap() {
         s_power_tick_countdown--;
     }
     if (g_rs_active) {
-        /* Bilinear-upscale the low-res render into the native display, THEN present.
-         * draw FB is left at 0 so vglSwapBuffers presents the upscaled image.
-         *
-         * Y ORIENTATION IS vitaGL-VERSION DEPENDENT, so it is a runtime toggle.
-         * On the long-shipped lib (aa75c61) an FBO->FB0 blit did NOT flip while
-         * presenting FB0 directly DID, so this blit had to swap dstY0/dstY1 to come
-         * out upright. Upstream 96c41a1 changed the FBO-bind path in gxm.c from
-         * `glScissor(region...)` to `glViewport(gl_viewport...)`, and vitaGL applies
-         * the FBO Y-flip THROUGH the viewport transform (which is exactly what the
-         * adjacent `#ifndef HAVE_UNFLIPPED_FBOS change_cull_mode()` compensates for)
-         * -- so the content now arrives already flipped and our swap double-flips it,
-         * presenting the whole game upside-down.
-         *
-         * Rather than hardcode a guess that costs a full build+deploy round trip to
-         * correct, read it from graphics.txt: `blit_flip = 0` (no swap, correct for
-         * the new lib) or `1` (swap, correct for the old one). Default follows
-         * whichever lib this build links. */
+        /* Scale the selected target to the native display. The
+         * pinned archive supplies the FBO orientation; retain its tested blit
+         * direction and engine GL state restoration. */
         glBindFramebuffer(GL_READ_FRAMEBUFFER, g_rs_fbo);
         glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
+        /* A leftover UI scissor must not crop the full-screen upscale. */
+        const GLboolean scissor_on=glIsEnabled(GL_SCISSOR_TEST);
+        if(scissor_on)glDisable(GL_SCISSOR_TEST);
         if (g_rs_blit_flip)
             glBlitFramebuffer(0, 0, g_rs_w, g_rs_h, 0, RS_NATIVE_H, RS_NATIVE_W, 0,
                               GL_COLOR_BUFFER_BIT, g_rs_blit_filter);
         else
             glBlitFramebuffer(0, 0, g_rs_w, g_rs_h, 0, 0, RS_NATIVE_W, RS_NATIVE_H,
                               GL_COLOR_BUFFER_BIT, g_rs_blit_filter);
+        if(scissor_on)glEnable(GL_SCISSOR_TEST);
     }
     /* PRESENT-SIDE FRAME LOCK (anti-stutter 2026-06-30): the render thread
      * presents independently of the sim, so on a heavy 3D scene frames land at
@@ -1574,103 +1943,46 @@ void gl_swap() {
      * pace alone can't fix this — it doesn't gate the present). Enforce a steady
      * minimum present interval so the display rate is consistent (no beating).
      * Period = 1/graphics.txt fps_cap (e.g. 30 -> 33.3ms). A cap of 0 is off. */
+    const uint64_t perf_pacing = mcsm_perf_begin(PERF_PACING);
     if (g_present_period_us > 0 && g_present_vb_whole > 0) {
-        /* ★★★ EXACT PACING BY VBLANK COUNT. This is the whole fix.
-         *
-         * Every rate this port ships is a whole number of vblanks, so the frame's
-         * present slot is a COUNT, not a deadline in microseconds. sceDisplayGetVcount()
-         * is that count, straight from the display hardware, so scheduling against it
-         * cannot drift and cannot land on the wrong side of a boundary the way a sleep
-         * can.
-         *
-         * The subtlety that matters: vglSwapBuffers ALREADY waits one vblank (vsync is
-         * on). So to present on vblank N we must wake at N-1 and let the swap consume
-         * the last one. Waiting a fixed (target-1) here would be wrong whenever
-         * rendering has already eaten vblanks -- it would ADD to an over-budget frame
-         * and turn a 2-vblank cap into 3. Waiting `remaining-1`, computed from the live
-         * counter, is right in every case: a frame that is already late waits zero.
-         *
-         * Missed frames resync instead of accumulating debt, so a slow patch can never
-         * produce a catch-up burst afterwards. */
+        int vb = g_present_vb_whole;
+        g_present_vb_acc += g_present_vb_rem;
+        if (g_present_vb_acc >= g_present_period_den) {
+            g_present_vb_acc -= g_present_period_den;
+            ++vb;
+        }
         const unsigned vc = (unsigned)sceDisplayGetVcount();
-        const int vb = g_present_vb_whole;
-        if (!g_present_next_vc) g_present_next_vc = vc + (unsigned)vb;
 
-        int remaining = (int)(g_present_next_vc - vc);   /* signed: survives wraparound */
-
-        /* A normal target is at most one cadence ahead. Keep a little tolerance
-         * for an edge landing, but never hand WaitVblankStartMulti a stale huge
-         * unsigned count after LiveArea/system resume. Late frames keep their
-         * existing no-wait recovery behavior. */
-        if (remaining > vb * 2 + 2) {
-            g_present_next_vc = vc + (unsigned)vb;
-            remaining = vb;
-        } else if (remaining <= 0) {
-            remaining = 0;
+        if (!g_present_have_last_vc) {
+            /* First present of the session: go now, and start the cadence here. */
+            g_present_last_vc = vc - (unsigned)vb;
+            g_present_have_last_vc = 1;
         }
 
-        /* NEVER AUTO-DOWNSHIFT THE USER'S CAP.
-         *
-         * The old hysteresis widened `vb` after only four late frames and held the
-         * wider cadence for 90 frames. A 60 FPS request therefore became 30 after
-         * four ordinary >16.7 ms frames, then became 20 after four >33.3 ms frames.
-         * The same mechanism pulled a 30 FPS profile to 20 during a short busy patch
-         * and kept it there after the scene recovered. That is why every profile
-         * appeared hard-locked to 20 regardless of the selected cap.
-         *
-         * A cap is a maximum presentation cadence, not a dynamic quality governor.
-         * A genuinely slow frame can still miss its slot and present on a later
-         * vblank, but the following frame immediately targets the configured cadence
-         * again. This preserves natural 30/60 recovery without catch-up bursts. */
-
-        /* ★★ 2026-08-11 — HARD FLOOR ON THE GAP BETWEEN PRESENTS.
-         *
-         * The schedule above is a target, and a LATE frame was allowed through with no
-         * wait at all (`remaining <= 0` -> `remaining = 0`). That is how the display
-         * exceeded the cap: after a slow frame the next one could present just ONE
-         * vblank later, and the device histogram shows exactly that --
-         *     vblanks 1:12 2:446 3:110 5:31
-         * Twelve frames per six hundred displayed for 16.7ms on a 30fps cap. A cap
-         * that is only a schedule is not a cap.
-         *
-         * So gate on the LAST ACTUAL PRESENT rather than on the schedule. The next
-         * present may never happen fewer than `vb` vblanks after the previous one, no
-         * matter how far behind the target is. A slow frame can still take LONGER --
-         * that is a genuine drop and nothing can undo it -- but nothing can now make
-         * the display run faster than the cap, which is what "hardcore lock" means.
-         *
-         * Debt still cannot accumulate: the floor is measured from the last present,
-         * not from an ideal timeline, so a late frame resets the reference instead of
-         * owing anything back. */
-        static unsigned s_last_present_vc = 0;
-        static int      s_have_last_present = 0;
-
-        int wait = (remaining > 1) ? (remaining - 1) : 0;
-        if (s_have_last_present) {
-            /* Vblanks elapsed since the previous present, signed so wraparound is safe. */
-            const int since = (int)(vc - s_last_present_vc);
-            /* The swap itself consumes one vblank, so presenting now lands at vc+1. */
-            const int floor_wait = vb - since - 1;
-            if (floor_wait > wait) {
-                wait = floor_wait;
-            }
+        /* Signed so counter wraparound is a non-event. A negative or absurd value
+         * means the display counter was reset under us (suspend/resume, LiveArea):
+         * resync rather than hand WaitVblankStartMulti a huge count. */
+        int since = (int)(vc - g_present_last_vc);
+        if (since < 0 || since > vb * 8 + 8) {
+            since = vb;
         }
-        if (wait > 0) {
+
+        /* `since` is in [0, vb*8+8] after the guard, so wait <= vb by construction —
+         * there is no upper clamp here because none can ever fire. */
+        int wait = vb - since;
+        if (wait < 0) wait = 0;
+        if (wait > 0 && !mcsm_load_waiting()) {
             sceDisplayWaitVblankStartMulti((unsigned int)wait);
         }
 
-        /* Where this frame actually lands: the vblanks we waited, plus the one the
-         * swap consumes. Recorded as the reference for the next frame's floor. */
-        s_last_present_vc = vc + (unsigned)wait + 1u;
-        s_have_last_present = 1;
-
-        /* Schedule the next slot from the real present, so the target and the floor
-         * agree instead of drifting apart. */
-        g_present_next_vc = s_last_present_vc + (unsigned)g_present_vb_whole;
+        /* NEVER AUTO-DOWNSHIFT THE USER'S CAP. An older hysteresis widened `vb` after
+         * four late frames and held the wider cadence for ninety, so one busy patch
+         * pinned a 30 FPS profile at 20 and it never came back. A cap is a maximum
+         * presentation cadence, not a dynamic quality governor: a genuinely slow frame
+         * presents late, and the very next frame targets the configured cadence again. */
+        g_present_last_vc = (unsigned)sceDisplayGetVcount();
     } else if (g_present_period_us > 0) {
-        /* FRACTIONAL cap (24, 40, ...): no single vblank count expresses it, so keep the
-         * exact microsecond timeline with its remainder carry. Reachable only by hand
-         * from graphics.txt -- every shipped profile is a whole-vblank rate. */
+        /* Rates above the display refresh, if enabled in a future profile. */
         uint64_t pnow = sceKernelGetSystemTimeWide();
         if (!g_present_target_us) g_present_target_us = pnow;
         g_present_target_us += (uint64_t)g_present_period_us;
@@ -1681,15 +1993,14 @@ void gl_swap() {
                 g_present_target_us++;
             }
         }
-        if (pnow > g_present_target_us + (uint64_t)g_present_period_us) {
+        if (pnow > g_present_target_us) {
             g_present_target_us = pnow;
             g_present_rem_acc = 0;
         }
-        const uint64_t undershoot = 2500;
-        uint64_t wake = (g_present_target_us > undershoot) ?
-                        g_present_target_us - undershoot : 0;
-        if (pnow < wake) sceKernelDelayThread((SceUInt)(wake - pnow));
+        if (pnow < g_present_target_us)
+            sceKernelDelayThread((SceUInt)(g_present_target_us - pnow));
     }
+    mcsm_perf_end(PERF_PACING,perf_pacing,0);
     launch_state_mark_gl_phase(1);   /* in vglSwapBuffers (present) */
     /* ★★★ has_commondialog MUST be GL_TRUE WHILE THE IME IS UP, OR IT IS INVISIBLE.
      *
@@ -1711,12 +2022,41 @@ void gl_swap() {
     { extern int mcsm_ime_needs_compositing(void);
       extern int mcsm_trophies_setup_active(void);
       const int dlg = mcsm_ime_needs_compositing() || mcsm_trophies_setup_active();
-      vglSwapBuffers(dlg ? GL_TRUE : GL_FALSE); }
+      /* A power callback may have arrived during the pacing wait. Park before
+       * submitting and consume the reset on this owner after it resumes. */
+      mcsm_lifecycle_wait_foreground();
+      mcsm_present_timing_apply_reset();
+      /* The refresh wait inside the swap would hold the uploads up just the same. */
+      if (mcsm_cfg()->vsync) {
+          static int relaxed;
+          const int loading = mcsm_load_waiting();
+          if (loading != relaxed) vglWaitVblankStart(loading ? GL_FALSE : GL_TRUE);
+          relaxed = loading;
+      }
+#if defined(DEBUG_SOLOADER) && !defined(USE_PVR_PSP2)
+      { extern void mcsm_texture_memory_report(void); static unsigned swaps; if (++swaps % 600u == 0) mcsm_texture_memory_report(); }
+#endif
+      mcsm_perf_submit();
+      const uint64_t perf_swap=mcsm_perf_begin(PERF_SWAP);
+      vglSwapBuffers(dlg ? GL_TRUE : GL_FALSE);
+      targets_home();
+      mcsm_frame_shown();
+      mcsm_perf_end(PERF_SWAP,perf_swap,0); }
+    mcsm_setup_release_after_present();
     launch_state_mark_gl_phase(0);   /* present returned */
+    /* Nothing to record here. The pacing reference is the SUBMIT instant, taken just
+     * before the swap above; sampling the counter again after vglSwapBuffers returns
+     * measures when the display QUEUE accepted the frame, which on a queue that is not
+     * saturated is the same instant and on one that is saturated is an arbitrary
+     * number of vblanks later. Using it as "the actual present" is what let the next
+     * frame through early and uncapped the presenter. */
     if (g_rs_active) {
         glBindFramebuffer(GL_FRAMEBUFFER, g_rs_fbo); /* next frame renders into the FBO again */
     }
+    /* Whole-system health block, ~every 30s. One increment and one compare per frame;
+     * everything else is behind the interval. See utils/health.h. */
 #ifdef DEBUG_SOLOADER
+    mcsm_health_tick();
     s_swap_counter++;
 #endif
 
@@ -1732,15 +2072,74 @@ void gl_swap() {
             /* Publish the true present cadence for the clock governor (every frame,
              * all builds — NOT gated by logging). */
             g_mcsm_present_dt_us = (dt_us > 0xFFFFFFFFULL) ? 0xFFFFFFFFu : (uint32_t)dt_us;
+
+            /* The engine's 64-sample mAverageFrameTime is based on its own loop and
+             * can stay near 33ms while the display queue misses several vblanks. Keep
+             * a short rolling mean of what was actually presented for the player-
+             * visible FPS query. A hard stall remains visible for 30 real frames
+             * instead of disappearing behind the cap's many good samples. */
+            {
+                const uint32_t sample = (dt_us > 0xFFFFFFFFULL)
+                                      ? 0xFFFFFFFFu : (uint32_t)dt_us;
+                if (g_present_fps_count == PRESENT_FPS_WINDOW) {
+                    g_present_fps_sum_us -= g_present_fps_ring[g_present_fps_pos];
+                } else {
+                    g_present_fps_count++;
+                }
+                g_present_fps_ring[g_present_fps_pos] = sample;
+                g_present_fps_sum_us += sample;
+                g_present_fps_pos = (g_present_fps_pos + 1u) % PRESENT_FPS_WINDOW;
+                g_present_fps_mean_us = g_present_fps_count == PRESENT_FPS_WINDOW
+                    ? (uint32_t)(g_present_fps_sum_us / PRESENT_FPS_WINDOW)
+                    : (g_present_fps_count ? (uint32_t)(g_present_fps_sum_us / g_present_fps_count) : 0u);
+            }
+
+            /* ★★★ 2026-08-19 — ACCUMULATE THE DISTRIBUTION, BECAUSE ONE SAMPLE LIES.
+             *
+             * The health block used to print g_mcsm_present_dt_us directly: the interval
+             * of whichever single frame happened to be the last one before the report
+             * fired. The player reported "says 30 but feels like 20" and was exactly
+             * right -- across 120 reports in one session, 81 said 29.9fps and 16 said
+             * 30.0, while the game was visibly hitching. A cap-limited presenter spends
+             * most of its frames sitting ON the cap, so a random sample almost always
+             * catches a good one, and the bad frames -- the only ones anyone can feel --
+             * were invisible by construction.
+             *
+             * An average would not fix it either: 29 good frames and one 300ms stall
+             * still averages near the cap. What the eye responds to is the WORST frames
+             * and how many there are, so record the max and count the ones that missed
+             * the cap outright. Four adds and two compares per frame. */
 #ifdef DEBUG_SOLOADER
+            g_pace_sum_us += dt_us;
+            g_pace_count++;
+            if (dt_us > g_pace_max_us) g_pace_max_us = (uint32_t)dt_us;
+            if (dt_us < g_pace_min_us || g_pace_min_us == 0u) g_pace_min_us = (uint32_t)dt_us;
+            {
+                /* "Late" = took more than 1.5x the target period. At a 30 cap that is
+                 * anything over 50ms, i.e. a frame that visibly did not arrive on time. */
+                const uint32_t target = (g_present_period_us > 0) ?
+                                        (uint32_t)g_present_period_us : 33333u;
+                if (dt_us > (uint64_t)target + (target / 2u)) g_pace_late++;
+                if (dt_us > (uint64_t)target * 3u) g_pace_stall++;
+            }
             uint32_t dt_ms = (uint32_t)(dt_us / 1000ULL);
-            /* DIAG: log gameplay DIPS (>40ms = <25fps), throttled 1-in-16 to avoid
-             * self-slowing, WITH draws/verts + VRAM so we can read CPU-vs-GPU-vs-VRAM. */
+            /* The pacing histogram and health window already count every 50ms miss.
+             * Logging one of those every 16 frames produced 265 synchronous
+             * DIP-RENDER writes in r167 and perturbed the logging build itself. Keep
+             * every hard stall, otherwise sample only >=4-vblank frames. */
             static unsigned s_dipc = 0;
-            if (dt_ms > 40U && (s_dipc++ & 0xFU) == 0U) {
-                l_info("DIP-RENDER frame=%u dt=%ums draws=%u verts=%lu VRAM=%uKB RAM=%uKB",
+            if (dt_ms >= 250U || (dt_ms > 66U && (s_dipc++ & 0x3FU) == 0U)) {
+                size_t free_vram,free_ram;
+                const int vram_valid=mcsm_gpu_memory_free(VGL_MEM_VRAM,&free_vram);
+                const int ram_valid=mcsm_gpu_memory_free(VGL_MEM_RAM,&free_ram);
+                char vram_text[32],ram_text[32];
+                if(vram_valid)snprintf(vram_text,sizeof(vram_text),"%uKB",(unsigned)(free_vram/1024u));
+                else snprintf(vram_text,sizeof(vram_text),"unknown");
+                if(ram_valid)snprintf(ram_text,sizeof(ram_text),"%uKB",(unsigned)(free_ram/1024u));
+                else snprintf(ram_text,sizeof(ram_text),"unknown");
+                l_info("DIP-RENDER frame=%u dt=%ums draws=%u verts=%lu VRAM=%s RAM=%s",
                        s_swap_counter, dt_ms, g_frame_draw_calls, g_frame_draw_verts,
-                       (unsigned)(vglMemFree(VGL_MEM_VRAM) / 1024u), (unsigned)(vglMemFree(VGL_MEM_RAM) / 1024u));
+                       vram_text,ram_text);
             }
 
             /* ★ PACING HISTOGRAM -- what the frame rate FEELS like, not what it
@@ -1781,6 +2180,9 @@ void gl_swap() {
                            p95, p95 ? 60U / p95 : 0U, s_max_ms,
                            s_bucket[1], s_bucket[2], s_bucket[3], s_bucket[4],
                            s_bucket[5], s_bucket[6], s_bucket[7], s_bucket[0]);
+                    l_info("CROWD: uniform_same=%u writes=%u split_hits=%u split_misses=%u (cumulative)",
+                           g_uniform_value_same, g_uniform_value_write,
+                           g_uniform_split_hits, g_uniform_split_misses);
                     for (uint32_t i = 0; i < 8U; i++) s_bucket[i] = 0;
                     s_n = 0; s_max_ms = 0; s_sum_ms = 0;
                 }
@@ -1789,6 +2191,23 @@ void gl_swap() {
         }
         g_present_last_us = now_us;
 #ifdef DEBUG_SOLOADER
+        mcsm_perf_draws(g_frame_draw_calls,(unsigned)g_frame_draw_verts);
+        mcsm_uniform_pack_publish();
+        {
+            /* One dropped frame is invisible to every average. Compare each
+             * frame with BOTH neighbours and name any the engine or a guard cut. */
+            static unsigned before, middle, rejected_before, drops;
+            const unsigned now = g_frame_draw_calls;
+            const unsigned rejected = g_draws_rejected[0] + g_draws_rejected[1] + g_draws_rejected[2];
+            const unsigned least = before < now ? before : now;
+            if (least > 60u && middle < least - least / 5u && drops++ < 200u)
+                l_warn("DRAWDROP frame=%u draws %u -> %u -> %u", s_swap_counter - 1u, before, middle, now);
+            if (rejected != rejected_before && drops++ < 200u)
+                l_warn("DRAWREJECT frame=%u new=%u index=%u vertex=%u fbo=%u", s_swap_counter,
+                       rejected - rejected_before, g_draws_rejected[0], g_draws_rejected[1], g_draws_rejected[2]);
+            rejected_before = rejected; before = middle; middle = now;
+        }
+        mcsm_gxm_state_publish();
         g_frame_draw_calls = 0;
         g_frame_draw_verts = 0;
 #endif
@@ -1802,11 +2221,15 @@ void gl_swap() {
          * exhausts when the 3D diorama loads (textures are tiny ~20MB, so the
          * CDRAM/phycont stall is from vitaGL's vertex/uniform/param pools or
          * geometry). VRAM=CDRAM, RAM=USER_RW, SLOW=PHYCONT. */
-        l_info("gl_swap count=%u VGLfree: VRAM=%uKB RAM=%uKB PHYCONT=%uKB",
-               s_swap_counter,
-               (unsigned)(vglMemFree(VGL_MEM_VRAM) / 1024u),
-               (unsigned)(vglMemFree(VGL_MEM_RAM) / 1024u),
-               (unsigned)(vglMemFree(VGL_MEM_SLOW) / 1024u));
+        char values[3][32];
+        for(unsigned i=0;i<3;i++) {
+            size_t available;
+            if(mcsm_gpu_memory_free((vglMemType)i,&available))
+                snprintf(values[i],sizeof(values[i]),"%uKB",(unsigned)(available/1024u));
+            else snprintf(values[i],sizeof(values[i]),"unknown");
+        }
+        l_info("gl_swap count=%u VGLfree: VRAM=%s RAM=%s PHYCONT=%s",
+               s_swap_counter,values[0],values[1],values[2]);
     }
     /* LOW-VRAM EARLY WARNING (2026-07-25). The engine never calls glDeleteTextures
      * and vitaGL's texture eviction is deliberately disabled (enabling it deleted
@@ -1827,26 +2250,29 @@ void gl_swap() {
          * not have been due until frame 2048 -- roughly 51 seconds later at the
          * 20fps those scenes actually run. The pools went from 80MB/38MB to
          * 277KB/1762KB and froze in between two samples, so the one signal for
-         * this failure mode observed almost none of it. One vglMemFree per 64
+         * this failure mode observed almost none of it. One validated heap query per64
          * presents is nothing next to missing the event entirely. */
         if ((s_swap_counter & 0x3fU) == 0U) {
-            const unsigned free_kb = (unsigned)(vglMemFree(VGL_MEM_VRAM) / 1024u);
-            unsigned level = (free_kb < 4096u) ? 2u : (free_kb < 16384u) ? 1u : 0u;
-            if (level > s_vram_warn_level) {
-                s_vram_warn_level = level;
-                l_warn("VRAM LOW: %uKB free (texture memory only grows on this port; "
-                       "uploads may start failing). frame=%u", free_kb, s_swap_counter);
-            } else if (level < s_vram_warn_level) {
-                /* Re-arm on ANY improvement, not just a full recovery to level 0.
-                 * The old test was `level == 0`, so a 2 -> 1 recovery left the latch
-                 * stuck at 2 and a later re-entry into the <4MB band logged NOTHING:
-                 * `level > s_vram_warn_level` was 2 > 2 = false. That silently
-                 * discarded every warning after the first, which matters because this
-                 * is the only signal for the failure mode that froze the r85 session
-                 * (VRAM 206KB, RAM 142KB, renderer stalled). Latching down to the
-                 * current level keeps one-warning-per-crossing while ensuring each
-                 * fresh descent is reported. */
-                s_vram_warn_level = level;
+            size_t free_bytes;
+            if(mcsm_gpu_memory_free(VGL_MEM_VRAM,&free_bytes)) {
+                const unsigned free_kb = (unsigned)(free_bytes / 1024u);
+                unsigned level = (free_kb < 4096u) ? 2u : (free_kb < 16384u) ? 1u : 0u;
+                if (level > s_vram_warn_level) {
+                    s_vram_warn_level = level;
+                    l_warn("VRAM LOW: %uKB free (texture memory only grows on this port; "
+                           "uploads may start failing). frame=%u", free_kb, s_swap_counter);
+                } else if (level < s_vram_warn_level) {
+                    /* Re-arm on ANY improvement, not just a full recovery to level 0.
+                     * The old test was `level == 0`, so a 2 -> 1 recovery left the latch
+                     * stuck at 2 and a later re-entry into the <4MB band logged NOTHING:
+                     * `level > s_vram_warn_level` was 2 > 2 = false. That silently
+                     * discarded every warning after the first, which matters because this
+                     * is the only signal for the failure mode that froze the r85 session
+                     * (VRAM 206KB, RAM 142KB, renderer stalled). Latching down to the
+                     * current level keeps one-warning-per-crossing while ensuring each
+                     * fresh descent is reported. */
+                    s_vram_warn_level = level;
+                }
             }
         }
     }
@@ -1854,16 +2280,16 @@ void gl_swap() {
 }
 #endif /* !USE_PVR_PSP2 */
 
-/* The ONLY reason this wrapper exists: drop the loader's cached byte-size for each
- * name before GL is free to hand it to a different buffer. Without it a recycled name
- * whose new size coincidentally matches the old one takes the no-allocation
- * glBufferSubData path on its first upload and writes into storage that was never
- * allocated for it. Everything else is a straight pass-through. */
+/* Native builds route all deletion, including loader-owned spares, through the
+ * shared name/reference guard. It also invalidates cached byte sizes exactly
+ * once before physical name reuse. PVR retains its independent driver lifetime. */
 void glDeleteBuffers_soloader(GLsizei n, const GLuint *buffers) {
+#ifdef USE_PVR_PSP2
     extern void mcsm_vb_forget_gl_buffer(unsigned int name);
     if (buffers) {
         for (GLsizei i = 0; i < n; i++) mcsm_vb_forget_gl_buffer((unsigned int)buffers[i]);
     }
+#endif
     glDeleteBuffers(n, buffers);
 }
 
@@ -1893,6 +2319,15 @@ void glGenVertexArraysOES_soloader(GLsizei n, GLuint *arrays) {
 
 void glDrawElementsInstancedEXT_soloader(GLenum mode, GLsizei count, GLenum type,
                                          const void *indices, GLsizei instancecount) {
+    extern GLenum vgl_error;
+    if(instancecount<0){vgl_error=GL_INVALID_VALUE;return;}
+    if(mode>GL_POLYGON){vgl_error=GL_INVALID_ENUM;return;}
+    if(!mcsm_buffer_index_range_valid(count,type,indices))return;
+    if(!count || !instancecount)return;
+#ifndef USE_PVR_PSP2
+    if(!mcsm_buffer_vertex_inputs_valid())return;
+    if(!mcsm_framebuffer_draw_valid())return;
+#endif
 #ifdef USE_PVR_PSP2
     glDrawElementsInstancedEXT(mode, count, type, indices, instancecount);
 #else
@@ -1976,6 +2411,9 @@ static GLenum g_diag_active_texture = GL_TEXTURE0;
 #endif
 static int g_diag_active_texture_index = 0;
 static GLuint g_diag_bound_texture_2d[GL_DIAG_TEX_UNIT_CAP];
+/* Functional upload/filter/depth bookkeeping follows the ACTIVE unit's 2D
+ * binding, not whichever unit most recently called glBindTexture. */
+static GLuint s_texlru_bound = 0;
 
 /* ★ ALL THREE REDUNDANT-CALL DEDUPS ARE NOW GONE, EACH RETIRED BY MEASUREMENT.
  * The skip counters added on 2026-07-30 existed to answer "does this ever fire", and
@@ -2026,6 +2464,8 @@ static uint8_t g_tex_pot[GL_TEX_POT_CAP];
  * PVR eviction and the public glDeleteTextures wrapper both use the same reset so
  * a recycled GL name can never inherit POT, wrap, or shim state. */
 static void texture_name_forget(GLuint id);
+static void dsamp_unmark(GLuint id);
+static void depthtex_forget(GLuint id);
 
 static int gl_is_pow2(GLsizei v) {
     return v > 0 && (v & (v - 1)) == 0;
@@ -2074,11 +2514,15 @@ MCSM_DIAG_HELPER static int gl_sampler_diag_should_log(unsigned int count, GLenu
 void glActiveTexture_soloader(GLenum texture) {
     MCSM_DIAG_COUNT(s_count);
     const int texture_index = gl_texture_unit_index(texture);
+#ifndef USE_PVR_PSP2
+    if(texture_index<0) {extern GLenum vgl_error;vgl_error=GL_INVALID_ENUM;return;}
+#endif
 
 #if MCSM_FAST_FINAL_RUNTIME
     glActiveTexture(texture);
     if (texture_index >= 0) {
         g_diag_active_texture_index = texture_index;
+        s_texlru_bound = g_diag_bound_texture_2d[texture_index];
     }
 #else
     GLenum pre_err = drain_gl_errors_limited();
@@ -2088,6 +2532,7 @@ void glActiveTexture_soloader(GLenum texture) {
     if (err == GL_NO_ERROR && texture_index >= 0) {
         g_diag_active_texture = texture;
         g_diag_active_texture_index = texture_index;
+        s_texlru_bound = g_diag_bound_texture_2d[texture_index];
     }
 
     if (gl_sampler_diag_should_log(s_count, pre_err, err)) {
@@ -2118,7 +2563,6 @@ void glActiveTexture_soloader(GLenum texture) {
  * ------------------------------------------------------------------------- */
 /* The currently bound id is functional state used by texture conversion, POT/wrap,
  * depth-texture emulation, and upload paths on both backends. */
-static GLuint s_texlru_bound = 0;
 
 /* vitaGL reclaim is deliberately disabled after three device-proven corruption
  * failures. Do not keep paying an 8192-entry LRU hash probe on every bind for a
@@ -2466,6 +2910,9 @@ static inline void texlru_forget(GLuint id) { (void)id; }
 
 void glBindTexture_soloader(GLenum target, GLuint texture) {
     MCSM_DIAG_COUNT(s_count);
+#ifndef USE_PVR_PSP2
+    if(!mcsm_texture_bind_valid(target,texture))return;
+#endif
 
     const int active_idx = g_diag_active_texture_index;
 #if MCSM_FAST_FINAL_RUNTIME
@@ -2586,6 +3033,15 @@ void glVertexAttribPointer_soloader(GLuint index, GLint size, GLenum type,
 }
 
 void glDrawArrays_soloader(GLenum mode, GLint first, GLsizei count) {
+    extern GLenum vgl_error;
+    if (first < 0 || count < 0) { vgl_error = GL_INVALID_VALUE; return; }
+    /* Preserve all ten primitive modes accepted by this pinned GL driver. */
+    if (mode > GL_POLYGON) { vgl_error = GL_INVALID_ENUM; return; }
+    if (!count) return;
+#ifndef USE_PVR_PSP2
+    if (!mcsm_buffer_vertex_inputs_valid()) REJECT_DRAW(1);
+    if (!mcsm_framebuffer_draw_valid()) REJECT_DRAW(2);
+#endif
     MCSM_DIAG_COUNT(s_count);
 #ifdef DEBUG_SOLOADER
     g_frame_draw_calls++; g_frame_draw_verts += (unsigned long)count;
@@ -2595,7 +3051,9 @@ void glDrawArrays_soloader(GLenum mode, GLint first, GLsizei count) {
 #ifdef DEBUG_SOLOADER
     launch_state_mark_draw((unsigned)mode, (int)count, 0u, (int)g_uniform_current_program);
 #endif
-    glDrawArrays(mode, first, count);
+    { const uint64_t sample = mcsm_perf_draw_begin();
+      glDrawArrays(mode, first, count);
+      mcsm_perf_draw_end(sample); }
     /* per-draw mark_gl_phase(0) dropped (2026-07-17): the present already refreshes
      * the watchdog phase/timestamp each frame; skip 2 syscalls/draw. */
 #else
@@ -2626,17 +3084,175 @@ void glDrawArrays_soloader(GLenum mode, GLint first, GLsizei count) {
 #endif
 }
 
+#if defined(DEBUG_SOLOADER) && !defined(USE_PVR_PSP2)
+/* A pair of pupils is the only character part with twelve corners. Shows which
+ * picture each pair was really drawn with. */
+volatile int g_mcsm_eye_draws, g_mcsm_eye_mode, g_mcsm_no_outline, g_mcsm_logo_draws;
+/* One frame's draws: how many corners each took and into which target. */
+static struct { int count; GLint program, target, elements, depth, mask, blend; unsigned width; } draw_list[1400];
+extern uint32_t vgl_framecount;
+static unsigned draw_list_used; static unsigned long draw_list_frame;
+static void draw_list_note(GLsizei count) {
+    if (!draw_list_used) draw_list_frame = vgl_framecount;
+    if (draw_list_frame != vgl_framecount || draw_list_used == 1400) {
+        unsigned long all = 0;
+        for (unsigned i = 0; i < draw_list_used; ++i) all += (unsigned long)draw_list[i].count;
+        l_info("DRAWS: %u draws, %lu corners", draw_list_used, all);
+        /* Draws of one mesh with one program: how often, how many corners. */
+        static unsigned char done[1400]; memset(done, 0, sizeof(done));
+        for (unsigned i = 0; i < draw_list_used; ++i) {
+            if (done[i]) continue;
+            unsigned n = 0, small = 0; unsigned long c = 0;
+            for (unsigned j = i; j < draw_list_used; ++j)
+                if (!done[j] && draw_list[j].elements == draw_list[i].elements && draw_list[j].program == draw_list[i].program &&
+                    draw_list[j].target == draw_list[i].target && draw_list[j].blend == draw_list[i].blend) {
+                    done[j] = 1; ++n; c += (unsigned long)draw_list[j].count; small += draw_list[j].count < 100;
+                }
+            if (n >= 5) l_info("DRAWS: group mesh=%x program=%d target=%x cull=%d mask=%d blend=%x draws=%u corners=%lu under100=%u",
+                               (unsigned)draw_list[i].elements, draw_list[i].program, (unsigned)draw_list[i].target, draw_list[i].depth >> 16,
+                               draw_list[i].mask, (unsigned)draw_list[i].blend, n, c, small);
+        }
+        for (unsigned k = 0; k < 40 && k < draw_list_used; ++k) {
+            unsigned best = 0;
+            for (unsigned i = 1; i < draw_list_used; ++i) if (draw_list[i].count > draw_list[best].count) best = i;
+            l_info("DRAWS: #%u corners=%d program=%d target=%d picture=%u mesh=%x depth=%x cull=%d mask=%d blend=%x", best, draw_list[best].count, draw_list[best].program, draw_list[best].target, draw_list[best].width,
+                   (unsigned)draw_list[best].elements, (unsigned)draw_list[best].depth & 0xFFFFu, draw_list[best].depth >> 16, draw_list[best].mask, (unsigned)draw_list[best].blend);
+            draw_list[best].count = 0;
+        }
+        draw_list_used = 0; g_mcsm_eye_mode &= ~8;
+        return;
+    }
+    GLint active = 0; glGetIntegerv(GL_ACTIVE_TEXTURE, &active);
+    glGetIntegerv(GL_CURRENT_PROGRAM, &draw_list[draw_list_used].program);
+    glGetIntegerv(GL_FRAMEBUFFER_BINDING, &draw_list[draw_list_used].target);
+    glGetIntegerv(GL_ELEMENT_ARRAY_BUFFER_BINDING, &draw_list[draw_list_used].elements);
+    GLint v = 0; GLboolean m[4] = {1, 1, 1, 1}; GLboolean d = 1;
+    glGetIntegerv(GL_DEPTH_FUNC, &v); draw_list[draw_list_used].depth = v;
+    if (glIsEnabled(GL_CULL_FACE)) { glGetIntegerv(GL_CULL_FACE_MODE, &v); draw_list[draw_list_used].depth |= (v == GL_FRONT ? 1 : 2) << 16; }
+    glGetBooleanv(GL_COLOR_WRITEMASK, m); glGetBooleanv(GL_DEPTH_WRITEMASK, &d);
+    draw_list[draw_list_used].mask = (m[0] != 0) + (m[3] != 0) * 10 + (d != 0) * 100;
+    draw_list[draw_list_used].blend = 0;
+    if (glIsEnabled(GL_BLEND)) { glGetIntegerv(GL_BLEND_DST_RGB, &v); draw_list[draw_list_used].blend = 0x10000 | v; }
+    glActiveTexture(GL_TEXTURE0);
+    SceGxmTexture *t = vglGetGxmTexture(GL_TEXTURE_2D);
+    draw_list[draw_list_used].width = t ? sceGxmTextureGetWidth(t) : 0;
+    glActiveTexture((GLenum)active);
+    draw_list[draw_list_used++].count = count;
+}
+/* What the GPU time is spent on: the same shot with parts of the work left out,
+ * 20 frames each, four rounds. Returns 1 when this draw is to be skipped. */
+static int draw_compare(GLsizei count) {
+    static const char *const names[5] = {"all", "one-pixel", "no-10000+", "no-scenery-outline", "no-1000+"};
+    static unsigned long frame, taken[5]; static unsigned step, used, counts[5]; static uint64_t last; static GLint view[4];
+    if (frame != vgl_framecount) {
+        const uint64_t now = sceKernelGetSystemTimeWide(); const unsigned k = (step / 20u) % 5u;
+        frame = vgl_framecount;
+        if (step % 20u >= 5u && last) { taken[k] += (unsigned long)(now - last); counts[k]++; }
+        last = now; ++step; (void)used;
+        if (k == 1 && step % 20u == 0) glViewport(view[0], view[1], view[2], view[3]);
+        if (step >= 400u) {
+            for (unsigned i = 0; i < 5; ++i) l_info("GPUCOMPARE: %s %lu us (%u)", names[i], counts[i] ? taken[i] / counts[i] : 0, counts[i]);
+            memset(taken, 0, sizeof(taken)); memset(counts, 0, sizeof(counts)); step = 0; last = 0; g_mcsm_eye_mode &= ~16;
+            return 0;
+        }
+    }
+    const unsigned k = (step / 20u) % 5u;
+    g_mcsm_no_outline = k == 3;
+    if (k == 1) { GLint now[4] = {0}; glGetIntegerv(GL_VIEWPORT, now); if (now[2] > 1) { memcpy(view, now, sizeof(view)); glViewport(0, 0, 1, 1); } }
+    return (k == 2 && count >= 10000) || (k == 4 && count >= 1000);
+}
+static void eye_draw_report(void) {
+    GLint active = 0, program = 0, face = 0;
+    g_mcsm_eye_draws--;
+    glGetIntegerv(GL_ACTIVE_TEXTURE, &active);
+    glGetIntegerv(GL_CURRENT_PROGRAM, &program);
+    glGetIntegerv(GL_FRONT_FACE, &face);
+    char text[160]; int at = 0; text[0] = 0;
+    for (unsigned unit = 0; unit < 4; ++unit) {
+        glActiveTexture(GL_TEXTURE0 + unit);
+        SceGxmTexture *t = vglGetGxmTexture(GL_TEXTURE_2D);
+        const uint32_t *d = t ? sceGxmTextureGetData(t) : NULL;
+        if (d) at += snprintf(text + at, sizeof(text) - (size_t)at, " [%u] %ux%u fmt=%X %08X", unit, sceGxmTextureGetWidth(t), sceGxmTextureGetHeight(t), (unsigned)sceGxmTextureGetFormat(t), (unsigned)d[0]);
+    }
+    glActiveTexture((GLenum)active);
+    l_info("EYEDRAW: program=%d cull=%d face=%X depth=%d blend=%d%s", program, glIsEnabled(GL_CULL_FACE), (unsigned)face, glIsEnabled(GL_DEPTH_TEST), glIsEnabled(GL_BLEND), text);
+}
+/* Diagnostics: full state of one draw (used for the Ep5 logo's outline shell,
+ * 884 triangles, and its letter sets), plus the program's shader sources. */
+/* QTE probe filter: only draws whose first texture unit holds the 256x256 stone sheet. */
+static int qte_stone_bound(void) {
+    GLint active = 0; glGetIntegerv(GL_ACTIVE_TEXTURE, &active);
+    glActiveTexture(GL_TEXTURE0);
+    SceGxmTexture *t = vglGetGxmTexture(GL_TEXTURE_2D);
+    int ok = t && sceGxmTextureGetWidth(t) == 256 && sceGxmTextureGetHeight(t) == 256 && (unsigned)sceGxmTextureGetFormat(t) == 0x2002000u;
+    glActiveTexture((GLenum)active);
+    return ok;
+}
+static void logo_draw_report(GLsizei count) {
+    GLint active = 0, program = 0, face = 0, mode = 0, dfunc = 0, src = 0, dst = 0;
+    GLboolean dmask = 1, cmask[4] = {1, 1, 1, 1};
+    glGetIntegerv(GL_ACTIVE_TEXTURE, &active);
+    glGetIntegerv(GL_CURRENT_PROGRAM, &program);
+    glGetIntegerv(GL_FRONT_FACE, &face); glGetIntegerv(GL_CULL_FACE_MODE, &mode);
+    glGetIntegerv(GL_DEPTH_FUNC, &dfunc); glGetBooleanv(GL_DEPTH_WRITEMASK, &dmask);
+    glGetBooleanv(GL_COLOR_WRITEMASK, cmask);
+    glGetIntegerv(GL_BLEND_SRC_RGB, &src); glGetIntegerv(GL_BLEND_DST_RGB, &dst);
+    char text[400]; int at = 0; text[0] = 0;
+    for (unsigned unit = 0; unit < 8 && at < (int)sizeof(text) - 64; ++unit) {
+        glActiveTexture(GL_TEXTURE0 + unit);
+        SceGxmTexture *t = vglGetGxmTexture(GL_TEXTURE_2D);
+        const uint32_t *d = t ? sceGxmTextureGetData(t) : NULL;
+        if (d) at += snprintf(text + at, sizeof(text) - (size_t)at, " [%u]%ux%u f=%X %08X", unit, sceGxmTextureGetWidth(t), sceGxmTextureGetHeight(t), (unsigned)sceGxmTextureGetFormat(t), (unsigned)d[0]);
+    }
+    glActiveTexture((GLenum)active);
+    l_info("LOGODRAW: n=%d prog=%d cull=%d mode=%X face=%X depth=%d func=%X dmask=%d cmask=%d%d%d%d blend=%d %X/%X%s", (int)count, program,
+           glIsEnabled(GL_CULL_FACE), (unsigned)mode, (unsigned)face, glIsEnabled(GL_DEPTH_TEST), (unsigned)dfunc, dmask, cmask[0], cmask[1], cmask[2], cmask[3],
+           glIsEnabled(GL_BLEND), (unsigned)src, (unsigned)dst, text);
+    static GLint dumped[16]; static unsigned ndumped;
+    for (unsigned i = 0; i < ndumped; ++i) if (dumped[i] == program) return;
+    if (ndumped >= 16) return;
+    dumped[ndumped++] = program;
+    GLuint sh[4]; GLsizei n = 0; glGetAttachedShaders((GLuint)program, 4, &n, sh);
+    sceIoMkdir(DATA_PATH "logging/cooked", 0777);
+    for (GLsizei i = 0; i < n; ++i) {
+        shader_diag_entry *e = get_shader_diag_entry(sh[i], 0);
+        if (!e || !e->owned_source) continue;
+        char p[96]; snprintf(p, sizeof(p), DATA_PATH "logging/cooked/logo_p%d_s%u.glsl", program, (unsigned)sh[i]);
+        SceUID fd = sceIoOpen(p, SCE_O_WRONLY | SCE_O_CREAT | SCE_O_TRUNC, 0777);
+        if (fd >= 0) { sceIoWrite(fd, e->owned_source, e->owned_source_len); sceIoClose(fd); }
+    }
+}
+#endif
 void glDrawElements_soloader(GLenum mode, GLsizei count, GLenum type, const void *indices) {
+    extern GLenum vgl_error;
+    if (mode > GL_POLYGON) { vgl_error = GL_INVALID_ENUM; return; }
+    if (!mcsm_buffer_index_range_valid(count, type, indices)) REJECT_DRAW(0);
+    if (!count) return;
+#ifndef USE_PVR_PSP2
+    if (!mcsm_buffer_vertex_inputs_valid()) REJECT_DRAW(1);
+    if (!mcsm_framebuffer_draw_valid()) REJECT_DRAW(2);
+#endif
     MCSM_DIAG_COUNT(s_count);
 #ifdef DEBUG_SOLOADER
     g_frame_draw_calls++; g_frame_draw_verts += (unsigned long)count;
+#endif
+#if defined(DEBUG_SOLOADER) && !defined(USE_PVR_PSP2)
+    if (count == 12 && g_mcsm_eye_draws > 0) eye_draw_report();
+    /* Ep5 logo: outline shell (2652) and two letter sets (507, 312). */
+    if ((count == 2652 || count == 507 || count == 312) && g_mcsm_logo_draws > 0) { g_mcsm_logo_draws--; logo_draw_report(count); }
+    /* QTE face button (Up symbol 942, Down 390, Right 1038, Left 144): own budget. */
+    { static int qte_left = 200; if ((count == 942 || count == 390 || count == 1038 || count == 180) && qte_left > 0 && g_mcsm_logo_draws > 0 && qte_stone_bound()) { qte_left--; logo_draw_report(count); } }
+    if (g_mcsm_eye_mode & 8) draw_list_note(count);
+    if ((g_mcsm_eye_mode & 16) && draw_compare(count)) return;
 #endif
 
 #if MCSM_FAST_FINAL_RUNTIME
 #ifdef DEBUG_SOLOADER
     launch_state_mark_draw((unsigned)mode, (int)count, (unsigned)type, (int)g_uniform_current_program);
 #endif
-    glDrawElements(mode, count, type, indices);
+    { const uint64_t sample = mcsm_perf_draw_begin();
+      glDrawElements(mode, count, type, indices);
+      mcsm_perf_draw_end(sample); }
     /* per-draw mark_gl_phase(0) dropped (2026-07-17): present refreshes the watchdog
      * phase/timestamp each frame; skip 2 syscalls/draw. */
 #else
@@ -2690,8 +3306,47 @@ void glDrawElements_soloader(GLenum mode, GLsizei count, GLenum type, const void
  * no_state_dedup.txt escape hatch and the shadow-invalidation contract with it.
  * If this is ever reinstated, put the counter back at the same time -- an unmeasured
  * dedup is how all three of these survived this long. */
+static atomic_uint blend_identity_elisions;
+static void opaque_identity_blend(void) {
+#ifndef USE_PVR_PSP2
+    extern unsigned char blend_info[];
+    SceGxmBlendInfo info;
+    memcpy(&info,blend_info,sizeof(info));
+    if(info.colorFunc==SCE_GXM_BLEND_FUNC_ADD && info.alphaFunc==SCE_GXM_BLEND_FUNC_ADD &&
+       info.colorSrc==SCE_GXM_BLEND_FACTOR_ONE && info.colorDst==SCE_GXM_BLEND_FACTOR_ZERO &&
+       info.alphaSrc==SCE_GXM_BLEND_FACTOR_ONE && info.alphaDst==SCE_GXM_BLEND_FACTOR_ZERO) {
+        /* Actual GLES blend/query state stays native. Only its identity GXM
+         * operation becomes opaque, allowing deferred visibility rejection.
+         * Keep color masks, real alpha blending and all non-ADD equations. */
+        info.colorFunc=info.alphaFunc=SCE_GXM_BLEND_FUNC_NONE;
+        memcpy(blend_info,&info,sizeof(info));
+#ifdef DEBUG_SOLOADER
+        atomic_fetch_add_explicit(&blend_identity_elisions,1,memory_order_relaxed);
+#endif
+    }
+#endif
+}
+unsigned mcsm_gl_blend_identity_elisions(void) {
+    return atomic_load_explicit(&blend_identity_elisions,memory_order_relaxed);
+}
+void glBlendFunc_soloader(GLenum source,GLenum destination) {
+    glBlendFunc(source,destination);opaque_identity_blend();
+}
+void glBlendFuncSeparate_soloader(GLenum src_rgb,GLenum dst_rgb,GLenum src_alpha,GLenum dst_alpha) {
+    glBlendFuncSeparate(src_rgb,dst_rgb,src_alpha,dst_alpha);opaque_identity_blend();
+}
+void glBlendEquation_soloader(GLenum equation) {
+    glBlendEquation(equation);opaque_identity_blend();
+}
+void glBlendEquationSeparate_soloader(GLenum rgb,GLenum alpha) {
+    glBlendEquationSeparate(rgb,alpha);opaque_identity_blend();
+}
+void glColorMask_soloader(GLboolean r,GLboolean g,GLboolean b,GLboolean a) {
+    glColorMask(r,g,b,a);opaque_identity_blend();
+}
 void glEnable_soloader(GLenum cap) {
     glEnable(cap);
+    if(cap==GL_BLEND)opaque_identity_blend();
 }
 void glDisable_soloader(GLenum cap) {
     glDisable(cap);
@@ -2708,6 +3363,16 @@ void glFinish_soloader(void) {
 
 void glFlush_soloader(void) {
     launch_state_mark_gl_phase(6);
+#ifndef USE_PVR_PSP2
+    /* r284 device trace: the engine flushes mid-frame and ending the scene here
+     * discarded depth, so far geometry painted over near geometry for one frame.
+     * The present submits the scene; only a fence waiting on it needs it sooner. */
+    for (unsigned i=0;i<64;++i)
+        if (g_sync_objects[i].name && sync_unsubmitted(&g_sync_objects[i])) {
+            if (!mcsm_gl_submit_scene()) sync_error(GL_INVALID_OPERATION);
+            break;
+        }
+#endif
     glFlush();
     launch_state_mark_gl_phase(0);
 }
@@ -2720,12 +3385,72 @@ void glFlush_soloader(void) {
  * exact. glPixelStorei with a valid alignment never raises GL_ERROR, so no drain
  * is needed. Default 4 = GL spec default (matches the old fallback). */
 static GLint g_unpack_alignment = 4;
+static GLint g_unpack_row_length;
 
 void glPixelStorei_soloader(GLenum pname, GLint param) {
     if (pname == 0x0CF5 /*GL_UNPACK_ALIGNMENT*/) {
+        if (param!=1 && param!=2 && param!=4 && param!=8) {sync_error(GL_INVALID_VALUE);return;}
         g_unpack_alignment = param;
+#ifndef USE_PVR_PSP2
+        return; /* native driver does not implement this pname */
+#endif
+    }
+    if (pname==0x0cf2u) {
+        if (param<0) {sync_error(GL_INVALID_VALUE);return;}
+        g_unpack_row_length=param;
     }
     glPixelStorei(pname, param);
+}
+
+void glGetIntegerv_soloader(GLenum pname,GLint *value) {
+    if (!value) {sync_error(GL_INVALID_VALUE);return;}
+    if (pname==0x0cf5u) {*value=g_unpack_alignment;return;}
+    if (pname==0x0cf2u) {*value=g_unpack_row_length;return;}
+    glGetIntegerv(pname,value);
+}
+
+static unsigned unpack_pixel_bytes(GLenum format,GLenum type) {
+    unsigned components;
+    switch (format) {
+        case GL_ALPHA: case GL_LUMINANCE: case 0x1903u: case 0x8229u: components=1;break;
+        case GL_LUMINANCE_ALPHA: case 0x8227u: case 0x822bu: components=2;break;
+        case GL_RGB: components=3;break;
+        case GL_RGBA: case GL_BGRA_EXT: components=4;break;
+        default:return 0;
+    }
+    switch (type) {
+        case GL_UNSIGNED_BYTE:return components;
+        case GL_FLOAT:return components*4u;
+        case 0x8d61u: case 0x140bu:return components*2u;
+        case GL_UNSIGNED_SHORT_5_6_5: case GL_UNSIGNED_SHORT_4_4_4_4:
+        case GL_UNSIGNED_SHORT_5_5_5_1:return 2;
+        default:return 0;
+    }
+}
+static void unpack_free(void *p) {free(*(void **)p);}
+/* Repair source rows BEFORE channel conversion/downsampling. Tightly packed
+ * uploads allocate nothing. Cleanup on every exit retains old storage on OOM. */
+static int unpack_source(GLenum format,GLenum type,GLsizei w,GLsizei h,
+                          const void *pixels,void **owned) {
+    *owned=NULL;
+#ifndef USE_PVR_PSP2
+    unsigned bpp=unpack_pixel_bytes(format,type);
+    if (!pixels || w<=0 || h<=0 || !bpp) return 1;
+    size_t row=g_unpack_row_length?(unsigned)g_unpack_row_length:(unsigned)w;
+    if (row>(SIZE_MAX-7u)/bpp || (size_t)(unsigned)w>SIZE_MAX/bpp) {sync_error(GL_INVALID_VALUE);return 0;}
+    size_t stride=(row*bpp+(unsigned)g_unpack_alignment-1u)&~((size_t)g_unpack_alignment-1u);
+    size_t tight=(size_t)(unsigned)w*bpp;
+    if ((size_t)(unsigned)h>SIZE_MAX/tight ||
+        (h>1 && (size_t)(unsigned)(h-1)>(SIZE_MAX-tight)/stride)) {sync_error(GL_INVALID_VALUE);return 0;}
+    if (stride==tight || h==1) return 1;
+    unsigned char *copy=malloc(tight*(unsigned)h);
+    if (!copy) {sync_error(GL_OUT_OF_MEMORY);return 0;}
+    for (unsigned y=0;y<(unsigned)h;++y) memcpy(copy+y*tight,(const unsigned char *)pixels+y*stride,tight);
+    *owned=copy;
+#else
+    (void)format;(void)type;(void)w;(void)h;(void)pixels;
+#endif
+    return 1;
 }
 
 /* 2026-07-29: these no longer touch GL at all. vitaGL's glPixelStorei (textures.c)
@@ -2763,7 +3488,7 @@ static void pop_unpack_alignment(GLint old_align) {
 /* True when the engine's declared unpack alignment would pad a row and vitaGL,
  * which honours no alignment at all, would therefore misread the data. Only
  * possible for formats whose row byte count is not inherently aligned. */
-static int mcsm_unpack_needs_repack(GLenum fmt, GLenum type, GLsizei w, GLint align) {
+MCSM_DIAG_HELPER static int mcsm_unpack_needs_repack(GLenum fmt, GLenum type, GLsizei w, GLint align) {
     if (align <= 1 || w <= 0) return 0;
     if (type != GL_UNSIGNED_BYTE) return 0;   /* packed 16-bit types are 2-byte units */
     int bpp;
@@ -2785,10 +3510,10 @@ static uint8_t *convert_bgra_to_rgba(const uint8_t *src, GLsizei width, GLsizei 
         return NULL;
     }
 
-    const size_t pixel_count = (size_t)width * (size_t)height;
-    if (pixel_count > (SIZE_MAX / 4U)) {
+    if ((size_t)width > SIZE_MAX / 4U / (size_t)height) {
         return NULL;
     }
+    const size_t pixel_count = (size_t)width * (size_t)height;
 
     uint8_t *dst = malloc(pixel_count * 4U);
     if (!dst) {
@@ -2909,11 +3634,8 @@ MCSM_DIAG_HELPER static uint8_t *convert_rgb565_to_rgba8888(const uint16_t *src,
     return dst;
 }
 
-/* A mipmap filter is safe only while every level down to 1x1 exists.  The old
- * blanket demipmap fixed genuinely single-level textures, but device logs prove
- * that many uncompressed assets upload complete authored mip chains.  Keep this
- * base-filter conversion as the incomplete-chain fallback; the tracker below
- * restores the exact request only after proving the chain. */
+/* Safe base filter for incomplete/unsupported images. The authored PVRTC
+ * module restores mip sampling only after every expected level is populated. */
 static GLint demipmap_min_filter(GLenum pname, GLint param) {
     if (pname != 0x2801 /*GL_TEXTURE_MIN_FILTER*/) return param;
     switch (param) {
@@ -2923,6 +3645,15 @@ static GLint demipmap_min_filter(GLenum pname, GLint param) {
         case 0x2703: /*LINEAR_MIPMAP_LINEAR  */ return 0x2601; /*GL_LINEAR*/
         default: return param;
     }
+}
+
+static GLint texture_min_filter(GLenum target,GLenum pname,GLint requested) {
+    GLint safe=demipmap_min_filter(pname,requested);
+    if(target==GL_TEXTURE_2D && pname==GL_TEXTURE_MIN_FILTER) {
+        (void)mcsm_texture_mips_filter((GLuint)s_texlru_bound,target,pname,requested);
+        safe=mcsm_texture_mips_resolved((GLuint)s_texlru_bound,safe);
+    }
+    return safe;
 }
 
 /* DIAGNOSTIC (2026-06-21): log the texture filter/wrap the game sets so we can
@@ -2987,53 +3718,71 @@ static GLint clamp_repeat_wrap(GLenum pname, GLint param) {
 }
 
 void glTexParameteri_soloader(GLenum target, GLenum pname, GLint param) {
-    GLint applied = clamp_repeat_wrap(pname, demipmap_min_filter(pname, param));
+#ifndef USE_PVR_PSP2
+    if(!mcsm_texture_bind_valid(target,0) || !mcsm_texture_bound_valid(target))return;
+#endif
+    GLint applied = clamp_repeat_wrap(pname, texture_min_filter(target,pname,param));
     log_tex_param(target, pname, param, applied);
     glTexParameteri(target, pname, applied);
 }
 
 void glTexParameterf_soloader(GLenum target, GLenum pname, GLfloat param) {
-    GLint applied = clamp_repeat_wrap(pname, demipmap_min_filter(pname, (GLint)param));
+#ifndef USE_PVR_PSP2
+    if(!mcsm_texture_bind_valid(target,0) || !mcsm_texture_bound_valid(target))return;
+#endif
+    GLint applied = clamp_repeat_wrap(pname, texture_min_filter(target,pname,(GLint)param));
     log_tex_param(target, pname, (GLint)param, applied);
     glTexParameterf(target, pname, (GLfloat)applied);
 }
 
 void glTexParameteriv_soloader(GLenum target, GLenum pname, const GLint *params) {
+#ifndef USE_PVR_PSP2
+    if(!mcsm_texture_bind_valid(target,0) || !mcsm_texture_bound_valid(target))return;
+#endif
     if (!params) return;
     const GLint applied = clamp_repeat_wrap(
-        pname, demipmap_min_filter(pname, params[0]));
+        pname, texture_min_filter(target,pname,params[0]));
     log_tex_param(target, pname, params[0], applied);
     glTexParameteri(target, pname, applied);
 }
 
 void glTexParameterfv_soloader(GLenum target, GLenum pname, const GLfloat *params) {
+#ifndef USE_PVR_PSP2
+    if(!mcsm_texture_bind_valid(target,0) || !mcsm_texture_bound_valid(target))return;
+#endif
     if (!params) return;
     /* All GLES2 texture parameters are scalar (no vector params like BORDER_COLOR
      * exist on Vita), so route the fallback through the scalar setter. Avoids the
      * implicitly-declared glTexParameterfv (no vitaGL prototype -> unchecked ABI). */
     const GLint requested = (GLint)params[0];
     const GLint applied = clamp_repeat_wrap(
-        pname, demipmap_min_filter(pname, requested));
+        pname, texture_min_filter(target,pname,requested));
     log_tex_param(target, pname, requested, applied);
     glTexParameterf(target, pname, (GLfloat)applied);
 }
 
 void glTexParameterx_soloader(GLenum target, GLenum pname, GLfixed param) {
+#ifndef USE_PVR_PSP2
+    if(!mcsm_texture_bind_valid(target,0) || !mcsm_texture_bound_valid(target))return;
+#endif
     /* glTexParameterx is a no-op stub in pvr_gles_stubs.c. Route through
      * glTexParameteri (a real PVR GLES2 function) with the completeness-safe
      * value so texture parameters are actually applied to the driver. */
     const GLint requested = (GLint)param;
     const GLint applied = clamp_repeat_wrap(
-        pname, demipmap_min_filter(pname, requested));
+        pname, texture_min_filter(target,pname,requested));
     log_tex_param(target, pname, requested, applied);
     glTexParameteri(target, pname, applied);
 }
 
 void glTexParameterxv_soloader(GLenum target, GLenum pname, const GLfixed *params) {
+#ifndef USE_PVR_PSP2
+    if(!mcsm_texture_bind_valid(target,0) || !mcsm_texture_bound_valid(target))return;
+#endif
     if (!params) return;
     const GLint requested = (GLint)params[0];
     const GLint applied = clamp_repeat_wrap(
-        pname, demipmap_min_filter(pname, requested));
+        pname, texture_min_filter(target,pname,requested));
     log_tex_param(target, pname, requested, applied);
     glTexParameteri(target, pname, applied);
 }
@@ -3063,12 +3812,11 @@ static inline void force_complete_filter_ex(GLenum target, int allow_nearest) {
     if (target != 0x0DE1 /*GL_TEXTURE_2D*/) return;
     const GLuint bt = (GLuint)s_texlru_bound;
     const int nearest = allow_nearest && world_nearest_enabled();
-    /* The game uploads level 0 only, so a mipmap min-filter would leave the
-     * texture incomplete. Force a base filter: LINEAR, so minified art (faces at
+    /* Incomplete/unsupported textures keep a base filter: LINEAR, so art (faces at
      * distance, crowd scenes) filters instead of aliasing its outline texels into
      * flickering black lines. NEAREST is opt-in for blocky world art only. */
     glTexParameteri(target, 0x2801 /*GL_TEXTURE_MIN_FILTER*/,
-                    nearest ? 0x2600 /*GL_NEAREST*/ : 0x2601 /*GL_LINEAR*/);
+                    mcsm_texture_mips_resolved(bt,nearest ? 0x2600 /*GL_NEAREST*/ : 0x2601 /*GL_LINEAR*/));
     if (nearest) glTexParameteri(target, 0x2800 /*GL_TEXTURE_MAG_FILTER*/, 0x2600 /*NEAREST*/);
     /* ELONGATION FIX (2026-07-16): if the engine asked for WRAP=REPEAT before the
      * upload (POT unknown then -> clamp_repeat_wrap forced CLAMP = stretched
@@ -3097,18 +3845,50 @@ static inline void force_complete_filter_ex(GLenum target, int allow_nearest) {
  * chain gets its requested mip filter back. Compressed level-0 textures stay base. */
 static inline void force_complete_filter(GLenum target) { force_complete_filter_ex(target, 0); }
 
+void glGenerateMipmap_soloader(GLenum target) {
+#ifndef USE_PVR_PSP2
+    mcsm_texture_blank_forget();
+    extern GLenum vgl_error;
+    if(target!=GL_TEXTURE_2D && target!=GL_TEXTURE_CUBE_MAP) {vgl_error=GL_INVALID_ENUM;return;}
+    if(!mcsm_texture_upload_valid(target))return;
+    extern unsigned char texture_slots[];
+    const unsigned char *slot=(const unsigned char *)vglGetGxmTexture(target)-12;
+    const GLuint name=(GLuint)((slot-texture_slots)/56);
+    if(slot[4]!=2 || mcsm_texture_empty_dimensions(name,NULL,NULL)) {vgl_error=GL_INVALID_OPERATION;return;}
+    const GLenum prior=vgl_error;vgl_error=GL_NO_ERROR;
+    glGenerateMipmap(target);
+    if(vgl_error==GL_NO_ERROR)(void)mcsm_texture_mip_wait();
+    if(vgl_error==GL_NO_ERROR)mcsm_texture_levels_generated(name);
+    if(prior!=GL_NO_ERROR)vgl_error=prior;
+#else
+    glGenerateMipmap(target);
+#endif
+}
+
 void glCompressedTexImage2D_soloader(GLenum target, GLint level, GLenum internalformat,
                                      GLsizei width, GLsizei height, GLint border,
                                      GLsizei imageSize, const void *data) {
     MCSM_DIAG_COUNT(s_count);
 
-    /* (Reverted the 512 cap 2026-06-21: its single-texture tracking broke on
-     * interleaved uploads -> dropped a background texture's promoted base level
-     * -> that layer went black. And texture data is tiny anyway (~10MB total:
-     * mostly 256x256). The real OOM is render-target/CPU-heap memory, not
-     * texture size.) Keep the harmless mip-level>0 drop only — MIN_FILTER is
-     * pinned LINEAR so level 0 alone stays complete. */
+#ifndef USE_PVR_PSP2
+    mcsm_texture_blank_forget();
+    if(!mcsm_texture_upload_valid(target))return;
+#endif
+
+    /* No base-size promotion/cap. Authored PVRTC levels use private, name-owned
+     * replacement storage; unsupported or late uploads keep the valid fallback. */
     if (level > 0) {
+        if(data)mcsm_texture_mips_upload((GLuint)s_texlru_bound,target,level,0,0,width,height,internalformat,imageSize,data);
+        else mcsm_texture_mips_storage((GLuint)s_texlru_bound,target,level,width,height,internalformat);
+        return;
+    }
+    if (level < 0 || !mcsm_compressed_upload_valid(internalformat,width,height,border,imageSize)) {
+#ifndef USE_PVR_PSP2
+        extern GLenum vgl_error;
+        vgl_error = GL_INVALID_VALUE;
+#endif
+        l_warn("Rejected compressed upload fmt=0x%X size=%dx%d bytes=%d level=%d border=%d",
+               internalformat,width,height,imageSize,level,border);
         return;
     }
 
@@ -3118,12 +3898,18 @@ void glCompressedTexImage2D_soloader(GLenum target, GLint level, GLenum internal
      * (a glGetIntegerv + up to 8 glGetError drains) on EVERY compressed upload
      * (~2900/scene load) — matches glTexImage2D_soloader's path. 2026-07-17. */
     GLint bound_texture = (GLint)s_texlru_bound;
-    gl_tex_mark_pot((GLuint)bound_texture, width, height);
     uint8_t *zero_compressed = NULL;
     const void *upload_data = data;
     int zero_upload = 0;
 
-    if (!data && imageSize > 0) {
+    int native_zero_fill = 0;
+#ifndef USE_PVR_PSP2
+    /* Pinned PVRTC allocator clears NULL input itself. Avoid allocating and
+     * clearing a CPU shadow only to copy it into already allocated GPU memory. */
+    native_zero_fill = !data && internalformat >= 0x8c00u && internalformat <= 0x8c03u;
+    zero_upload = native_zero_fill;
+#endif
+    if (!data && imageSize > 0 && !native_zero_fill) {
         zero_compressed = malloc((size_t)imageSize);
         if (zero_compressed) {
             memset(zero_compressed, 0, (size_t)imageSize);
@@ -3139,25 +3925,33 @@ void glCompressedTexImage2D_soloader(GLenum target, GLint level, GLenum internal
     }
 
     texlru_before_upload((GLint)s_texlru_bound, imageSize);
+#ifndef USE_PVR_PSP2
+    uint32_t saved_texture[14];unsigned char *saved_slot=NULL;
+    if(target==GL_TEXTURE_2D) {
+        saved_slot=(unsigned char *)vglGetGxmTexture(target)-12;
+        memcpy(saved_texture,saved_slot,sizeof(saved_texture));
+    }
+#endif
     glCompressedTexImage2D(target, level, internalformat, width, height, border, imageSize, upload_data);
     GLenum err = glGetError();
+#ifndef USE_PVR_PSP2
+    if(err!=GL_NO_ERROR && saved_slot)memcpy(saved_slot,saved_texture,sizeof(saved_texture));
+    if(err==GL_NO_ERROR && target==GL_TEXTURE_2D)mcsm_texture_empty_reset((GLuint)s_texlru_bound);
+    if (err==GL_NO_ERROR && target==GL_TEXTURE_2D) err=mcsm_framebuffer_texture_changed((GLuint)s_texlru_bound);
+#endif
     texlru_after_upload((GLint)s_texlru_bound, imageSize, err);
-    /* OOM FALLBACK (2026-06-22): when the compressed upload won't fit (PVR_PSP2
-     * texture-object/pool ceiling — eviction gets close but a burst residual
-     * remains), the texture is left empty/failed, and the engine's load-complete
-     * wait (ScenePreload/FinishFrame) hangs forever on it. Instead define a 1x1
-     * RGBA placeholder so the texture is VALID: it samples as a flat colour, but
-     * the loader STOPS WAITING and the menu renders instead of stalling. */
-    if (err == 0x0505 /* GL_OUT_OF_MEMORY */ && level == 0 && target == 0x0DE1) {
-        static const uint8_t ph_px[4] = { 0, 0, 0, 255 };
-        (void)drain_gl_errors_limited();
-        glTexImage2D(target, 0, GL_RGBA, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, ph_px);
-        GLenum ph_err = glGetError();
-        static unsigned int s_ph = 0;
-        if (s_ph++ < 24U)
-            l_info("glCompressedTexImage2D: OOM -> 1x1 placeholder (tex=%d ph_err=0x%X)", bound_texture, (unsigned)ph_err);
-        err = ph_err;
+    /* A successful compressed redefinition replaces any earlier half-size
+     * uncompressed storage under this name. Its conversion mark must follow. */
+    if (err == GL_NO_ERROR) {
+        dsamp_unmark((GLuint)bound_texture);
+        depthtex_forget((GLuint)bound_texture);
+        gl_tex_mark_pot((GLuint)bound_texture,width,height);
     }
+    /* Do not publish a black1x1 replacement and label a failed upload successful.
+     * The native bounded allocator already retires completed GPU resources before
+     * its retry. An unresolved OOM must remain visible to the engine/caller. */
+    if(err==GL_NO_ERROR && target==GL_TEXTURE_2D)
+        mcsm_texture_mips_base((GLuint)s_texlru_bound,internalformat,width,height,data==NULL);
     force_complete_filter_ex(target, 1);   /* compressed world art may use graphics.txt NEAREST */
 
     if (texture_upload_should_log(s_count, err) ||
@@ -3183,31 +3977,63 @@ void glCompressedTexImage2D_soloader(GLenum target, GLint level, GLenum internal
     }
 
     free(zero_compressed);
+#ifndef USE_PVR_PSP2
+    if(err!=GL_NO_ERROR) {
+        extern GLenum vgl_error;vgl_error=err;
+        _log_print(LT_ERROR,"TEXTURE_UPLOAD: compressed upload failed tex=%u error=0x%X; no placeholder published",(unsigned)bound_texture,err);
+    }
+#endif
 }
 
 void glCompressedTexSubImage2D_soloader(GLenum target, GLint level, GLint xoffset,
                                         GLint yoffset, GLsizei width, GLsizei height,
                                         GLenum format, GLsizei imageSize,
                                         const void *data) {
-    /* Mip levels >0 are dropped (see glCompressedTexImage2D_soloader); their
-     * sub-image fills target a non-existent level, so skip them. */
+#ifndef USE_PVR_PSP2
+    if(!mcsm_texture_upload_valid(target))return;
+#endif
     if (level > 0) {
+        mcsm_texture_mips_upload((GLuint)s_texlru_bound,target,level,xoffset,yoffset,width,height,format,imageSize,data);
         return;
     }
-    if (xoffset == 0 && yoffset == 0) {
-        glCompressedTexImage2D_soloader(target, level, format, width, height, 0, imageSize, data);
+    if (level<0 || xoffset<0 || yoffset<0 || width<0 || height<0 || imageSize<0) {sync_error(GL_INVALID_VALUE);return;}
+    if (!width || !height) return;
+    if (!data) {sync_error(GL_INVALID_VALUE);return;}
+#ifndef USE_PVR_PSP2
+    if (target!=GL_TEXTURE_2D) {sync_error(GL_INVALID_ENUM);return;}
+    extern unsigned char texture_slots[];
+    SceGxmTexture *gxm=vglGetGxmTexture(target);
+    uintptr_t base=(uintptr_t)texture_slots,p=(uintptr_t)gxm;
+    if (p<base+12 || p-base-12>=16384u*56u || (p-base-12)%56u ||
+        ((const unsigned char *)(p-12))[4]!=2) {sync_error(GL_INVALID_OPERATION);return;}
+    static const SceGxmTextureFormat formats[]={SCE_GXM_TEXTURE_FORMAT_PVRT4BPP_1BGR,
+        SCE_GXM_TEXTURE_FORMAT_PVRT2BPP_1BGR,SCE_GXM_TEXTURE_FORMAT_PVRT4BPP_ABGR,
+        SCE_GXM_TEXTURE_FORMAT_PVRT2BPP_ABGR};
+    if (format<0x8c00u || format>0x8c03u || sceGxmTextureGetFormat(gxm)!=formats[format-0x8c00u]) {
+        sync_error(GL_INVALID_OPERATION);return;
     }
+    /* PVRTC-v1 updates replace the entire compressed image. The old adapter
+     * silently resized storage for an origin partial update, or discarded a
+     * non-origin update. Require the real current base rectangle. */
+    if (xoffset || yoffset || (unsigned)width!=sceGxmTextureGetWidth(gxm) ||
+        (unsigned)height!=sceGxmTextureGetHeight(gxm)) {sync_error(GL_INVALID_VALUE);return;}
+#else
+    if (xoffset || yoffset) {sync_error(GL_INVALID_VALUE);return;}
+#endif
+    glCompressedTexImage2D_soloader(target,level,format,width,height,0,imageSize,data);
 }
 
 /* Box-downsample an RGBA8888 image by 2x. Returns a malloc'd buffer (caller
  * frees) or NULL on failure. Used to shrink the menu's large 1024² RGBA art:
  * those are the dominant GPU consumer (~32MB of the ~47MB texture load) and the
  * engine samples with normalized UVs, so a half-res copy renders identically. */
-static uint8_t *downsample_rgba8888_2x(const uint8_t *src, int w, int h) {
+static inline __attribute__((always_inline))
+uint8_t *downsample_rgba8888_2x_ordered(const uint8_t *src, int w, int h, int bgra) {
     int dw = w >> 1, dh = h >> 1;
-    if (dw < 1 || dh < 1) return NULL;
+    if (!src || dw < 1 || dh < 1 || (size_t)w > SIZE_MAX / 4u / (size_t)h) return NULL;
     uint8_t *dst = (uint8_t *)malloc((size_t)dw * (size_t)dh * 4u);
     if (!dst) return NULL;
+    const unsigned red = bgra ? 2u : 0u, blue = bgra ? 0u : 2u;
     for (int y = 0; y < dh; y++) {
         const uint8_t *r0 = src + (size_t)(y * 2) * w * 4;
         const uint8_t *r1 = r0 + (size_t)w * 4;
@@ -3217,14 +4043,26 @@ static uint8_t *downsample_rgba8888_2x(const uint8_t *src, int w, int h) {
             const uint8_t *b = a + 4;
             const uint8_t *c = r1 + (size_t)(x * 2) * 4;
             const uint8_t *e = c + 4;
-            d[0] = (uint8_t)(((int)a[0] + b[0] + c[0] + e[0]) >> 2);
+            d[0] = (uint8_t)(((int)a[red] + b[red] + c[red] + e[red]) >> 2);
             d[1] = (uint8_t)(((int)a[1] + b[1] + c[1] + e[1]) >> 2);
-            d[2] = (uint8_t)(((int)a[2] + b[2] + c[2] + e[2]) >> 2);
+            d[2] = (uint8_t)(((int)a[blue] + b[blue] + c[blue] + e[blue]) >> 2);
             d[3] = (uint8_t)(((int)a[3] + b[3] + c[3] + e[3]) >> 2);
             d += 4;
         }
     }
     return dst;
+}
+static uint8_t *downsample_rgba8888_2x(const uint8_t *src, int w, int h) {
+    return downsample_rgba8888_2x_ordered(src, w, h, 0);
+}
+static uint8_t *downsample_bgra8888_2x(const uint8_t *src, int w, int h) {
+    return downsample_rgba8888_2x_ordered(src, w, h, 1);
+}
+static atomic_uint texture_fused_subupdates, texture_avoided_temp_bytes, texture_downsample_failed;
+void mcsm_texture_conversion_snapshot(unsigned values[3]) {
+    values[0] = atomic_load_explicit(&texture_fused_subupdates, memory_order_relaxed);
+    values[1] = atomic_load_explicit(&texture_avoided_temp_bytes, memory_order_relaxed);
+    values[2] = atomic_load_explicit(&texture_downsample_failed, memory_order_relaxed);
 }
 
 /* Texture IDs whose storage we allocated at half-res, so glTexSubImage2D knows to
@@ -3245,6 +4083,59 @@ static int dsamp_is(GLuint id) {
     return id != 0 && id < GL_TEX_POT_CAP && g_tex_dsamp[id] == 1u;
 }
 
+static atomic_uint texture_rejected, texture_fused_images, texture_image_saved_bytes;
+static int texture_reject(GLenum error, const char *operation, GLint level,
+                          GLint x, GLint y, GLsizei w, GLsizei h) {
+#ifndef USE_PVR_PSP2
+    extern GLenum vgl_error;
+    if (vgl_error == GL_NO_ERROR) vgl_error = error;
+#endif
+    unsigned n=atomic_fetch_add_explicit(&texture_rejected,1,memory_order_relaxed);
+    if (n<8) _log_print(LT_ERROR,"TEXTURE_GUARD: %s tex=%u level=%d xy=%d,%d size=%dx%d error=0x%X",
+                       operation,(unsigned)s_texlru_bound,level,x,y,w,h,error);
+    return 0;
+}
+void mcsm_texture_safety_snapshot(unsigned values[3]) {
+    values[0]=atomic_load_explicit(&texture_rejected,memory_order_relaxed);
+    values[1]=atomic_load_explicit(&texture_fused_images,memory_order_relaxed);
+    values[2]=atomic_load_explicit(&texture_image_saved_bytes,memory_order_relaxed);
+}
+
+/* Read CURRENT storage, including raw driver allocations/deletions. The pinned
+ * archive has 16384 56-byte texture slots: status+4, mip_count+5, GXM+12, data+28.
+ * Getter/upload/Gen/Delete disassembly establishes this layout. No heap walk,
+ * allocation or GPU wait; the native upload/retirement path remains intact. */
+static int texture_subimage_span(GLenum target, GLint level, GLint x, GLint y,
+                                 GLsizei w, GLsizei h, const void *pixels) {
+#ifndef USE_PVR_PSP2
+    if (target==GL_TEXTURE_2D) {
+        extern unsigned char texture_slots[];
+        SceGxmTexture *gxm=vglGetGxmTexture(target);
+        const uintptr_t base=(uintptr_t)texture_slots, p=(uintptr_t)gxm;
+        if (p<base+12 || p-base-12>=16384u*56u || (p-base-12)%56u)
+            return texture_reject(GL_INVALID_OPERATION,"storage",level,x,y,w,h);
+        const unsigned char *slot=(const unsigned char *)(p-12);
+        void *data;memcpy(&data,slot+28,sizeof(data));
+        const GLuint name=(GLuint)((p-base-12)/56u);
+        if(level>0 && mcsm_texture_level_empty(name,(unsigned)level))
+            return texture_reject(GL_INVALID_VALUE,"empty mip rectangle",level,x,y,w,h);
+        if (slot[4]!=2 || !data || level<0 || level>=slot[5])
+            return texture_reject(GL_INVALID_OPERATION,"mip storage",level,x,y,w,h);
+        unsigned mw=sceGxmTextureGetWidth(gxm), mh=sceGxmTextureGetHeight(gxm);
+        if(mcsm_texture_empty_dimensions((GLuint)((p-base-12)/56u),&mw,&mh))
+            return texture_reject(GL_INVALID_VALUE,"empty image rectangle",level,x,y,w,h);
+        if (level>=32) return texture_reject(GL_INVALID_VALUE,"mip level",level,x,y,w,h);
+        mw>>=level;mh>>=level;if(!mw)mw=1;if(!mh)mh=1;
+        if (x<0 || y<0 || w<0 || h<0 || (unsigned)x>mw || (unsigned)y>mh ||
+            (unsigned)w>mw-(unsigned)x || (unsigned)h>mh-(unsigned)y || (w && h && !pixels))
+            return texture_reject(GL_INVALID_VALUE,"rectangle",level,x,y,w,h);
+    }
+#else
+    (void)target;(void)level;(void)x;(void)y;(void)w;(void)h;(void)pixels;
+#endif
+    return 1;
+}
+
 /* Reset every per-texture-name table when a GL name goes away, so a recycled id
  * cannot inherit the previous texture's POT / wrap-intent / downsample state.
  * 1.10 declared this and never defined it. Both callers survive but neither is
@@ -3253,6 +4144,13 @@ static int dsamp_is(GLuint id) {
  * MCSM_DIAG_HELPER. It is defined rather than deleted so the PVR backend links
  * and so re-enabling reclaim does not silently reintroduce stale name state. */
 static void texture_name_forget(GLuint id) {
+    mcsm_texture_mips_forget(id);
+    if (id) {
+        for (unsigned unit=0;unit<GL_DIAG_TEX_UNIT_CAP;++unit)
+            if (g_diag_bound_texture_2d[unit]==id) g_diag_bound_texture_2d[unit]=0;
+        if (s_texlru_bound==id) s_texlru_bound=0;
+    }
+    depthtex_forget(id);
     if (!id || id >= GL_TEX_POT_CAP) return;
     g_tex_pot[id] = 0u;
     g_tex_want_repeat[id] = 0u;
@@ -3290,8 +4188,14 @@ static void texture_name_forget(GLuint id) {
  * being for "the public glDeleteTextures wrapper" -- the wrapper was simply
  * never written. This is it. */
 void glDeleteTextures_soloader(GLsizei n, const GLuint *textures) {
+#ifndef USE_PVR_PSP2
+    if(!mcsm_texture_delete_valid(n,textures))return;
+#endif
     if (textures && n > 0) {
         for (GLsizei i = 0; i < n; ++i) {
+#ifndef USE_PVR_PSP2
+            mcsm_framebuffer_texture_deleted(textures[i]);
+#endif
             texture_name_forget(textures[i]);
         }
 #ifdef DEBUG_SOLOADER
@@ -3340,7 +4244,17 @@ void glDeleteTextures_soloader(GLsizei n, const GLuint *textures) {
 #endif
 
 #define MCSM_DEPTHTEX_MAX 32
-static struct { GLuint tex; GLuint rbo; } g_depthtex_map[MCSM_DEPTHTEX_MAX];
+static struct { GLuint tex; GLuint rbo; GLsizei w, h; } g_depthtex_map[MCSM_DEPTHTEX_MAX];
+
+static void depthtex_forget(GLuint tex) {
+    if (!tex) return;
+    for (unsigned i = 0; i < MCSM_DEPTHTEX_MAX; ++i) {
+        if (g_depthtex_map[i].tex != tex) continue;
+        if (g_depthtex_map[i].rbo) glDeleteRenderbuffers(1, &g_depthtex_map[i].rbo);
+        memset(&g_depthtex_map[i], 0, sizeof(g_depthtex_map[i]));
+        return;
+    }
+}
 
 static GLuint depthtex_lookup(GLuint tex) {
     if (!tex) return 0;
@@ -3351,32 +4265,87 @@ static GLuint depthtex_lookup(GLuint tex) {
 }
 
 static GLuint depthtex_make(GLuint tex, GLsizei w, GLsizei h) {
+    if (!tex || w < 0 || h < 0) {
+#ifndef USE_PVR_PSP2
+        extern GLenum vgl_error; vgl_error=!tex?GL_INVALID_OPERATION:GL_INVALID_VALUE;
+#endif
+        return 0;
+    }
     int slot = -1;
     for (int i = 0; i < MCSM_DEPTHTEX_MAX; ++i) {
         if (g_depthtex_map[i].tex == tex) { slot = i; break; }          /* reuse */
         if (slot < 0 && g_depthtex_map[i].tex == 0) slot = i;           /* first free */
     }
-    if (slot < 0) return 0;
+    if (slot < 0) {
+#ifndef USE_PVR_PSP2
+        extern GLenum vgl_error; vgl_error=GL_OUT_OF_MEMORY;
+#endif
+        return 0;
+    }
     GLuint rbo = g_depthtex_map[slot].rbo;
+    /* TexImage with no pixels leaves contents undefined: retaining storage of
+     * the same dimensions avoids another GPU allocation without changing pixels. */
+    if (rbo && g_depthtex_map[slot].w == w && g_depthtex_map[slot].h == h) return rbo;
     GLint prev_rb = 0;
     glGetIntegerv(GL_RENDERBUFFER_BINDING, &prev_rb);
     if (!rbo) glGenRenderbuffers(1, &rbo);
+    if (!rbo) return 0;
+    (void)drain_gl_errors_limited();
     glBindRenderbuffer(GL_RENDERBUFFER, rbo);
     glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH24_STENCIL8, w, h);
+    GLenum storage_error = glGetError();
     glBindRenderbuffer(GL_RENDERBUFFER, (GLuint)prev_rb);
+    if (storage_error != GL_NO_ERROR) {
+        if (!g_depthtex_map[slot].rbo) glDeleteRenderbuffers(1, &rbo);
+        l_warn("DEPTHTEX: storage failed tex=%u size=%dx%d error=0x%X", tex, w, h, storage_error);
+#ifndef USE_PVR_PSP2
+        /* glGetError consumed the failure. Keep it visible to the native loader.
+         * Transactional storage retains the original mapped surface and size. */
+        extern GLenum vgl_error; vgl_error=storage_error;
+#else
+        g_depthtex_map[slot].w = g_depthtex_map[slot].h = 0;
+#endif
+        return 0;
+    }
     g_depthtex_map[slot].tex = tex;
     g_depthtex_map[slot].rbo = rbo;
+    g_depthtex_map[slot].w = w;
+    g_depthtex_map[slot].h = h;
     return rbo;
+}
+
+/* Once per frame, right after the swap: pictures the game draws into belong in
+ * video memory (see gpu_memory.c). */
+static void targets_home(void) {
+#ifndef USE_PVR_PSP2
+    extern void mcsm_texture_targets_home(void);
+    extern vglMemType vgl_mem_get_type_by_addr(void *);
+    mcsm_texture_targets_home();
+    for (int i = 0; i < MCSM_DEPTHTEX_MAX && mcsm_target_spare(MCSM_TARGET_DEPTH) && mcsm_target_spare(MCSM_TARGET_STENCIL); ++i) {
+        if (!g_depthtex_map[i].rbo || g_depthtex_map[i].w < 256) continue;
+        void *depth;
+        memcpy(&depth, (const unsigned char *)(uintptr_t)g_depthtex_map[i].rbo + 8, 4);
+        if (!depth || vgl_mem_get_type_by_addr(depth) == VGL_MEM_VRAM) continue;
+        GLint bound = 0;
+        glGetIntegerv(GL_RENDERBUFFER_BINDING, &bound);
+        glBindRenderbuffer(GL_RENDERBUFFER, g_depthtex_map[i].rbo);
+        glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH24_STENCIL8, g_depthtex_map[i].w, g_depthtex_map[i].h);
+        glBindRenderbuffer(GL_RENDERBUFFER, (GLuint)bound);
+        l_info("TARGETS: depth picture %d moved to video memory", i);
+        break;
+    }
+    mcsm_targets_frame();
+#endif
 }
 
 /* Redirect depth/stencil-texture FBO attachments to the shadow renderbuffer. */
 void glFramebufferTexture2D_soloader(GLenum target, GLenum attachment,
                                      GLenum textarget, GLuint texture, GLint level) {
     GLuint rbo = depthtex_lookup(texture);
-    if (rbo && (attachment == GL_DEPTH_STENCIL_ATTACHMENT ||
+    if ((rbo || texture == 0) && (attachment == GL_DEPTH_STENCIL_ATTACHMENT ||
                 attachment == GL_DEPTH_ATTACHMENT ||
                 attachment == GL_STENCIL_ATTACHMENT)) {
-        glFramebufferRenderbuffer(target, GL_DEPTH_STENCIL_ATTACHMENT, GL_RENDERBUFFER, rbo);
+        glFramebufferRenderbuffer(target, attachment, GL_RENDERBUFFER, rbo);
         static unsigned int s = 0;
         if (s++ < 16U) {
             l_info("glFramebufferTexture2D: depth tex=%u att=0x%X -> renderbuffer %u",
@@ -3409,15 +4378,72 @@ static int mipmap_min_dim(void) {
     return g_mipmap_min;
 }
 
+#ifndef USE_PVR_PSP2
+/* vitaGL's glTexSubImage2D picks its pixel writer by the exact texture format
+ * and knows only its own U8_R111 for GL_ALPHA. Around a sub-image update an
+ * alpha texture switched to U8_R000 (see glTexImage2D_soloader) is shown to
+ * vitaGL in its own format, then switched back. Without this the first update
+ * of such a texture froze the game at the main menu. */
+static SceGxmTexture *alpha_format_native(GLenum target) {
+    if (target!=GL_TEXTURE_2D) return NULL;
+    SceGxmTexture *t=vglGetGxmTexture(GL_TEXTURE_2D);
+    if (!t || sceGxmTextureGetFormat(t)!=SCE_GXM_TEXTURE_FORMAT_U8_R000) return NULL;
+    sceGxmTextureSetFormat(t,SCE_GXM_TEXTURE_FORMAT_U8_R111);
+    return t;
+}
+static void alpha_format_restore(SceGxmTexture *t) {
+    if (t && sceGxmTextureGetFormat(t)==SCE_GXM_TEXTURE_FORMAT_U8_R111) sceGxmTextureSetFormat(t,SCE_GXM_TEXTURE_FORMAT_U8_R000);
+}
+#endif
 void glTexImage2D_soloader(GLenum target, GLint level, GLint internalformat,
                            GLsizei width, GLsizei height, GLint border,
                            GLenum format, GLenum type, const void *pixels) {
     MCSM_DIAG_COUNT(s_count);
 
+    /* Native image definition indexes the current unit/name before validating
+     * dimensions. Admission must precede unpacking, depth shadow allocation and
+     * every native slot access, including cube faces. 4096 is the pinned GXM
+     * limit; its largest legal GLES level is12. */
+    if(target!=GL_TEXTURE_2D &&
+       (target<GL_TEXTURE_CUBE_MAP_POSITIVE_X || target>GL_TEXTURE_CUBE_MAP_NEGATIVE_Z)) {
+        texture_reject(GL_INVALID_ENUM,"image target",level,0,0,width,height);return;
+    }
+#ifndef USE_PVR_PSP2
+    if(!mcsm_texture_bound_valid(target))return;
+#endif
+    /* The policy cache follows the active 2D binding. Cube definitions must
+     * never borrow its downsampling marks or retire its depth/FBO metadata. */
+    GLuint image_texture=(GLuint)s_texlru_bound;
+#ifndef USE_PVR_PSP2
+    if(target!=GL_TEXTURE_2D) {
+        extern unsigned char texture_slots[];
+        image_texture=(GLuint)(((unsigned char *)vglGetGxmTexture(GL_TEXTURE_CUBE_MAP)-
+                                texture_slots-12)/56);
+    }
+#endif
+    if (level<0 || level>12 || width<0 || height<0 || border ||
+        width>(4096>>level) || height>(4096>>level) ||
+        (target!=GL_TEXTURE_2D && width!=height) ||
+        (height && (size_t)width>SIZE_MAX/4u/(size_t)height)) {
+        texture_reject(GL_INVALID_VALUE,"image dimensions",level,0,0,width,height);return;
+    }
+
     /* Depth-stencil textures aren't supported by vitaGL -> back them with a
      * renderbuffer so the scene FBO actually gets a depth buffer (see shim note). */
     if ((GLenum)internalformat == GL_DEPTH_STENCIL || format == GL_DEPTH_STENCIL) {
+        if(target!=GL_TEXTURE_2D || (GLenum)internalformat!=GL_DEPTH_STENCIL ||
+           format!=GL_DEPTH_STENCIL ||
+           (type!=0x84fau /*GL_UNSIGNED_INT_24_8*/ && type!=GL_UNSIGNED_BYTE) || pixels || level) {
+            texture_reject(GL_INVALID_OPERATION,"depth shadow parameters",level,0,0,width,height);return;
+        }
         GLuint rbo = depthtex_make((GLuint)s_texlru_bound, width, height);
+#ifndef USE_PVR_PSP2
+        if(rbo) {
+            mcsm_texture_depth_shadow(image_texture,width,height);
+            GLenum err=mcsm_framebuffer_texture_changed(image_texture);
+            if(err!=GL_NO_ERROR){extern GLenum vgl_error;vgl_error=err;}
+        }
+#endif
         static unsigned int s = 0;
         if (s++ < 16U) {
             l_info("glTexImage2D: depth-stencil tex=%u %dx%d -> renderbuffer %u (vitaGL has no depth textures)",
@@ -3426,21 +4452,100 @@ void glTexImage2D_soloader(GLenum target, GLint level, GLint internalformat,
         return;
     }
 
+#ifndef USE_PVR_PSP2
+    if(!width || !height) {
+        GLenum normalized=normalize_texture_internalformat((GLenum)internalformat);
+        GLenum expected=format==GL_BGRA_EXT?GL_RGBA:format;
+        if(normalized==0x8229u)normalized=0x1903u;
+        if(normalized==0x822bu)normalized=0x8227u;
+        if(expected==0x8229u)expected=0x1903u;
+        if(expected==0x822bu)expected=0x8227u;
+        if(border || width>4096 || height>4096) {
+            texture_reject(GL_INVALID_VALUE,"empty image parameters",level,0,0,width,height);return;
+        }
+        if(!unpack_pixel_bytes(format,type)) {
+            texture_reject(GL_INVALID_ENUM,"empty image format/type",level,0,0,width,height);return;
+        }
+        if(normalized!=GL_ALPHA && normalized!=GL_LUMINANCE && normalized!=GL_LUMINANCE_ALPHA &&
+           normalized!=GL_RGB && normalized!=GL_RGBA && normalized!=0x1903u && normalized!=0x8227u &&
+           normalized!=0x881au && normalized!=0x8814u) {
+            texture_reject(GL_INVALID_VALUE,"empty internal format",level,0,0,width,height);return;
+        }
+        if((type==GL_UNSIGNED_SHORT_5_6_5 && format!=GL_RGB) ||
+           ((type==GL_UNSIGNED_SHORT_4_4_4_4 || type==GL_UNSIGNED_SHORT_5_5_5_1) && expected!=GL_RGBA) ||
+           (normalized!=expected && !(expected==GL_RGBA && (normalized==0x881au || normalized==0x8814u)))) {
+            texture_reject(GL_INVALID_OPERATION,"empty image format pair",level,0,0,width,height);return;
+        }
+        if(level) {
+            /* A zero-sized higher level is independently legal. The native
+             * builder ignores its dimensions and generates nonempty pixels
+             * from level zero instead. Record the empty rectangle without
+             * allocating, reading input or disturbing the base image. */
+            mcsm_texture_empty_level(image_texture,(unsigned)level,1);
+            force_complete_filter(target);
+            return;
+        }
+        if(!(target==GL_TEXTURE_2D?mcsm_texture_empty_define(image_texture,width,height):
+                                  mcsm_texture_empty_cube_define(image_texture)))return;
+        depthtex_forget(image_texture);dsamp_unmark(image_texture);
+        gl_tex_mark_pot(image_texture,0,0);
+        GLenum err=mcsm_framebuffer_texture_changed(image_texture);
+        force_complete_filter(target);
+        if(err!=GL_NO_ERROR){extern GLenum vgl_error;vgl_error=err;}
+        return;
+    }
+#endif
+
+#ifndef USE_PVR_PSP2
+    /* Empty/depth definitions above already have private allocation/rollback
+     * and recheck their own retirement queues. Preserve those paths; admission
+     * here protects the remaining native definition before any conversion. */
+    if(!mcsm_texture_upload_valid(target))return;
+    if(level>0 && target==GL_TEXTURE_2D && !dsamp_is(image_texture)) {
+        const unsigned char *slot=(const unsigned char *)vglGetGxmTexture(target)-12;
+        const SceGxmTexture *gxm=(const SceGxmTexture *)(slot+12);
+        unsigned bw=sceGxmTextureGetWidth(gxm),bh=sceGxmTextureGetHeight(gxm);
+        uint32_t storage_format;memcpy(&storage_format,slot+36,sizeof(storage_format));
+        GLenum effective_format=normalize_texture_internalformat((GLenum)internalformat);
+        if(format==GL_BGRA_EXT && type==GL_UNSIGNED_BYTE)effective_format=GL_RGBA;
+        if(type==0x8d61u || type==0x140bu)effective_format=0x881au; /* existing RGBA16F promotion */
+        unsigned mw=bw>>(unsigned)level,mh=bh>>(unsigned)level;
+        if(!mw)mw=1;
+        if(!mh)mh=1;
+        /* The pinned builder reserves a chain from an existing base; it cannot
+         * represent a different-sized independent image. Fail before its
+         * conversion fields or allocation are changed instead of copying past
+         * the native level. Complete ordinary chains keep their exact pixels. */
+        if(slot[4]!=2 || mcsm_texture_empty_dimensions(image_texture,NULL,NULL) ||
+           (!(bw>>(unsigned)level) && !(bh>>(unsigned)level)) ||
+           (unsigned)width!=mw || (unsigned)height!=mh ||
+           effective_format!=storage_format) {
+            texture_reject(GL_INVALID_OPERATION,"native mip layout",level,0,0,width,height);return;
+        }
+    }
+#endif
     /* Drop mip levels >0 ONLY for textures we downsampled — their level 0 is now
      * 512² so a later 512² level 1 would be an invalid (over-large) mip. For
      * normal textures, KEEP their mips: dropping them here left the engine's
      * later glTexSubImage2D(level=N) targeting a non-existent level -> 795
      * GL_INVALID_OPERATION (0x502) errors that leaked driver texture-op slots
      * and ultimately caused the OOM. (MIN_FILTER is pinned LINEAR regardless.) */
-    if (level > 0 && dsamp_is((GLuint)s_texlru_bound)) {
+    if (target==GL_TEXTURE_2D && level > 0 && dsamp_is(image_texture)) {
         return;
     }
 
-    if (level == 0) {
-        gl_tex_mark_pot((GLuint)s_texlru_bound, width, height);
+#ifndef USE_PVR_PSP2
+    int authored_mip __attribute__((cleanup(mcsm_texture_mip_upload_end)))=0;
+    if(target==GL_TEXTURE_2D && level>0 && pixels) {
+        authored_mip=mcsm_texture_mip_upload_begin();
+        if(authored_mip<0)return;
     }
+#endif
 
     const GLenum orig_internalformat = (GLenum)internalformat;
+    void *unpacked __attribute__((cleanup(unpack_free)))=NULL;
+    if (!unpack_source(format,type,width,height,pixels,&unpacked)) return;
+    if (unpacked) pixels=unpacked;
     const GLenum orig_format = format;
     GLenum upload_internalformat = normalize_texture_internalformat(orig_internalformat);
     GLenum upload_format = format;
@@ -3448,6 +4553,11 @@ void glTexImage2D_soloader(GLenum target, GLint level, GLint internalformat,
     const void *upload_pixels = pixels;
     uint8_t *converted = NULL;
     int zero_storage = 0;
+    /* Defer BGRA conversion only if the existing configured policy already
+     * requires halving. Pressure-only candidates retain their previous path. */
+    const int fused_image = target==GL_TEXTURE_2D && level==0 && pixels && format==GL_BGRA_EXT &&
+        type==GL_UNSIGNED_BYTE && width>=2 && height>=2 &&
+        width>=mcsm_cfg()->downsample_min && height>=mcsm_cfg()->downsample_min;
 
     /* PVR rejects some 16-bit Android texture storage/upload combinations.
      * Promote them to RGBA8888 before they reach the driver. */
@@ -3463,25 +4573,19 @@ void glTexImage2D_soloader(GLenum target, GLint level, GLint internalformat,
      * engine's data. The two backends were left as separate #ifdef branches doing the
      * identical thing afterwards, which is why they are merged here.
      *
-     * ☠ The conversion ALLOCATES, and this port runs under real memory pressure. When
-     * it fails there is no good outcome: the format fields are already committed to
-     * GL_RGBA, so the original pointer uploads with R and B swapped, and restoring
-     * GL_BGRA_EXT instead would take the known-corrupting path above. What is NOT
-     * acceptable is doing it silently -- the vitaGL branch had no diagnostic at all,
-     * so an out-of-memory texture would have surfaced as "some textures look wrong",
-     * with nothing in the log to connect it to an allocation. Report it loudly and
-     * take the deterministic-but-swapped result. */
+     * Allocation failure leaves current driver storage intact and reports OOM.
+     * Already-required half-size BGRA uploads combine conversion and averaging
+     * below, preserving RGBA byte order without a full-size intermediate. */
     if (format == GL_BGRA_EXT && type == GL_UNSIGNED_BYTE) {
         upload_internalformat = GL_RGBA;
         upload_format = GL_RGBA;
-        if (pixels) {
+        if (pixels && !fused_image) {
             converted = convert_bgra_to_rgba((const uint8_t *)pixels, width, height);
             if (converted) {
                 upload_pixels = converted;
             } else {
-                l_error("glTexImage2D: BGRA->RGBA conversion could not allocate for "
-                        "%dx%d — uploading the original pointer as GL_RGBA, so THIS "
-                        "TEXTURE WILL HAVE RED AND BLUE SWAPPED", width, height);
+                texture_reject(GL_OUT_OF_MEMORY,"BGRA conversion",level,0,0,width,height);
+                return;
             }
         }
     }
@@ -3606,15 +4710,23 @@ void glTexImage2D_soloader(GLenum target, GLint level, GLint internalformat,
      * that can be halved. Normal scenes never reach either and are byte-identical
      * to before. The alternative in a scene that does reach them is not sharper
      * textures, it is a hang. */
-    {
-        const unsigned free_vram_kb = (unsigned)(vglMemFree(VGL_MEM_VRAM) / 1024u);
-        const unsigned free_ram_kb  = (unsigned)(vglMemFree(VGL_MEM_RAM) / 1024u);
+    /* Heap walks can only affect a level-zero RGBA8 upload with source data,
+     * large enough for the smallest pressure threshold, which would not already
+     * be halved by the configured threshold. All other uploads take exactly the
+     * same path regardless of free memory. Keep fresh queries for candidates;
+     * do not cache pressure across allocations or change the visual thresholds. */
+    if (target==GL_TEXTURE_2D && level == 0 && upload_pixels && upload_type == GL_UNSIGNED_BYTE &&
+        upload_format == GL_RGBA && width >= 256 && height >= 256 &&
+        (width < dsamp_min_dim || height < dsamp_min_dim)) {
+        size_t free_vram,free_ram;
+        const int vram_valid=mcsm_gpu_memory_free(VGL_MEM_VRAM,&free_vram);
+        const int ram_valid=mcsm_gpu_memory_free(VGL_MEM_RAM,&free_ram);
         /* Both pools matter: textures spill from VRAM into the RAM pool, so the
          * session that froze had drained VRAM first and then RAM. */
-        const unsigned worst_kb = (free_vram_kb < free_ram_kb) ? free_vram_kb : free_ram_kb;
-        int pressure_min = 0;
-        if (worst_kb < 4096u)       pressure_min = 256;   /* critical: halve nearly all */
-        else if (worst_kb < 16384u) pressure_min = 512;   /* low: halve the large ones  */
+        const unsigned free_vram_kb=(unsigned)(free_vram/1024u);
+        const unsigned free_ram_kb=(unsigned)(free_ram/1024u);
+        const int pressure_min = vram_valid && ram_valid ?
+            (int)mcsm_texture_pressure_min(free_vram_kb,free_ram_kb) : 0;
 
         if (pressure_min && pressure_min < dsamp_min_dim) {
             static unsigned s_pressure_logged = 0;
@@ -3639,13 +4751,21 @@ void glTexImage2D_soloader(GLenum target, GLint level, GLint internalformat,
      * glTexSubImage2D); halving their storage while the engine still renders at
      * full size corrupts CDRAM (black menu / GPUCRASH). Requiring upload_pixels
      * makes the 512 threshold SAFE. */
-    if (level == 0 && upload_pixels &&
+    if (target==GL_TEXTURE_2D && level == 0 && upload_pixels &&
         width >= dsamp_min_dim_effective && height >= dsamp_min_dim_effective &&
         upload_type == GL_UNSIGNED_BYTE && upload_format == GL_RGBA) {
-        downsampled = downsample_rgba8888_2x((const uint8_t *)upload_pixels, width, height);
+        downsampled = fused_image ? downsample_bgra8888_2x(pixels,width,height)
+                                 : downsample_rgba8888_2x((const uint8_t *)upload_pixels, width, height);
+        if (fused_image && !downsampled) {
+            texture_reject(GL_OUT_OF_MEMORY,"combined BGRA conversion",level,0,0,width,height);
+            return;
+        }
         if (downsampled) {
+            if (fused_image) {
+                atomic_fetch_add_explicit(&texture_fused_images,1,memory_order_relaxed);
+                atomic_fetch_add_explicit(&texture_image_saved_bytes,(unsigned)width*(unsigned)height*4u,memory_order_relaxed);
+            }
             upload_pixels = downsampled;
-            dsamp_mark((GLuint)s_texlru_bound);
             static unsigned int s_ds = 0;
             if (s_ds++ < 16U) {
                 l_info("glTexImage2D: halve %dx%d RGBA -> %dx%d tex=%u (+data)",
@@ -3656,13 +4776,39 @@ void glTexImage2D_soloader(GLenum target, GLint level, GLint internalformat,
             height >>= 1;
         }
     }
-    if (level == 0 && !downsampled) {
-        /* Full-res (re-)spec of this id: clear any stale half-res mark so a later
-         * glTexSubImage2D does NOT halve sub-data into this full-res storage
-         * (id reuse via glTexImage2D re-spec, or a recycled id after delete). */
-        dsamp_unmark((GLuint)s_texlru_bound);
+    GLint tlru_bound = (level == 0 && target==GL_TEXTURE_2D) ? (GLint)image_texture : 0;
+    void *mip_source __attribute__((cleanup(unpack_free)))=NULL;
+#ifndef USE_PVR_PSP2
+    if(level>0 && target==GL_TEXTURE_2D && upload_pixels) {
+        /* Native mip growth may realloc/free an unused base. Preserve source
+         * bytes first if the caller is defining a level from that allocation.
+         * The conservative bound includes the full padded eight-byte chain;
+         * ordinary, unrelated upload pointers incur no copy or allocation. */
+        const unsigned char *slot=(const unsigned char *)vglGetGxmTexture(target)-12;
+        const SceGxmTexture *gxm=(const SceGxmTexture *)(slot+12);
+        uintptr_t old;memcpy(&old,slot+28,sizeof(old));
+        unsigned w=sceGxmTextureGetWidth(gxm),h=sceGxmTextureGetHeight(gxm);
+        w=w>1?1u<<(32u-__builtin_clz(w-1u)):1u;
+        h=h>1?1u<<(32u-__builtin_clz(h-1u)):1u;
+        size_t bound=0;
+        for(;;) {
+            bound+=(size_t)(w<8?8:w)*h*8u;
+            if(w==1 && h==1)break;
+            if(w>1)w>>=1;
+            if(h>1)h>>=1;
+        }
+        const size_t bytes=(size_t)width*height*unpack_pixel_bytes(upload_format,upload_type);
+        const uintptr_t source=(uintptr_t)upload_pixels;
+        if(bytes && source<old+bound && source+bytes>old) {
+            mip_source=malloc(bytes);
+            if(!mip_source) {
+                free(converted);free(downsampled);
+                texture_reject(GL_OUT_OF_MEMORY,"aliased mip source",level,0,0,width,height);return;
+            }
+            memcpy(mip_source,upload_pixels,bytes);upload_pixels=mip_source;
+        }
     }
-    GLint tlru_bound = (level == 0) ? (GLint)s_texlru_bound : 0;
+#endif
     GLsizei tlru_bytes = (GLsizei)((long)width * (long)height * 4L); /* RGBA8888 (post-downsample) */
     GLint old_unpack_align = push_unpack_alignment_one();
     /* Report-only. vitaGL always reads tightly-packed rows, so if the engine's
@@ -3672,11 +4818,6 @@ void glTexImage2D_soloader(GLenum target, GLint level, GLint internalformat,
      * "fix" it by repacking, which would corrupt the opposite case. Rare by
      * construction (GL_RGBA can never trip it), so an unconditional warn is fine
      * and its absence is the useful result. */
-    if (mcsm_unpack_needs_repack(upload_format, upload_type, width, old_unpack_align)) {
-        l_warn("UNPACK: fmt=0x%X type=0x%X size=%dx%d align=%d — row is padded but vitaGL "
-               "reads tight; this texture may shear", (unsigned)upload_format,
-               (unsigned)upload_type, (int)width, (int)height, (int)old_unpack_align);
-    }
     texlru_before_upload(tlru_bound, tlru_bytes);
     /* WHITE-SURFACE FIX (2026-07-20): a GL_RGBA source with GL_HALF_FLOAT_OES type but
      * a plain GL_RGBA internalformat makes vitaGL store it as 8-bit U8 — the F16 bit
@@ -3685,6 +4826,21 @@ void glTexImage2D_soloader(GLenum target, GLint level, GLint internalformat,
     if (upload_type == 0x8D61 /*GL_HALF_FLOAT_OES*/ || upload_type == 0x140B /*GL_HALF_FLOAT*/) {
         upload_internalformat = 0x881A /*GL_RGBA16F*/;
     }
+#ifndef USE_PVR_PSP2
+    if (g_unpack_row_length) glPixelStorei(0x0cf2u,0);
+    /* Native definition sets conversion/filter fields around its allocator.
+     * Restore those fields too if the transactional base replacement fails. */
+    uint32_t saved_texture[14];
+    unsigned char *saved_slot=NULL;
+    if(level==0) {
+        saved_slot=(unsigned char *)vglGetGxmTexture(target==GL_TEXTURE_2D?target:GL_TEXTURE_CUBE_MAP)-12;
+        memcpy(saved_texture,saved_slot,sizeof(saved_texture));
+    }
+    SceGxmTexture *alpha_grow=level>0?alpha_format_native(target):NULL;
+    const int empty_level=target==GL_TEXTURE_2D && !upload_pixels && mcsm_load_trims();
+    const int blank_run=empty_level && level>0 && mcsm_texture_blank_begin(image_texture,(unsigned)level);
+    if(!empty_level)mcsm_texture_blank_forget();
+#endif
     glTexImage2D(target,
                  level,
                  (GLint)upload_internalformat,
@@ -3694,8 +4850,61 @@ void glTexImage2D_soloader(GLenum target, GLint level, GLint internalformat,
                  upload_format,
                  upload_type,
                  upload_pixels);
+#ifndef USE_PVR_PSP2
+    if(blank_run)mcsm_texture_blank_end();
+    alpha_format_restore(alpha_grow);
+    /* Native glTexImage2D(level>0) only grows/generates the chain, then returns
+     * without consuming its source pointer. Replace the generated level with
+     * the authored pixels through the repaired native stride/offset path. The
+     * Alias staging above keeps its source alive through growth. */
+    extern GLenum vgl_error;
+    if(level>0 && target==GL_TEXTURE_2D && !upload_pixels && vgl_error==GL_NO_ERROR)
+        (void)mcsm_texture_mip_wait();
+    if(level>0 && target==GL_TEXTURE_2D && upload_pixels && vgl_error==GL_NO_ERROR) {
+        /* A changed dependency that fails the checked transfer-site patch keeps
+         * the native generator, with an explicit completion barrier before CPU
+         * writes. The normal pinned path submits no redundant downscale. */
+        if(!authored_mip && sceGxmTransferFinish()<0)vgl_error=GL_INVALID_OPERATION;
+        else {
+            SceGxmTexture *alpha_tex=alpha_format_native(target);
+            glTexSubImage2D(target,level,0,0,width,height,upload_format,upload_type,upload_pixels);
+            alpha_format_restore(alpha_tex);
+        }
+    }
+#endif
+#ifndef USE_PVR_PSP2
+    if (g_unpack_row_length) glPixelStorei(0x0cf2u,g_unpack_row_length);
+#endif
     GLenum err = glGetError();
+#ifndef USE_PVR_PSP2
+    if(err!=GL_NO_ERROR && saved_slot)memcpy(saved_slot,saved_texture,sizeof(saved_texture));
+    if(err!=GL_NO_ERROR)mcsm_texture_blank_forget();
+    else if(empty_level && (level==0 || blank_run))mcsm_texture_blank_defined(image_texture,(unsigned)level+1u);
+#endif
     texlru_after_upload(tlru_bound, tlru_bytes, err);
+#ifndef USE_PVR_PSP2
+    if(err==GL_NO_ERROR && level==0 && target==GL_TEXTURE_2D)mcsm_texture_empty_reset((GLuint)s_texlru_bound);
+    if(err==GL_NO_ERROR && level>0)mcsm_texture_empty_level(image_texture,(unsigned)level,0);
+    if(err==GL_NO_ERROR && level==0 && target!=GL_TEXTURE_2D)mcsm_texture_empty_reset(image_texture);
+    if (err==GL_NO_ERROR && target==GL_TEXTURE_2D) err=mcsm_framebuffer_texture_changed((GLuint)s_texlru_bound);
+    /* GL_ALPHA reads (0,0,0,A) in OpenGL ES, as on Android. vitaGL stores it as
+     * U8_R111 = (1,1,1,A), so an alpha-only texture used as colour turned
+     * white: the black outline shell of the Episode 5-8 logo (color_000 is a
+     * 4x4 A8 there) showed lit, yellow on top. U8_R000 is the GXM A8 format. */
+    if (err==GL_NO_ERROR && level==0 && target==GL_TEXTURE_2D && upload_format==GL_ALPHA) {
+        SceGxmTexture *alpha_tex=vglGetGxmTexture(GL_TEXTURE_2D);
+        if (alpha_tex && sceGxmTextureGetFormat(alpha_tex)==SCE_GXM_TEXTURE_FORMAT_U8_R111)
+            sceGxmTextureSetFormat(alpha_tex,SCE_GXM_TEXTURE_FORMAT_U8_R000);
+    }
+#endif
+    if (level==0 && err==GL_NO_ERROR && target==GL_TEXTURE_2D) {
+        depthtex_forget(image_texture);
+        gl_tex_mark_pot(image_texture,width,height);
+        if(target==GL_TEXTURE_2D)mcsm_texture_mips_invalidate((GLuint)s_texlru_bound);
+        /* Failed redefinitions must not change how later updates are sized. */
+        if (downsampled) dsamp_mark((GLuint)s_texlru_bound);
+        else dsamp_unmark((GLuint)s_texlru_bound);
+    }
     pop_unpack_alignment(old_unpack_align);
     force_complete_filter(target);
 
@@ -3718,7 +4927,7 @@ void glTexImage2D_soloader(GLenum target, GLint level, GLint internalformat,
         width >= mipmap_min_dim() && height >= mipmap_min_dim() &&
         (width & (width - 1)) == 0 && (height & (height - 1)) == 0 &&
         mipmap_gen_enabled()) {
-        glGenerateMipmap(target);
+        glGenerateMipmap_soloader(target);
         if (glGetError() == GL_NO_ERROR) {
             glTexParameteri(target, 0x2801 /*GL_TEXTURE_MIN_FILTER*/, 0x2703 /*GL_LINEAR_MIPMAP_LINEAR*/);
             static unsigned int s_mip = 0;
@@ -3756,6 +4965,9 @@ void glTexImage2D_soloader(GLenum target, GLint level, GLint internalformat,
 
     free(converted);
     free(downsampled);
+#ifndef USE_PVR_PSP2
+    if(err!=GL_NO_ERROR) {extern GLenum vgl_error;vgl_error=err;}
+#endif
 }
 
 void glTexSubImage2D_soloader(GLenum target, GLint level, GLint xoffset,
@@ -3763,33 +4975,95 @@ void glTexSubImage2D_soloader(GLenum target, GLint level, GLint xoffset,
                               GLenum format, GLenum type, const void *pixels) {
     MCSM_DIAG_COUNT(s_count);
 
+#ifndef USE_PVR_PSP2
+    mcsm_texture_blank_forget();
+    if(!mcsm_texture_upload_valid(target))return;
+#endif
+
+    if (level<0 || xoffset<0 || yoffset<0 || width<0 || height<0 ||
+        (height && (size_t)width>SIZE_MAX/4u/(size_t)height)) {
+        texture_reject(GL_INVALID_VALUE,"subimage dimensions",level,xoffset,yoffset,width,height);return;
+    }
+    if (!width || !height) return;
+
     /* For downsampled textures we dropped level>0 in glTexImage2D, so drop their
      * level>0 sub-image fills too (the level doesn't exist). Normal textures keep
      * all levels — do NOT blanket-drop, that caused 795 0x502 errors. */
-    if (level > 0 && dsamp_is((GLuint)s_texlru_bound)) {
+    if (target==GL_TEXTURE_2D && level > 0 && dsamp_is((GLuint)s_texlru_bound)) {
         return;
     }
 
+    int reduced_format=type==GL_UNSIGNED_BYTE && (format==GL_RGBA || format==GL_BGRA_EXT);
+#ifdef USE_PVR_PSP2
+    /* Retain the other backend's existing 16-bit promotion before averaging. */
+    reduced_format |= (format==GL_RGB && type==GL_UNSIGNED_SHORT_5_6_5) ||
+                      (format==GL_RGBA && type==GL_UNSIGNED_SHORT_4_4_4_4);
+#endif
+    if (target==GL_TEXTURE_2D && dsamp_is((GLuint)s_texlru_bound) &&
+        (((xoffset|yoffset|width|height)&1) || !pixels || !reduced_format)) {
+        /* A partial 2x2 cell cannot be reconstructed from its average without
+         * missing original texels. Never pass full-size coordinates to smaller
+         * storage or silently average the wrong pairs. */
+        texture_reject(GL_INVALID_OPERATION,"unaligned reduced update",level,xoffset,yoffset,width,height);return;
+    }
+    const int reduced=target==GL_TEXTURE_2D && dsamp_is((GLuint)s_texlru_bound);
+    if (!texture_subimage_span(target,level,xoffset>>reduced,yoffset>>reduced,
+                               width>>reduced,height>>reduced,pixels)) return;
+
     const GLenum orig_format = format;
+    void *unpacked __attribute__((cleanup(unpack_free)))=NULL;
+    if (!unpack_source(format,type,width,height,pixels,&unpacked)) return;
+    if (unpacked) pixels=unpacked;
     GLenum upload_format = format;
     GLenum upload_type = type;
     const void *upload_pixels = pixels;
     uint8_t *converted = NULL;
+
+    /* Storage was already reduced by the existing texture policy. Convert
+     * directly to its required RGBA size, preserving the same four-texel integer
+     * average. BGRA channel selection commutes with that average, so no full-size
+     * RGBA temporary is needed. This changes neither policy nor texture size. */
+    const int halve = target==GL_TEXTURE_2D && level == 0 && type == GL_UNSIGNED_BYTE &&
+        (format == GL_RGBA || format == GL_BGRA_EXT) && pixels &&
+        width >= 2 && height >= 2 && dsamp_is((GLuint)s_texlru_bound);
+    if (halve) {
+        converted = format == GL_BGRA_EXT ? downsample_bgra8888_2x(pixels, width, height)
+                                          : downsample_rgba8888_2x(pixels, width, height);
+        if (!converted) {
+            /* The pinned NO_DEBUG subimage implementation has no bounds check.
+             * Falling through at the original dimensions writes past the existing
+             * smaller allocation. Keep that storage intact on conversion failure. */
+            unsigned n = atomic_fetch_add_explicit(&texture_downsample_failed, 1, memory_order_relaxed);
+#ifndef USE_PVR_PSP2
+            extern GLenum vgl_error;
+            vgl_error = GL_OUT_OF_MEMORY;
+#endif
+            if (n < 8u) _log_print(LT_ERROR, "TEXTURE: subimage conversion failed tex=%u size=%dx%d; existing storage retained",
+                                  (unsigned)s_texlru_bound, width, height);
+            return;
+        }
+        if (format == GL_BGRA_EXT) {
+            atomic_fetch_add_explicit(&texture_fused_subupdates, 1, memory_order_relaxed);
+            atomic_fetch_add_explicit(&texture_avoided_temp_bytes, (unsigned)width * (unsigned)height * 4u, memory_order_relaxed);
+        }
+        upload_format = GL_RGBA;
+        upload_pixels = converted;
+        xoffset >>= 1; yoffset >>= 1; width >>= 1; height >>= 1;
+    }
 
     /* Same conversion, same reasoning, and the same "do not remove it again" note as
      * glTexImage2D_soloader above -- including why the failure path shouts. This is
      * the STREAMING path (video frames, dynamic UI), so it recurs during play rather
      * than only at load, which makes a silent wrong-channel upload here even harder
      * to trace back to an allocation failure. */
-    if (format == GL_BGRA_EXT && type == GL_UNSIGNED_BYTE) {
+    else if (format == GL_BGRA_EXT && type == GL_UNSIGNED_BYTE) {
         upload_format = GL_RGBA;
         converted = convert_bgra_to_rgba((const uint8_t *)pixels, width, height);
         if (converted) {
             upload_pixels = converted;
         } else if (pixels) {
-            l_error("glTexSubImage2D: BGRA->RGBA conversion could not allocate for "
-                    "%dx%d — uploading the original pointer as GL_RGBA, so THIS "
-                    "TEXTURE WILL HAVE RED AND BLUE SWAPPED", width, height);
+            texture_reject(GL_OUT_OF_MEMORY,"BGRA subimage conversion",level,xoffset,yoffset,width,height);
+            return;
         }
     }
 #ifdef USE_PVR_PSP2
@@ -3818,23 +5092,23 @@ void glTexSubImage2D_soloader(GLenum target, GLint level, GLint xoffset,
     }
 #endif
 
-    /* If glTexImage2D halved this texture's storage, downsample the sub-image
-     * data and halve its region so it matches the 512² allocation. */
-    uint8_t *sub_ds = NULL;
-    if (level == 0 && upload_type == GL_UNSIGNED_BYTE && upload_format == GL_RGBA &&
+#ifdef USE_PVR_PSP2
+    /* PVR's optional 16-bit promotion can also target existing reduced storage. */
+    if (!halve && level == 0 && upload_type == GL_UNSIGNED_BYTE && upload_format == GL_RGBA &&
         upload_pixels && width >= 2 && height >= 2 && dsamp_is((GLuint)s_texlru_bound)) {
-        sub_ds = downsample_rgba8888_2x((const uint8_t *)upload_pixels, width, height);
-        if (sub_ds) {
-            upload_pixels = sub_ds;
-            xoffset >>= 1;
-            yoffset >>= 1;
-            width  >>= 1;
-            height >>= 1;
-        }
+        uint8_t *sub_ds = downsample_rgba8888_2x(upload_pixels, width, height);
+        if (!sub_ds) { free(converted); return; }
+        free(converted); converted = sub_ds; upload_pixels = converted;
+        xoffset >>= 1; yoffset >>= 1; width >>= 1; height >>= 1;
     }
+#endif
 
     GLenum pre_err = drain_gl_errors_limited();
     GLint old_unpack_align = push_unpack_alignment_one();
+#ifndef USE_PVR_PSP2
+    if (g_unpack_row_length) glPixelStorei(0x0cf2u,0);
+    SceGxmTexture *alpha_tex=alpha_format_native(target);
+#endif
     glTexSubImage2D(target,
                     level,
                     xoffset,
@@ -3844,13 +5118,19 @@ void glTexSubImage2D_soloader(GLenum target, GLint level, GLint xoffset,
                     upload_format,
                     upload_type,
                     upload_pixels);
+#ifndef USE_PVR_PSP2
+    alpha_format_restore(alpha_tex);
+    if (g_unpack_row_length) glPixelStorei(0x0cf2u,g_unpack_row_length);
+#endif
     GLenum err = glGetError();
     pop_unpack_alignment(old_unpack_align);
+#ifndef USE_PVR_PSP2
+    if (err==GL_NO_ERROR && target==GL_TEXTURE_2D) err=mcsm_framebuffer_texture_changed((GLuint)s_texlru_bound);
+#endif
     /* force_complete_filter dropped on the sub-image path (2026-07-17): the parent
      * glTexImage2D already pinned MIN_FILTER + wrap state; a sub-image data upload
      * doesn't change texture completeness. Saves a glTexParameteri + error drain per
      * glTexSubImage2D (streaming textures update many sub-tiles per scene load). */
-    free(sub_ds);
 
     if (texture_upload_should_log(s_count, err) ||
         pre_err != GL_NO_ERROR ||
@@ -3874,6 +5154,11 @@ void glTexSubImage2D_soloader(GLenum target, GLint level, GLint xoffset,
     }
 
     free(converted);
+#ifndef USE_PVR_PSP2
+    /* Diagnostic reads must not turn a rejected streaming update into apparent
+     * success. Preserve the driver's failure for the engine's error check. */
+    if(err!=GL_NO_ERROR) {extern GLenum vgl_error;vgl_error=err;}
+#endif
 }
 
 static int uniform_scalar_should_skip(const char *name, GLint location) {
@@ -4083,15 +5368,15 @@ void glUniform4fv_soloader(GLint location, GLsizei count, const GLfloat *value) 
 #endif
 
 #if MCSM_FAST_FINAL_RUNTIME
-    int split = gl_uniform4fv_split_telltale(location, count, value);
-    if (!split) {
-        glUniform4fv(location, count, value);
+    if (count == 1 || uniform_register_span(location) >= (unsigned)count ||
+        !gl_uniform4fv_split_telltale(location, count, value)) {
+        uniform4fv_if_changed(location, count, value);
     }
 #else
     GLenum pre_err = drain_gl_errors_limited();
     int split = gl_uniform4fv_split_telltale(location, count, value);
     if (!split) {
-        glUniform4fv(location, count, value);
+        uniform4fv_if_changed(location, count, value);
     }
     GLenum err = glGetError();
 
@@ -4195,26 +5480,78 @@ void glInvalidateFramebuffer_soloader(GLenum target, GLsizei numAttachments,
 }
 
 GLsync glFenceSync_soloader(GLenum condition, GLbitfield flags) {
-    (void)condition;
-    (void)flags;
-    return (GLsync)&g_sync_sentinel;
+    if (condition!=0x9117u) {sync_error(GL_INVALID_ENUM);return (GLsync)0;}
+    if (flags) {sync_error(GL_INVALID_VALUE);return (GLsync)0;}
+    for (unsigned i=0;i<64;++i) if (!g_sync_objects[i].name) {
+        if (g_sync_serial==INT32_MAX) break; /* never resurrect an old handle */
+        McsmSync next={0};
+#ifndef USE_PVR_PSP2
+        if (!gxm_context) {sync_error(GL_INVALID_OPERATION);return (GLsync)0;}
+        next.token=query_fence.value+(needs_end_scene?1u:0u);next.notification=query_fence.address;
+        next.epoch=mcsm_gpu_notification_epoch();
+        if (!next.notification) {glFinish_soloader();next.complete=1;}
+#else
+        glFinish_soloader();next.complete=1;
+#endif
+        next.name=++g_sync_serial;g_sync_objects[i]=next;
+        return (GLsync)(uintptr_t)g_sync_serial;
+    }
+    sync_error(GL_OUT_OF_MEMORY);return (GLsync)0;
 }
 
 void glDeleteSync_soloader(GLsync sync) {
-    (void)sync;
+    if (!sync) return;
+    int slot=sync_slot(sync);
+    if (slot<0) {sync_error(GL_INVALID_VALUE);return;}
+    g_sync_objects[slot]=(McsmSync){0};
 }
 
 GLenum glClientWaitSync_soloader(GLsync sync, GLbitfield flags, GLuint64 timeout) {
-    (void)sync;
-    (void)flags;
-    (void)timeout;
-    return GL_ALREADY_SIGNALED;
+    if (flags&~1u) {sync_error(GL_INVALID_VALUE);return 0x911du; /* WAIT_FAILED */}
+    int slot=sync_slot(sync);
+    if (slot<0) {sync_error(GL_INVALID_VALUE);return 0x911du;}
+    McsmSync *object=&g_sync_objects[slot];
+    if (sync_complete(object)) return 0x911au;
+#ifndef USE_PVR_PSP2
+    /* A wait, or an explicit SYNC_FLUSH_COMMANDS_BIT, must reach the GPU. */
+    if ((timeout || flags) && sync_unsubmitted(object) && !mcsm_gl_submit_scene()) {
+        sync_error(GL_INVALID_OPERATION);return 0x911du;
+    }
+#endif
+    if (!timeout) return 0x911bu;
+    const uint64_t start=sceKernelGetSystemTimeWide();
+    const uint64_t budget=timeout/1000u+(timeout%1000u!=0);
+    for (;;) {
+        if (sync_complete(object)) return 0x911cu;
+        uint64_t elapsed=sceKernelGetSystemTimeWide()-start;
+        if (timeout!=UINT64_MAX && elapsed>=budget) return 0x911bu;
+        unsigned delay=200u;
+        if (timeout!=UINT64_MAX && budget-elapsed<delay) delay=(unsigned)(budget-elapsed);
+        if (delay) sceKernelDelayThread(delay);
+    }
 }
 
 void glWaitSync_soloader(GLsync sync, GLbitfield flags, GLuint64 timeout) {
-    (void)sync;
-    (void)flags;
-    (void)timeout;
+    if (flags || timeout!=UINT64_MAX || sync_slot(sync)<0) {sync_error(GL_INVALID_VALUE);return;}
+    /* One real GXM context exists. Its submitted/following scenes are ordered;
+     * this server-side wait needs no extra CPU wait or glFinish. */
+}
+
+GLboolean glIsSync_soloader(GLsync sync) {return sync_slot(sync)>=0?GL_TRUE:GL_FALSE;}
+void glGetSynciv_soloader(GLsync sync,GLenum pname,GLsizei size,GLsizei *length,GLint *values) {
+    if (size<0 || (size && !values)) {sync_error(GL_INVALID_VALUE);return;}
+    int slot=sync_slot(sync);
+    if (slot<0) {sync_error(GL_INVALID_VALUE);return;}
+    GLint value;
+    switch (pname) {
+        case 0x9112u:value=0x9116u;break;
+        case 0x9113u:value=0x9117u;break;
+        case 0x9114u:value=sync_complete(&g_sync_objects[slot])?0x9119u:0x9118u;break;
+        case 0x9115u:value=0;break;
+        default:sync_error(GL_INVALID_ENUM);return;
+    }
+    if (size) values[0]=value;
+    if (length) *length=size?1:0;
 }
 
 // Log what the GPU driver (vitaGL/SceGxm) actually reports, so diagnostics show
@@ -4275,6 +5612,7 @@ const GLubyte *glGetString_soloader(GLenum name) {
 static int glsl_replace_shorter(char *s, const char *find, const char *repl) {
     const size_t flen = strlen(find);
     const size_t rlen = strlen(repl);
+    if (!s || !flen || rlen > flen) return 0;
     int n = 0;
     char *p = s;
     while ((p = strstr(p, find)) != NULL) {
@@ -4288,6 +5626,7 @@ static int glsl_replace_shorter(char *s, const char *find, const char *repl) {
 
 static int glsl_replace_alloc(char **src_io, size_t *len_io,
                               const char *find, const char *repl) {
+    if (!src_io || !len_io || !find || !repl) return 0;
     const size_t flen = strlen(find);
     const size_t rlen = strlen(repl);
     const char *src = *src_io;
@@ -4309,7 +5648,9 @@ static int glsl_replace_alloc(char **src_io, size_t *len_io,
         return 0;
     }
 
-    const size_t old_len = *len_io;
+    const size_t old_len = strlen(src);
+    if (rlen > flen && (size_t)n > (SIZE_MAX - 1u - old_len) / (rlen - flen))
+        return 0;
     const size_t new_len = (rlen >= flen)
         ? old_len + ((size_t)n * (rlen - flen))
         : old_len - ((size_t)n * (flen - rlen));
@@ -4363,6 +5704,7 @@ static int glsl_prepend_alloc(char **src_io, size_t *len_io, const char *prefix)
     }
 
     const size_t old_len = *len_io;
+    if (old_len == SIZE_MAX || prefix_len > SIZE_MAX - 1u - old_len) return 0;
     char *dst = malloc(prefix_len + old_len + 1);
     if (!dst) {
         l_warn("glShaderSource: allocation failed while prepending shader fixup");
@@ -4533,25 +5875,53 @@ static int neutralize_unsupported_glsl(char **src_io, size_t *len_io) {
 
 void glShaderSource_soloader(GLuint shader, GLsizei count,
                              const GLchar **string, const GLint *_length) {
+    if (count < 0) {
+#ifndef USE_PVR_PSP2
+        extern GLenum vgl_error;
+        vgl_error=GL_INVALID_VALUE;
+#endif
+        return;
+    }
+    if (!count) {
+        track_shader_source(shader,"",0);
+        shader_skip_compile(shader,GL_FALSE);
+        load_shader(shader,"",0);
+        return;
+    }
     if (!string) {
         l_error("<%p> Shader source string is NULL, count: %i",
                    __builtin_return_address(0), count);
-        skip_next_compile = GL_TRUE;
+        shader_skip_compile(shader, GL_TRUE);
         return;
     } else if (!*string) {
         l_error("<%p> Shader source *string is NULL, count: %i",
                    __builtin_return_address(0), count);
-        skip_next_compile = GL_TRUE;
+        shader_skip_compile(shader, GL_TRUE);
         return;
     }
 
     size_t total_length = 0;
 
     for (int i = 0; i < count; ++i) {
-        total_length += get_shader_source_part_length(string[i], _length, i);
+        if (!string[i]) {
+            shader_skip_compile(shader, GL_TRUE);
+            return;
+        }
+        size_t part = get_shader_source_part_length(string[i], _length, i);
+        if (part > SIZE_MAX - 1 - total_length) {
+            shader_skip_compile(shader, GL_TRUE);
+            return;
+        }
+        total_length += part;
     }
 
     char * str = malloc(total_length+1);
+    if (!str) {
+        l_error("glShaderSource(%u): could not allocate %u-byte source buffer",
+                shader, (unsigned)(total_length + 1));
+        shader_skip_compile(shader, GL_TRUE);
+        return;
+    }
     size_t l = 0;
 
     for (int i = 0; i < count; ++i) {
@@ -4560,6 +5930,7 @@ void glShaderSource_soloader(GLuint shader, GLsizei count,
         l += part_len;
     }
     str[total_length] = '\0';
+    shader_skip_compile(shader, GL_FALSE);
 
     int precision_promotions = promote_shader_precision_for_vita(&str, &total_length);
 #ifdef DEBUG_SOLOADER
@@ -4611,33 +5982,45 @@ void glShaderSource_soloader(GLuint shader, GLsizei count,
     }
 #endif
 
-    /* DIAG (opt-in via dump_shaders.txt): write the cooked (post-neutralization)
-     * source the compiler actually receives, to ux0:data/mcsm/cooked/shader_<id>.glsl,
-     * so it can be pulled + inspected. No effect on normal boots. */
+    /* Optional developer dump of the exact cooked source. Both the diagnostic
+     * directory and the developer dump flag are required. */
     {
         static int s_dump = -1;
-        if (s_dump < 0) { s_dump = mcsm_cfg()->dump_shaders ? 1 : 0;
-                          if (s_dump) sceIoMkdir("ux0:data/mcsm/cooked", 0777); }
+        if (s_dump < 0) { s_dump = mcsm_logging_enabled() && mcsm_cfg()->dump_shaders;
+                          if (s_dump) sceIoMkdir(DATA_PATH "logging/cooked", 0777); }
         if (s_dump) {
-            char p[96]; snprintf(p, sizeof(p), "ux0:data/mcsm/cooked/shader_%u.glsl", (unsigned)shader);
+            /* Named by content: GL names are recycled, so a name-keyed dump
+             * kept only the last shader compiled under each name. */
+            uint32_t h = 2166136261u;
+            for (size_t i = 0; i < total_length; ++i) h = (h ^ (uint8_t)str[i]) * 16777619u;
+            char p[96]; snprintf(p, sizeof(p), DATA_PATH "logging/cooked/shader_%08X.glsl", (unsigned)h);
             SceUID fd = sceIoOpen(p, SCE_O_WRONLY | SCE_O_CREAT | SCE_O_TRUNC, 0777);
             if (fd >= 0) { sceIoWrite(fd, str, total_length); sceIoClose(fd); }
         }
     }
 
     track_shader_source(shader, str, total_length);
+#ifdef DEBUG_SOLOADER
+    {   /* same content hash as the cooked dump name, for the link log */
+        uint32_t h = 2166136261u;
+        for (size_t i = 0; i < total_length; ++i) h = (h ^ (uint8_t)str[i]) * 16777619u;
+        shader_diag_entry *e = get_shader_diag_entry(shader, 0);
+        if (e) e->src_hash = h;
+    }
+#endif
     load_shader(shader, str, total_length);
 
     free(str);
 }
 
-void glCompileShader_soloader(GLuint shader) {
+static void glCompileShader_soloader_measured_body(GLuint shader) {
 #ifdef DEBUG_SOLOADER
     static uint32_t s_compile_counter = 0;
 #endif
 
 #ifndef USE_GXP_SHADERS
-    if (!skip_next_compile) {
+    shader_diag_entry *compile_entry = get_shader_diag_entry(shader, 0);
+    if (!compile_entry || !compile_entry->skip_compile) {
         GLint status = GL_TRUE;
         GLenum err_before = GL_NO_ERROR;
         GLenum err_after = GL_NO_ERROR;
@@ -4708,9 +6091,16 @@ void glCompileShader_soloader(GLuint shader) {
         vglFree(bin);
 #endif
     }
-    skip_next_compile = GL_FALSE;
+    shader_skip_compile(shader, GL_FALSE);
 #endif
 }
+
+void glCompileShader_soloader(GLuint shader) {
+    const uint64_t start=mcsm_perf_begin(PERF_COMPILE);
+    glCompileShader_soloader_measured_body(shader);
+    mcsm_perf_end(PERF_COMPILE,start,0);
+}
+
 
 /* ============================================================================
  * LOADER-SIDE SHADER PROGRAM CACHE (2026-06-30)
@@ -4737,7 +6127,7 @@ extern void glGetAttachedShaders(GLuint, GLsizei, GLsizei *, GLuint *);
 #define GL_PROGRAM_BINARY_LENGTH 0x8741
 #endif
 
-#define PROGCACHE_DIR    "ux0:data/mcsm_progcache"
+#define PROGCACHE_DIR    MCSM_LEGACY_CACHE_DIR
 /* NOT bumped for the 2026-07-29 O0->O2 compiler change. Bumping the magic
  * invalidates EVERY binary on disk, which would have thrown away the CH1+CH2
  * cache that took real playthroughs to build. The compiler setting is mixed into
@@ -4760,7 +6150,7 @@ extern void glGetAttachedShaders(GLuint, GLsizei, GLsizei *, GLuint *);
  * recompiles. Only MCP4 is ever WRITTEN, so the cache converges back on its own. */
 #define PROGCACHE_MAGIC_O2 0x4d435035u
 #define PROGCACHE_MAXBIN (1024u * 1024u)
-static int g_progcache_dir_ready = 0;
+
 #ifdef DEBUG_SOLOADER
 static unsigned g_progcache_hits = 0, g_progcache_misses = 0;
 /* SAVE DIAGNOSTIC counters (2026-07-18): the on-device cache came up EMPTY after
@@ -4768,7 +6158,6 @@ static unsigned g_progcache_hits = 0, g_progcache_misses = 0;
  * unlike newlib fprintf) to ux0:data/mcsm/progcache_diag.txt. */
 static unsigned g_pc_links = 0, g_pc_key0 = 0, g_pc_notlinked = 0, g_pc_nobin = 0;
 static unsigned g_pc_saveok = 0, g_pc_openfail = 0, g_pc_loadfail = 0;
-static int g_pc_lastopen = 1;
 #define MCSM_PC_DIAG(code) do { code; } while (0)
 #else
 enum {
@@ -4807,31 +6196,12 @@ static uint64_t progcache_key_for_program(GLuint program) {
     return h ? h : 1;
 }
 
-static void progcache_path(uint64_t key, char *out, int outsz) {
-    snprintf(out, outsz, "%s/%08X%08X.bin", PROGCACHE_DIR,
-             (unsigned)(key >> 32), (unsigned)(key & 0xffffffffu));
-}
-
-/* Returns 1 if the program is now linked from a valid cache file (skip compile),
- * 0 if there was no usable file (program untouched -> compile normally). */
+/* Cache storage validates each complete record before the driver sees it. */
 static int progcache_try_load(GLuint program, uint64_t key) {
-    if (!key) return 0;
-    char path[160]; progcache_path(key, path, sizeof(path));
-    SceUID fd = sceIoOpen(path, SCE_O_RDONLY, 0);
-    if (fd < 0) return 0;
-    uint32_t hdr[4];   /* magic, version, binaryFormat, length */
-    if (sceIoRead(fd, hdr, sizeof(hdr)) != (int)sizeof(hdr) ||
-        (hdr[0] != PROGCACHE_MAGIC && hdr[0] != PROGCACHE_MAGIC_O2) ||
-        hdr[3] == 0 || hdr[3] > PROGCACHE_MAXBIN) {
-        sceIoClose(fd); return 0;   /* stale/garbage -> recompile + overwrite */
-    }
-    void *buf = malloc(hdr[3]);
-    if (!buf) { sceIoClose(fd); return 0; }
-    int rd = sceIoRead(fd, buf, hdr[3]);
-    sceIoClose(fd);
-    if (rd != (int)hdr[3]) { free(buf); return 0; }
+    void *buf = NULL; uint32_t format = 0, length = 0;
+    if (!mcsm_program_cache_load(key, &format, &buf, &length)) return 0;
     /* File fully validated: commit to glProgramBinary. */
-    glProgramBinary(program, (GLenum)hdr[2], buf, (GLsizei)hdr[3]);
+    glProgramBinary(program, (GLenum)format, buf, (GLsizei)length);
     free(buf);
     GLint linked = GL_FALSE;
     glGetProgramiv(program, GL_LINK_STATUS, &linked);
@@ -4845,8 +6215,16 @@ static int progcache_try_load(GLuint program, uint64_t key) {
          * that session AND the key recompiled next session = the repeat-stutter
          * churn. Only the magic/length header check above is allowed to delete. */
         MCSM_PC_DIAG(g_pc_loadfail++); /* file loaded but failed to restore */
+        mcsm_perf_cache_event(PERF_CACHE_REJECTED);
         l_warn("progcache: binary link!=TRUE (defensive) -> recompile, key kept");
         return 0;
+    }
+    mcsm_perf_cache_event(PERF_CACHE_RESTORED);
+    static int reported_first_restore;
+    if(!reported_first_restore) {
+        reported_first_restore=1;
+        _log_print(LT_INFO,"CACHE: first binary restored key=%08X%08X bytes=%u (no compiler)",
+                   (unsigned)(key>>32),(unsigned)key,length);
     }
     return 1;
 }
@@ -4856,34 +6234,18 @@ static void progcache_save(GLuint program, uint64_t key) {
     if (!key) return;
     GLint linked = GL_FALSE;
     glGetProgramiv(program, GL_LINK_STATUS, &linked);
-    if (linked != GL_TRUE) { MCSM_PC_DIAG(g_pc_notlinked++); return; }
+    if (linked != GL_TRUE) { MCSM_PC_DIAG(g_pc_notlinked++);mcsm_perf_cache_event(PERF_CACHE_NO_BINARY); return; }
     GLint binlen = 0;
     glGetProgramiv(program, GL_PROGRAM_BINARY_LENGTH, &binlen);
-    if (binlen <= 0 || (unsigned)binlen > PROGCACHE_MAXBIN) { MCSM_PC_DIAG(g_pc_nobin++); return; }
+    if (binlen <= 0 || (unsigned)binlen > PROGCACHE_MAXBIN) { MCSM_PC_DIAG(g_pc_nobin++);mcsm_perf_cache_event(PERF_CACHE_NO_BINARY); return; }
     void *bin = malloc((size_t)binlen);
-    if (!bin) return;
+    if (!bin) { mcsm_perf_cache_event(PERF_CACHE_SAVE_FAILED);return; }
     GLsizei len = 0; GLenum fmt = 0;
     glGetProgramBinary(program, binlen, &len, &fmt, bin);
-    if (len <= 0 || (unsigned)len > (unsigned)binlen) { free(bin); MCSM_PC_DIAG(g_pc_nobin++); return; }
-    if (!g_progcache_dir_ready) { sceIoMkdir(PROGCACHE_DIR, 0777); g_progcache_dir_ready = 1; }
-    char path[160]; progcache_path(key, path, sizeof(path));
-    SceUID fd = sceIoOpen(path, SCE_O_WRONLY | SCE_O_CREAT | SCE_O_TRUNC, 0777);
-    if (fd < 0) {
-        /* SELF-HEAL (2026-07-18): the progcache dir may not exist (fresh install
-         * with no seed, or user deleted it mid-session). Re-create + retry once. */
-        sceIoMkdir(PROGCACHE_DIR, 0777);
-        fd = sceIoOpen(path, SCE_O_WRONLY | SCE_O_CREAT | SCE_O_TRUNC, 0777);
-    }
-    MCSM_PC_DIAG(g_pc_lastopen = (int)fd);
-    if (fd >= 0) {
-        uint32_t hdr[4] = { PROGCACHE_MAGIC, 1u, (uint32_t)fmt, (uint32_t)len };
-        sceIoWrite(fd, hdr, sizeof(hdr));
-        sceIoWrite(fd, bin, len);
-        sceIoClose(fd);
-        MCSM_PC_DIAG(g_pc_saveok++);
-    } else {
-        MCSM_PC_DIAG(g_pc_openfail++);
-    }
+    if (len <= 0 || (unsigned)len > (unsigned)binlen) { free(bin); MCSM_PC_DIAG(g_pc_nobin++);mcsm_perf_cache_event(PERF_CACHE_NO_BINARY); return; }
+    int saved = mcsm_program_cache_store(key, (uint32_t)fmt, bin, (uint32_t)len);
+    if (saved) { MCSM_PC_DIAG(g_pc_saveok++); }
+    else { MCSM_PC_DIAG(g_pc_openfail++); }
     free(bin);
 }
 #endif /* !USE_PVR_PSP2 */
@@ -4896,15 +6258,15 @@ static void progcache_save(GLuint program, uint64_t key) {
  * shader recompiles (stutters) on rejoin. sceIo write (reliable). Capped. */
 static void dump_miss_sources(GLuint program, uint64_t key) {
     static unsigned s_dumped = 0;
-    if (s_dumped >= 80u) return;
+    if (!mcsm_logging_enabled() || s_dumped >= 80u) return;
     GLuint sh[8]; GLsizei n = 0;
     glGetAttachedShaders(program, 8, &n, sh);
     for (GLsizei i = 0; i < n; i++) {
         shader_diag_entry *e = get_shader_diag_entry(sh[i], 0);
         if (!e || !e->owned_source || !e->owned_source_len) continue;
-        if (s_dumped == 0) sceIoMkdir("ux0:data/mcsm/missdump", 0777);
+        if (s_dumped == 0) sceIoMkdir(DATA_PATH "logging/missdump", 0777);
         char path[128];
-        snprintf(path, sizeof(path), "ux0:data/mcsm/missdump/%08X%08X_%d.glsl",
+        snprintf(path, sizeof(path), DATA_PATH "logging/missdump/%08X%08X_%d.glsl",
                  (unsigned)(key >> 32), (unsigned)(key & 0xffffffffu), (int)i);
         SceUID fd = sceIoOpen(path, SCE_O_WRONLY | SCE_O_CREAT | SCE_O_TRUNC, 0777);
         if (fd >= 0) { sceIoWrite(fd, e->owned_source, (SceSize)e->owned_source_len); sceIoClose(fd); s_dumped++; }
@@ -4912,7 +6274,7 @@ static void dump_miss_sources(GLuint program, uint64_t key) {
 }
 #endif
 
-void glLinkProgram_soloader(GLuint program) {
+static void glLinkProgram_soloader_measured_body(GLuint program) {
 #ifndef USE_PVR_PSP2
     /* On vitaGL with VGL_MODE_POSTPONED the real GLSL->GXP compile (via shark)
      * happens HERE, at link. A complex shader could hang/stall shark; mark the
@@ -4931,7 +6293,7 @@ void glLinkProgram_soloader(GLuint program) {
     if (pkey && progcache_try_load(program, pkey)) {
         /* Linked from disk — NO ShaccCg compile this run (the freeze killer). */
         MCSM_PC_DIAG(g_progcache_hits++);
-        if (g_progcache_hits <= 80U)
+        if (MCSM_DIAG_LOG(g_progcache_hits <= 80U))
             l_info("progcache HIT prog=%u key=%08X%08X (hits=%u miss=%u)", program,
                    (unsigned)(pkey >> 32), (unsigned)(pkey & 0xffffffffu),
                    g_progcache_hits, g_progcache_misses);
@@ -4940,6 +6302,7 @@ void glLinkProgram_soloader(GLuint program) {
         return;
     }
     launch_state_mark_gl_phase(2);
+    mcsm_perf_cache_event(pkey?PERF_CACHE_COMPILED:PERF_CACHE_KEYLESS);
     glLinkProgram(program);
     launch_state_mark_gl_phase(0);
     if (pkey) {
@@ -4948,14 +6311,14 @@ void glLinkProgram_soloader(GLuint program) {
         dump_miss_sources(program, pkey);
 #endif
         progcache_save(program, pkey);
-        if (g_progcache_misses <= 80U)
+        if (MCSM_DIAG_LOG(g_progcache_misses <= 80U))
             l_info("progcache MISS prog=%u key=%08X%08X compiled+saved (hits=%u miss=%u)", program,
                    (unsigned)(pkey >> 32), (unsigned)(pkey & 0xffffffffu),
                    g_progcache_hits, g_progcache_misses);
     } else {
         MCSM_PC_DIAG(g_pc_key0++);
         MCSM_DIAG_COUNT(s_uncached);
-        if (s_uncached <= 8U || gl_verbose_diag_enabled()) {
+        if (MCSM_DIAG_LOG(s_uncached <= 8U || gl_verbose_diag_enabled())) {
             l_info("progcache UNCACHED prog=%u missing tracked shader source (uncached=%u hits=%u miss=%u)",
                    program, s_uncached, g_progcache_hits, g_progcache_misses);
         }
@@ -4966,6 +6329,20 @@ void glLinkProgram_soloader(GLuint program) {
     log_program_link_failure(program);
     program_cache_refresh(program);
 }
+
+void glLinkProgram_soloader(GLuint program) {
+#ifdef DEBUG_SOLOADER
+    {   GLuint lsh[4]; GLsizei lnsh = 0; unsigned lh[2] = {0, 0};
+        glGetAttachedShaders(program, 4, &lnsh, lsh);
+        for (GLsizei i = 0; i < lnsh && i < 2; ++i) { shader_diag_entry *e = get_shader_diag_entry(lsh[i], 0); if (e) lh[i] = e->src_hash; }
+        static unsigned s_links; if (s_links++ < 400U) l_info("LINKSRC: prog=%u n=%d %08X %08X", program, (int)lnsh, lh[0], lh[1]);
+    }
+#endif
+    const uint64_t start=mcsm_perf_begin(PERF_LINK);
+    glLinkProgram_soloader_measured_body(program);
+    mcsm_perf_end(PERF_LINK,start,0);
+}
+
 
 #if defined(USE_GLSL_SHADERS) && defined(DUMP_COMPILED_SHADERS)
 void load_shader(GLuint shader, const char * string, size_t length) {
@@ -4983,7 +6360,7 @@ void load_shader(GLuint shader, const char * string, size_t length) {
         glShaderBinary(1, &shader, 0, buffer, (int32_t) size);
 
         free(buffer);
-        skip_next_compile = GL_TRUE;
+        shader_skip_compile(shader, GL_TRUE);
     } else {
         glShaderSource(shader, 1, &string, &length);
         strcpy(next_shader_fname, gxp_path);
@@ -5014,7 +6391,7 @@ void load_shader(GLuint shader, const char * string, size_t length) {
         glShaderBinary(1, &shader, 0, buffer, (int32_t) size);
 
         free(buffer);
-        skip_next_compile = GL_TRUE;
+        shader_skip_compile(shader, GL_TRUE);
     } else if (file_exists(cg_path)) {
         char *buffer;
         size_t size;
@@ -5025,7 +6402,7 @@ void load_shader(GLuint shader, const char * string, size_t length) {
         strcpy(next_shader_fname, gxp_path);
 
         free(buffer);
-        skip_next_compile = GL_FALSE;
+        shader_skip_compile(shader, GL_FALSE);
     } else {
         l_warn("Encountered an untranslated shader %s, saving GLSL "
                "and using a dummy shader.", sha_name);
@@ -5045,7 +6422,7 @@ void load_shader(GLuint shader, const char * string, size_t length) {
             glShaderSource(shader, 1, &dummy_shader, &dummy_shader_len);
         }
 
-        skip_next_compile = GL_FALSE;
+        shader_skip_compile(shader, GL_FALSE);
     }
 
     free(sha_name);

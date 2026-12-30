@@ -1,0 +1,55 @@
+r333 (2026-12-23) - one fault from r327 fixed, object cache, small routines
+PC only. NOT measured on a Vita. r327 to r332 should not be used: see FIXED.
+
+FIXED
+- Chores that make characters look around could mix up their values (since r327).
+  Characters are posed on up to three cores at once. Each look-at has two small chores of its own,
+  and chore_set_time remembers for a chore which values move (chore_held, 2048 entries). Two
+  chores can fall on the same entry. When two cores filled it at the same moment, an entry could
+  end up with one chore's name and the other's list nodes. From then on one character drove the
+  other's values, and after that one was removed, memory that belonged to something else: wrong
+  movement at best, a crash at worst. Up to r325 the entry held no addresses; the worst there was
+  a value that stayed where it was.
+  Now, while cores work together, nobody is put out of an entry: a chore uses its own, an empty
+  one (taken atomically), or none.
+  Found by an independent review of r326-r333, not by a report. Shown in arm_chore_hold_revision:
+  two chores on one entry, two interleaved cores. r332 fails in the 4th round, r333 passes 354.
+- Archive names (r330): the engine reports success even if the card did not answer. Such an
+  incomplete answer would have been kept until the game is restarted. The loader now counts
+  failed and short reads (io.c, mcsm_asset_reads_failed); an answer with one in it is not kept.
+  No such failure has been seen.
+
+CHANGED (part of routines=-2147483648)
+- Object cache: every frame the engine sorts all loaded objects twice by age, through a comparison
+  that works out both ages again each time. The ages are now worked out once per object and sorted
+  as numbers, and a list already in order is left alone. Exactly the engine's order wherever ages
+  differ; where they could tie or are no numbers, the engine sorts. One manager with 0-1000
+  objects: 36577 -> 11644 instructions a frame. Share of the game thread before: 3.6% in one r317
+  recording, 1.2% in another, 0.35% in the Episode 4 storm.
+- Names to numbers: the engine turns the same fixed texts into 64-bit numbers all the time. The
+  last 256 are kept (game thread only; the text is compared every time). 223 -> 98 instructions
+  for a 17-letter name, 43 for a text inside the engine. 0.5-1.5% before.
+- Two clock reads for each model whose skeleton is updated only fed a statistic nobody reads. Gone.
+  In logging builds the engine's own native_skeletal figure is therefore 0.
+- Parameter groups: for every drawn part the engine asks 68 places one by one, nearly all empty.
+  Now four at a time: 43% of the instructions. 0.8% on average, 2% in crowds, before.
+  All shares are from old recordings, not measurements of this build.
+
+LOOKED AT, NOT CHANGED
+- LightGroupInstance::_ResetLightBake (0.3%, 1.2% in crowds): the cost is spread over many short
+  calls that each need their answer.
+- chore_set_time itself (3.3%, up to 8% in crowds): the r317 recordings are from before r327, which
+  already cut most of it. Needs a new recording.
+- property_watch.c (r326), the refresh sweep (r330) and the other tables used while posing: read
+  again for the same kind of fault, none found.
+
+TESTS
+- arm_cache_order_revision.py (new, both builds): the engine's whole memory manager on both sides.
+- arm_chore_hold_revision.py: two cores on one entry. arm_archive_names_revision.py: failed read.
+- All of it runs in an emulator on a PC, function by function. Real threads on real cores are only
+  imitated.
+
+RESULT
+- 164/164 on both builds, 0 warnings, package check passes.
+- releases/local-2.0/MCSM-2.0.vpk sha256 c4cecdb73756eeaaa2980a05bcdfec007d838139d2c3a5af3dc627a3f7f09017
+- r332 kept in releases/local-2.0-r332. Tester kit not changed: still r325.

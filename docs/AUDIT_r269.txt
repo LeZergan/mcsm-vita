@@ -1,0 +1,50 @@
+MCSM1.50 / r269 readable UI
+2026-10-20
+=========================
+
+User request: remove small unreadable text and center the UI where appropriate.
+
+All loader-owned pages now use a minimum2x font scale (14px cap height), with
+3x primary controls, tab labels, languages, mod names and preparation tasks.
+The previous7px labels are removed. The technical resolution/FPS footnote and
+redundant language subtitle are removed. Supporting hints are shortened to fit
+at the readable size instead of shrinking them.
+
+Main titles, subtitles, boot prompts, language labels/values, progress values,
+status, help, sidebar branding/tabs and actions are centered in their columns.
+Buttons use measured glyph ink and shadow bounds for vertical alignment instead
+of a fixed baseline. Language arrows are symmetric about the value; touch halves
+meet at the same592px content center. Scrollbar height matches the mod list.
+Mod names/descriptions and error details retain left alignment for scanning.
+The error Close game button is centered, and button hints fit in the sidebar.
+
+Existing automatic boot, SELECT-only settings entry, successful-setup marker,
+touch release gates, preference readback/rollback and scanout ownership remain.
+The graphics/performance pipeline is byte-identical at the source level to r268.
+The only four changed product inputs are setup_screen.c, the language touch
+divider in boot_settings.c, and the two internal revision stamps.
+
+Fresh validation is scoped to this UI change:11 host/linked-ARM suites cover
+actual pixels,25 native960x544 previews, minimum font scale on every drawn glyph,
+button/value ink centering, long names and UTF-8/errors, framebuffer canaries,
+display/IO failure lifetime, touch/controller release, Save/Discard and the
+unchanged register-packing results on both final ELFs. Four focused C-unit
+analyses cover both changed units in production/diagnostic configurations.
+Thirty fresh Linux ASan/UBSan replays cover generated current UI/input/error C.
+
+The broader frozen r268101-suite/130-C-unit evidence retains its ORIGINAL source
+and ELF identities. It is not relabeled as fresh r269 gameplay validation. The
+new gate authenticates frozen artifacts and checks all unchanged product hashes,
+exact non-UI substitutions and preserved setup/framebuffer/control functions.
+The common packager checks SELF/SFO/ZIP, pinned SDK archive, asset equality,
+current source ZIP and frozen checksums. See release-gate.json for final results.
+
+No hardware/emulator session occurred. Physical legibility, complete gameplay,
+actual FPS, the user's earlier graphical glitches and long-session stability
+remain unverified. The release gate therefore remains BLOCKED for full game
+acceptance. r268 remains available for rollback.
+
+Source: MCSM_VITA_RELEASE
+Evidence/previews: _AI_OUTPUTS/Codex/reviews/r269-readable-ui
+Frozen output: _AI_OUTPUTS/Codex/vpk/r269
+Latest production: _AI_OUTPUTS/LATEST_SHARED/vpk/mcsm_latest.vpk

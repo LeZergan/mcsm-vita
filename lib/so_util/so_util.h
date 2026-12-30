@@ -13,6 +13,10 @@ typedef struct {
     uintptr_t thumb_addr;
     uint32_t orig_instr[2];
     uint32_t patch_instr[2];
+    /* Optional permanent original entry, prepared before engine startup. */
+    uintptr_t continuation;
+    /* An unaligned Thumb entry has a leading NOP before the aligned jump. */
+    uint16_t orig_halfword, patch_halfword;
 } so_hook;
 
 typedef struct so_module {
@@ -46,6 +50,12 @@ typedef struct so_module {
     char *dynstr;
 } so_module;
 
+/* Validate a code span before fingerprinting or patching an optional hook. */
+static inline int so_text_range_valid(const so_module *module,uintptr_t address,size_t bytes) {
+    return module && address>=module->text_base && bytes<=module->text_size &&
+        address-module->text_base<=module->text_size-bytes;
+}
+
 typedef struct {
     char *symbol;
     uintptr_t func;
@@ -54,9 +64,12 @@ typedef struct {
 so_hook hook_thumb(uintptr_t addr, uintptr_t dst);
 so_hook hook_arm(uintptr_t addr, uintptr_t dst);
 so_hook hook_addr(uintptr_t addr, uintptr_t dst);
+void so_hook_restore(const so_hook *hook);
+void so_hook_reapply(const so_hook *hook);
 
 void so_flush_caches(so_module *mod);
 int so_file_load(so_module *mod, const char *filename, uintptr_t load_addr);
+int so_file_load_range(so_module *mod, const char *filename, uint32_t offset, size_t size, uintptr_t load_addr);
 int so_mem_load(so_module *mod, void * buffer, size_t so_size, uintptr_t load_addr);
 int so_relocate(so_module *mod);
 int so_resolve(so_module *mod, so_default_dynlib *default_dynlib, int size_default_dynlib, int default_dynlib_only);
@@ -67,11 +80,14 @@ uintptr_t so_symbol(so_module *mod, const char *symbol);
 size_t so_symbol_size(so_module *mod, const char *symbol);
 
 #define SO_CONTINUE(type, h, ...) ({ \
-  kuKernelCpuUnrestrictedMemcpy((void *)h.addr, h.orig_instr, sizeof(h.orig_instr)); \
-  kuKernelFlushCaches((void *)h.addr, sizeof(h.orig_instr)); \
-  type r = h.thumb_addr ? ((type(*)())h.thumb_addr)(__VA_ARGS__) : ((type(*)())h.addr)(__VA_ARGS__); \
-  kuKernelCpuUnrestrictedMemcpy((void *)h.addr, h.patch_instr, sizeof(h.patch_instr)); \
-  kuKernelFlushCaches((void *)h.addr, sizeof(h.patch_instr)); \
+  type r; \
+  if ((h).continuation) { \
+    r = ((type(*)())(h).continuation)(__VA_ARGS__); \
+  } else { \
+  so_hook_restore(&(h)); \
+  r = h.thumb_addr ? ((type(*)())h.thumb_addr)(__VA_ARGS__) : ((type(*)())h.addr)(__VA_ARGS__); \
+  so_hook_reapply(&(h)); \
+  } \
   r; \
 })
 

@@ -1,0 +1,167 @@
+MCSM 1.5 / r238 — second source review, 2026-10-01
+
+Canonical source: MCSM_VITA_RELEASE. This revision includes every r237 fix.
+Read AUDIT_r237.txt for the supplied crash analysis, loader/rendering changes,
+original measurements, cleanup journal and retained risks. r237/r236 packages
+and source snapshots remain frozen for comparison and rollback.
+
+Scope and result
+---------------
+Only workspace files were changed. Supplied Downloads evidence was read-only.
+No Vita installation, upload, launch, polling or emulator validation occurred.
+Local ARM instruction tests use Unicorn with explicit mocked kernel/GL/allocator
+endpoints; they do not execute a Vita scheduler or GPU.
+
+The source inventory identifies the bundled source and actual build units. A
+cross-GCC -fanalyzer pass compiled all 60 production C units using their real
+defines/includes and softfp target. The C++ asset adapter and C# builder were
+reviewed separately; the builder smoke suite passed. This is not proof that
+every line or opaque Android engine instruction is bug-free.
+
+Concrete fixes
+--------------
+1. JNI A calls used _AtoV to return a va_list into an expired helper stack frame.
+   It also passed the jvalue pointer as one argument instead of translating the
+   array. All 31 instance/static/nonvirtual/constructor A wrappers now marshal
+   arguments into a caller-owned, 8-byte-aligned buffer. Signatures are recorded
+   by both method lookup entry points. Narrow integers are promoted, floats
+   become doubles, and 64-bit arguments align correctly. Existing native/V
+   dispatch and method IDs are retained. The bounded 128-slot registry accepts
+   up to 32 parameters; malformed, absent, conflicting or excess signatures
+   fail safely rather than reading an arbitrary caller stack.
+   Files: lib/falso_jni/FalsoJNI.c, FalsoJNI_Args.h, FalsoJNI_ImplBridge.[ch].
+
+2. Java array allocation multiplied signed lengths without checking ARM32
+   overflow, and returned uninitialized elements. Allocations are bounded and
+   zero initialized, including null object elements. Growth preserves existing
+   values and zeros the new tail; failure preserves the original array. Typed
+   element/region APIs validate magic/type. Region bounds use subtraction to
+   prevent signed start+length overflow. Object/primitive arrays cannot be
+   reinterpreted with a different element stride. Empty arrays remain valid.
+   NewObjectArray skips its redundant fill when the initial element is null.
+
+3. statfs wrote 128 bytes into an 88-byte Android ARM record, overwriting 40
+   adjacent bytes. It now copies only its zeroed ABI record, with a static size
+   assertion. Null path/output rejects with EFAULT. This is a proven overwrite;
+   a causal link to the supplied mapped-heap core has NOT been established.
+   stat/lstat/fstat null outputs are checked, and stat conversion zeros padding.
+   Files: source/reimpl/{sys,io}.c, bits/_struct_converters.c.
+
+4. O_TMPFILE contains the O_DIRECTORY bit. Checking any shared bit accidentally
+   added O_CREAT to directory opens. Conversion now requires the complete
+   composite flag. The established tmpfile compatibility behavior is retained.
+
+5. writev validates count, vector/payload pointers and the signed total byte
+   limit before any write. Empty segments are skipped. Partial writes retain
+   their actual byte count; successful segments still use the durable-save
+   write wrapper. poll clears every revents entry, including mixed offline
+   socket/file paths. select rejects an out-of-range fd-set bound.
+
+6. Semaphore adapters validate null handles/counts; failed creation preserves
+   the caller handle. Unsupported process-shared requests report ENOSYS.
+   Overflow, cancellation and invalid handles have distinct errno results.
+   Only an exhausted semaphore is retried against an absolute deadline. A
+   destroyed handle is invalidated. Immediate-token and long-deadline chunking
+   behavior is retained. File: source/reimpl/pthr.c.
+
+7. Failed localtime conversion previously fed an uninitialized struct to the
+   formatter. ctime64_r now propagates failure. GMT/local conversions check
+   pointers and native conversion results. asctime64_r checks null outputs and
+   year bounds before adding 1900. File: source/reimpl/time64.c.
+
+8. JNI function tables are zeroed static objects instead of unchecked heap
+   allocations with uninitialized reserved entries. Null VM/thread output
+   pointers and null string-length queries reject safely. Empty UTF-16 copies
+   allocate a valid minimum buffer; UTF-8 string lengths are checked before
+   narrowing to jsize. The existing fake-VM ownership policy is preserved.
+
+9. JNI reference lookup uses 256 buckets instead of one growing list. An
+   8192-reference host stress case needs approximately 138,000 comparisons vs
+   33,558,528 for the old list (roughly 240 times fewer comparisons). This is
+   an operation-count result, not a measured device CPU or frame-time gain.
+   Ref counts, release/removal and intentional local retention passed checks.
+
+10. With no enabled mods, the loader bypasses approximately 192 KiB of temporary
+    directory/archive arrays. Allocation failure cleans up either successful
+    allocation before displaying the setup error. Native mod registration and
+    folder precedence are retained. File: source/utils/mods.c.
+
+11. Shader text replacement sizes use the actual terminated string length,
+    avoiding unused allocation tail after embedded NULs. Growth/prepend bounds
+    are checked; the in-place shortening helper rejects expanding/empty patterns.
+    Output and ownership passed growth/shrink/embedded-NUL failure checks.
+    Shader compatibility replacements and native uniform/matrix behavior remain.
+    File: source/utils/glutil.c.
+
+12. Long runtime asset names now reject before index publication rather than
+    silently truncate into inaccessible/colliding names. Valid current APK
+    names and both boundary layouts pass checks. File: source/utils/game_data.c.
+
+Evidence
+--------
+_AI_OUTPUTS/Codex/reviews/r238-code-review:
+  build-production-final.log / build-diagnostic-final.log: successful clean
+    production/diagnostic builds, no compiler warnings or errors.
+  analyzer-final/results.json: all 60 C units compiled, no failed/time-out units.
+    Two remaining GCC10 analyzer leak reports were examined: jda_alloc transfers
+    its payload into the returned descriptor (jda_free owns it); shader rewrite
+    transfers the new buffer via src_io and frees the old buffer; the enclosing
+    shader path frees its final source. These alias/ownership warnings are
+    retained, not globally suppressed. The date failure and runtime-name
+    warnings are fixed. Original scan logs remain under analyzer/.
+  arm-jni-regressions.json and diagnostic-arm/arm-jni-regressions.json:
+    all 31 A wrappers, mixed promotion/alignment, maximum and invalid signatures,
+    actual lookup integration, full registry, ARM32 allocation overflow/OOM,
+    624 region boundaries, wrong type/magic, static table initialization,
+    caller guard bytes and frozen-r237 failure reproduction. Reports include
+    the SHA256 of the exact linked ELF tested.
+  host-system-regressions.json: semaphore failure/timeout/overflow cases,
+    partial vector writes, 65536 open-flag combinations, 9 array growth types,
+    ownership, reference registry stress, failed time conversion, shader text,
+    runtime name boundaries (8 overlong inputs reject before publication).
+  host-regressions.json / arm-regressions.json: inherited r237 loader/cache/
+    ELF/import/shader/stack/cursor/texture/lightprobe/jump regressions pass.
+  retirement-buffer-tests.json: 614 buffer-range cases and 12 collector
+    rotations pass; mocked kernel/GXM endpoints.
+  save-tests.log: 16 durable-save fault/success scenarios pass.
+  starter-tests.log: cache precedence and malformed/truncated seed cases pass.
+  audio-tests.log: 7 teardown scenarios pass with mocked scheduler/endpoints.
+  texture-tests.log: linked native upload stride/mip/subimage paths pass.
+  data-builder-tests.log: builder smoke suite passes.
+  r238-source-diff.patch: changes relative to the frozen r237 source snapshot.
+  package-validation.json / source-inventory.json: current package and source
+    identities; non-executable payload byte-identical to frozen r236.
+
+Packaging
+---------
+_AI_OUTPUTS/Codex/vpk/r238 contains production and diagnostic VPKs, their linked
+ELFs and eboot files, a current source ZIP, this audit, project map and hashes.
+Production contains no performance reporter/GXM timing wrappers; the diagnostic
+package is separate. The pinned softfp vitaGL SDK archive was not changed.
+Source/package freezing refuses to overwrite an already frozen revision and
+requires ARM reports whose ELF hashes match the artifacts being packaged.
+Shared latest production: _AI_OUTPUTS/LATEST_SHARED/vpk/mcsm_latest.vpk.
+
+Remaining limitations and priorities
+-----------------------------------
+- The supplied mapped-heap crash reports corruption at a valid 256x256 PVRTC4
+  upload. Its earlier corrupting writer is still unidentified. The new statfs
+  overwrite fix is relevant memory hardening but cannot prove that root cause.
+- The invalid light-probe walk has the r237 bounds/fallback fix. Runtime engine
+  data that became corrupt beforehand is not reconstructed by this guard.
+- GPU lifetime, rendering/visual correctness, true memory peaks, scene frame
+  times, loading speed and scheduler behavior remain unmeasured for r238.
+  Locked 30 FPS with zero drops and elimination of every crash are unproven.
+- The fake JNI layer intentionally retains local objects because game-side
+  state can hold them after DeleteLocalRef. A full ownership/GC redesign would
+  need native lifetime evidence; simply freeing locals risks use-after-free.
+  It remains a compatibility layer with existing unsupported JVM features.
+- Keep r236 native rendering. Do not restore r235 managed uniform/dirty-state
+  suppression (black screen) or r233 matrix rewriting (costume clipping).
+
+ABI references checked while fixing the adapters (not copied source):
+https://github.com/ARM-software/abi-aa/blob/main/aapcs32/aapcs32.rst
+https://raw.githubusercontent.com/aosp-mirror/platform_bionic/android-5.1.1_r38/libc/include/sys/vfs.h
+https://raw.githubusercontent.com/Vita3K/Vita3K/master/vita3k/modules/SceKernelThreadMgr/SceThreadmgr.cpp
+The last reference corroborates empty-semaphore vs invalid-ID polling results;
+reading it did not involve launching or validating in Vita3K.

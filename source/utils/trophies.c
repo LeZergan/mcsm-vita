@@ -18,9 +18,11 @@
 #include "utils/logger.h"
 #include "utils/utils.h"      /* mcsm_open_setting */
 #include "utils/config.h"     /* trophy_test */
+#include "utils/utils.h"      /* file_save_atomic, file_mkpath */
 
 #include <psp2/kernel/threadmgr.h>
 #include <psp2/kernel/clib.h>
+#include <psp2/kernel/error.h>
 #include <psp2/sysmodule.h>
 #include <psp2/common_dialog.h>
 #include <stdio.h>
@@ -28,6 +30,8 @@
 #include <stdatomic.h>
 #include <string.h>
 #include <stdlib.h>
+#include <stddef.h>
+#include "reimpl/miniz_zlib.h"  /* ledger checksum */
 
 /* vitaGL's swap, forward-declared: including <vitaGL.h> here collides with the
  * EGL/GLES headers this tree already pulls in.
@@ -79,6 +83,10 @@ int  sceNpTrophySetupDialogTerm(void);
 #ifndef MCSM_HAVE_TROPHY_PACK
 #define MCSM_HAVE_TROPHY_PACK 1
 #endif
+#if !MCSM_HAVE_TROPHY_PACK   /* built from the public source: most of this file has no caller */
+#pragma GCC diagnostic ignored "-Wunused-function"
+#pragma GCC diagnostic ignored "-Wunused-variable"
+#endif
 
 #ifndef MCSM_NP_COMM_ID
 #error "MCSM_NP_COMM_ID must be defined by the build (see CMakeLists.txt)"
@@ -112,6 +120,104 @@ static void remember_marker_path(const char *m) {
 #endif
 
 static int g_available = 0;
+
+/* ★★ EARNED-ACHIEVEMENT LEDGER — WHY THE PLATINUM COULD NEVER ARRIVE.
+ *
+ * The engine fires AchievementManager_Unlock once, at the story beat that earns
+ * it, and never again. If sceNpTrophy refuses that unlock -- the set is not
+ * registered yet, NoTrpDrm is missing on that boot, the system dropped the
+ * context after a suspend -- the achievement is gone for good: the beat does
+ * not replay, so nothing re-sends it. Finish the game across a few sessions
+ * with one bad boot among them and the system is permanently short a trophy,
+ * which means the PLATINUM, which Sony awards only when every other trophy is
+ * held, can never fire. That is not a theory: the device log of 2026-08-06
+ * shows a whole session where every unlock returned 0x80551612.
+ *
+ * So keep our own record of what the GAME has awarded, independent of whether
+ * the system accepted it, and re-push anything the system is missing -- at
+ * boot, and again the moment a registration succeeds. The ledger is a superset
+ * of the system's state by construction, because the system's own bitmap is
+ * folded into it on load.
+ *
+ * Trophy 0 is the platinum and is never pushed: the system awards it itself. */
+#define TROPHY_LEDGER_MAGIC 0x4c525447u   /* 'GTRL' */
+#define TROPHY_LEDGER_VERSION 1u
+typedef struct { uint32_t magic, version, bits[4], crc; } TrophyLedger;
+static McsmTrophyUnlockState g_earned;
+static char g_ledger_path[128];
+
+static void ledger_load(void) {
+    if (!g_ledger_path[0]) return;
+    FILE *f = fopen(g_ledger_path, "rb");
+    if (!f) return;
+    TrophyLedger r;
+    const int ok = fread(&r, 1, sizeof(r), f) == sizeof(r) && fgetc(f) == EOF && !ferror(f);
+    fclose(f);
+    if (!ok || r.magic != TROPHY_LEDGER_MAGIC || r.version != TROPHY_LEDGER_VERSION) return;
+    if (r.crc != (uint32_t)mz_crc32(0, (const unsigned char *)&r, offsetof(TrophyLedger, crc)))
+        return;
+    for (unsigned i = 0; i < 4; ++i)
+        __atomic_fetch_or(&g_earned.bits[i], r.bits[i], __ATOMIC_RELEASE);
+}
+
+/* Written through on every new id. At most 32 writes across a whole
+ * playthrough, and losing one would cost a trophy, so this does not batch.
+ *
+ * ☠ THIS USED TO fopen(path, "wb"), WHICH TRUNCATES FIRST. The whole point of
+ * the ledger is to survive a session that ended badly -- and an app killed or a
+ * console powered off in the window between that truncate and the 32-byte write
+ * would find an EMPTY ledger next boot. That is not a partial loss: it is every
+ * achievement the game has ever awarded, erased by the very mechanism meant to
+ * protect them, and the platinum becomes unreachable again. Every other durable
+ * write in this tree goes through file_save_atomic (temp file, then rename) for
+ * exactly this reason, and this one was the exception.
+ *
+ * The readback matches the preference and binding records: a save that cannot
+ * be read back is reported as a failure rather than assumed good, because the
+ * in-memory bit will happily claim the trophy is recorded either way.
+ *
+ * Only the worker thread reaches this after init (ledger_mark), and the one
+ * init-time call runs before that thread is created, so no lock is needed. */
+static int ledger_unsaved; /* the last write failed; the worker tries again */
+static void ledger_save(void) {
+    if (!g_ledger_path[0]) return;
+    ledger_unsaved = 1;
+    TrophyLedger r = { TROPHY_LEDGER_MAGIC, TROPHY_LEDGER_VERSION, { 0, 0, 0, 0 }, 0 };
+    for (unsigned i = 0; i < 4; ++i)
+        r.bits[i] = __atomic_load_n(&g_earned.bits[i], __ATOMIC_ACQUIRE);
+    r.crc = (uint32_t)mz_crc32(0, (const unsigned char *)&r, offsetof(TrophyLedger, crc));
+    if (!file_mkpath(g_ledger_path, 0777) ||
+        !file_save_atomic(g_ledger_path, (const uint8_t *)&r, sizeof(r))) {
+        l_warn("TROPHY: could not record the earned-achievement ledger; the "
+               "previous one is still intact");
+        return;
+    }
+    TrophyLedger back;
+    FILE *f = fopen(g_ledger_path, "rb");
+    const int ok = f && fread(&back, 1, sizeof(back), f) == sizeof(back) &&
+                   fgetc(f) == EOF && !ferror(f) && !memcmp(&back, &r, sizeof(r));
+    if (f) fclose(f);
+    if (!ok)
+        l_warn("TROPHY: the earned-achievement ledger did not read back; an "
+               "achievement earned this session may need re-earning");
+    else
+        ledger_unsaved = 0;
+}
+
+/* Defined below, next to the unlock entry point it drives. */
+static void trophy_reconcile(const char *why);
+
+/* Returns 1 when this id was not already in the ledger. */
+static int ledger_mark(uint32_t id) {
+    if (id >= 128u) return 0;
+    const uint32_t mask = 1u << (id & 31u);
+    if (__atomic_fetch_or(&g_earned.bits[id >> 5], mask, __ATOMIC_ACQ_REL) & mask) {
+        if (ledger_unsaved) ledger_save();
+        return 0;
+    }
+    ledger_save();
+    return 1;
+}
 static McsmTrophyUnlockState g_unlocked;
 
 /* Worker plumbing. There are only 128 legal trophy IDs, so a 128-entry ring can hold
@@ -179,6 +285,21 @@ static atomic_uint_least32_t g_deferred_bits[4];
  * safely be opened and pumped. */
 static atomic_int g_setup_request = ATOMIC_VAR_INIT(0);
 static unsigned g_setup_recoveries = 0;
+
+/* game.txt `trophy_setup_ingame`, LATCHED AT INIT rather than read from the poll.
+ * mcsm_trophies_setup_poll runs from gl_swap on the render thread, and mcsm_game() is a
+ * lazy loader with a plain flag and no lock — calling it from there would put a
+ * first-touch stdio parse on the presenter (which has crashed boot before) and could
+ * race another thread's parse. mcsm_trophies_init runs on the same thread but during
+ * gl_init, where file I/O is already established as safe. */
+/* ★ INITIALISED TO THE DOCUMENTED DEFAULT (on), not to 0.
+ * mcsm_trophies_init() latches the real game.txt answer over this, but it does so
+ * partway down, AFTER several early returns (sysmodule load failure, CreateContext
+ * failure, the compiled-out no-pack path). A 0 here meant any of those silently
+ * inverted the shipped default, so the poll would refuse to open the registration
+ * dialog even though nothing had asked it to. Defaulting to the documented value makes
+ * the failure modes agree with the documentation. */
+static int g_setup_ingame_allowed = 1;
 static char g_setup_marker_path[128];
 
 /* The name -> id map lives in game.txt now; see mcsm_game_trophy_id_for(). */
@@ -291,10 +412,22 @@ static void trophy_queue_refill_locked(void) {
     }
 }
 
+/* Waits for a request. A ledger that could not be written is tried again after 5
+ * seconds, then after 10, up to about 5 minutes: a full card must not be written
+ * to all the time. */
+static int next_request(void) {
+    for (unsigned tries = 0;; ++tries) {
+        SceUInt patience = 5000000u << (tries < 6u ? tries : 6u);
+        const int got = sceKernelWaitSema(g_req_sema, 1, ledger_unsaved ? &patience : NULL);
+        if (got != (int)SCE_KERNEL_ERROR_WAIT_TIMEOUT) return got;
+        ledger_save();
+    }
+}
+
 static int trophy_worker(SceSize args, void *argp) {
     (void)args; (void)argp;
     for (;;) {
-        if (sceKernelWaitSema(g_req_sema, 1, NULL) < 0) break;
+        if (next_request() < 0) break;
 
         /* A newly-installed set is not usable until its common dialog completes,
          * so hold early story callbacks until it does.
@@ -345,6 +478,12 @@ static int trophy_worker(SceSize args, void *argp) {
             l_warn("TROPHY: request wake had no queue item");
             continue;
         }
+
+        /* Record the award BEFORE attempting it. The whole point is to survive
+         * the unlock failing: if this only ran on success, the ids that most
+         * need re-pushing would be exactly the ones never written down. */
+        if (ledger_mark((uint32_t)id))
+            l_info("TROPHY: id=%d recorded in the earned ledger", id);
 
         int handle = 0;
         int platinum = -1;
@@ -501,9 +640,65 @@ int mcsm_trophies_setup_poll(void) {
     return 0;
 #else
     /* Recovery path: the worker proved the set is unregistered by having an unlock
-     * rejected. Open the dialog here, where it can actually be pumped. */
+     * rejected. Open the dialog here, where it can actually be pumped.
+     *
+     * ★★ 2026-08-16 — IT OPENS OVER GAMEPLAY, LIKE A REAL VITA TELLTALE TITLE.
+     *
+     * ☠ FIRST, THE DISTINCTION THAT MATTERS, because it is easy to conflate two very
+     * different pieces of system UI:
+     *   - The trophy NOTIFICATION -- the banner that slides in when an achievement is
+     *     earned -- is raised by sceNpTrophyUnlockTrophy itself. It is not a dialog, it
+     *     does not block, and NOTHING in this file gates it. It has always appeared
+     *     over gameplay and still does.
+     *   - This is the one-time REGISTRATION dialog (sceNpTrophySetupDialogInit), a
+     *     full-screen modal. It normally runs once at boot, from mcsm_trophies_init.
+     *     It only reaches gameplay when the set turns out to be unregistered at the
+     *     exact moment an achievement fires.
+     *
+     * Default is to open it, because that is how the shipped Vita Telltale games
+     * behave: the system trophy UI composites over the running game, and an
+     * achievement earned during play is registered and shown during play. gl_swap
+     * already passes has_commondialog=GL_TRUE while mcsm_trophies_setup_active() is
+     * set, so the dialog genuinely composites rather than being invisible.
+     *
+     * `trophy_setup_ingame = off` in game.txt defers it instead: the request is written
+     * to the card, this session's achievements are lost, and the next boot registers
+     * the set over the loading screen. That trades a session for never showing a modal
+     * mid-scene, which is the right call for anyone who reads an unexpected
+     * full-screen dialog as a hang. */
     if (atomic_exchange_explicit(&g_setup_request, 0, memory_order_acq_rel)) {
-        if (!atomic_load_explicit(&g_setup_pending, memory_order_acquire) &&
+        if (!g_setup_ingame_allowed) {
+            /* ☠ SPEND THE RECOVERY BUDGET HERE, OR THIS LIVELOCKS.
+             *
+             * The worker only asks for setup while `g_setup_recoveries <
+             * TROPHY_SETUP_RECOVERY_MAX`, and that counter is normally charged in the
+             * else-branch below, after a dialog has actually run to completion. This
+             * path opens no dialog, so without the line beneath, the counter would stay
+             * at 0 forever and the worker would spin: unlock fails NOT_REGISTERED ->
+             * request setup -> wait up to 5s for the request to clear -> we clear it and
+             * refuse -> worker re-signals its own semaphore and re-queues the same id ->
+             * unlock fails again, for the rest of the session. A permanently busy worker
+             * issuing a failing sceNpTrophyUnlockTrophy every few seconds, and the
+             * "GIVING UP for this session" message that is supposed to end it would be
+             * unreachable.
+             *
+             * Refusing IS the decision, so it costs the whole budget rather than one
+             * attempt: there is nothing further to try this launch. A later successful
+             * unlock still resets it to 0 (see the worker), so a set that becomes usable
+             * mid-session recovers normally. */
+            g_setup_recoveries = TROPHY_SETUP_RECOVERY_MAX;
+            static int s_said = 0;
+            if (!s_said) {
+                s_said = 1;
+                l_warn("TROPHY: the system says the set is not registered, but the "
+                       "game is already running — NOT opening the registration dialog "
+                       "over gameplay (that reads as a freeze). The request has been "
+                       "written to the card; the NEXT launch registers the set at boot "
+                       "and achievements work from then on. No further unlock will be "
+                       "attempted this session. Set \"trophy_setup_ingame = on\" in "
+                       "game.txt to open the dialog over gameplay instead.");
+            }
+        } else if (!atomic_load_explicit(&g_setup_pending, memory_order_acquire) &&
             trophy_open_setup_dialog("unlock reported set not registered")) {
             /* Report "dialog up" for THIS frame instead of falling through to
              * GetStatus below. A dialog queried in the same call that created it
@@ -547,6 +742,9 @@ int mcsm_trophies_setup_poll(void) {
         l_info("TROPHY: setup finished and the system now reports a usable set — "
                "%u trophies known%s", cnt,
                mf ? "" : " (the record file could not be written, which is cosmetic)");
+        /* The set is usable for the first time; everything earned while it was
+         * not is still only in our ledger. */
+        trophy_reconcile("registration completed");
     } else {
         /* Charge the budget HERE: a dialog ran to completion and the set is still not
          * usable. That is the only evidence that justifies spending an attempt. */
@@ -705,6 +903,10 @@ int mcsm_trophies_init(void) {
      * worker sees TROPHY_ERR_NOT_REGISTERED and deleted as soon as a registration is
      * verified. So a healthy install never sees the dialog twice, and a stale folder
      * costs at most one session instead of every session forever. */
+    /* Latch the one game.txt answer the render-thread poll needs, here where parsing
+     * game.txt is safe. See g_setup_ingame_allowed. */
+    g_setup_ingame_allowed = mcsm_game()->trophy_setup_ingame;
+
     char trophy_dir[160];
     sceClibSnprintf(trophy_dir, sizeof(trophy_dir),
                     "ur0:user/00/trophy/conf/%s_00", g_comm_id);
@@ -723,6 +925,22 @@ int mcsm_trophies_init(void) {
      * marker path, without recomputing it off a stack buffer that is long gone. */
     sceClibSnprintf(g_setup_marker_path, sizeof(g_setup_marker_path),
                     DATA_PATH "trophy_registered_%s.txt", g_comm_id);
+
+    /* The earned ledger lives beside those markers and is keyed the same way.
+     * Fold in whatever the system already holds, so the ledger is a superset of
+     * the store and a later reconcile never re-pushes something needlessly. */
+    sceClibSnprintf(g_ledger_path, sizeof(g_ledger_path),
+                    DATA_PATH "trophy_earned_%s.bin", g_comm_id);
+    ledger_load();
+    {
+        uint32_t added = 0;
+        for (unsigned i = 0; i < 4; ++i) {
+            const uint32_t have = __atomic_load_n(&g_unlocked.bits[i], __ATOMIC_ACQUIRE);
+            const uint32_t was = __atomic_fetch_or(&g_earned.bits[i], have, __ATOMIC_ACQ_REL);
+            added |= have & ~was;
+        }
+        if (added) ledger_save();
+    }
 
     if (!registered) {
         /* ★★ START THE DIALOG, DO NOT SIT ON IT (2026-08-01).
@@ -792,6 +1010,30 @@ int mcsm_trophies_init(void) {
      * Deliberately AFTER g_available is set, since mcsm_trophies_unlock() is a no-op
      * until then. Re-firing on later boots is harmless: the unlock-state bitmap seeded
      * above already holds the trophy, so it is skipped. */
+    /* Anything earned in an earlier session that the system never recorded --
+      * the whole reason the ledger exists -- goes back in now. */
+     trophy_reconcile("boot");
+
+    /* ONE LINE THAT ANSWERS "DO TROPHIES WORK?". Until now a reader had to add up
+     * scattered per-id warnings to find out whether the system and our ledger
+     * agreed, and the platinum -- which Sony awards itself, and which no API call
+     * of ours can force -- had no status at all. earned is what the GAME has
+     * awarded, held is what the SYSTEM admits to; the two diverging is the exact
+     * failure the ledger exists to repair, so print both. */
+    {
+        unsigned earned = 0, held = 0;
+        for (uint32_t id = 1; id < 128u; ++id) {
+            const uint32_t mask = 1u << (id & 31u);
+            if (__atomic_load_n(&g_earned.bits[id >> 5], __ATOMIC_ACQUIRE) & mask) ++earned;
+            if (__atomic_load_n(&g_unlocked.bits[id >> 5], __ATOMIC_ACQUIRE) & mask) ++held;
+        }
+        const int platinum = mcsm_trophies_already_unlocked(0);
+        l_info("TROPHY: earned=%u held=%u platinum=%s%s", earned, held,
+               platinum ? "yes" : "no",
+               earned > held ? " — the system is behind the ledger; the re-send above "
+                               "is what closes that gap" : "");
+    }
+
     { const int t = mcsm_cfg()->trophy_test;
       if (t > 0) {
           l_info("TROPHY: SELF-TEST unlocking id=%d (graphics.txt trophy_test) — "
@@ -800,6 +1042,24 @@ int mcsm_trophies_init(void) {
       } }
     return 0;
 #endif /* MCSM_HAVE_TROPHY_PACK */
+}
+
+/* Push every earned id the system does not hold. Safe to call repeatedly: the
+ * enqueue path drops anything already held, and the queue bit stops duplicates. */
+static void trophy_reconcile(const char *why) {
+    if (!g_available) return;
+    unsigned pushed = 0;
+    for (uint32_t id = 1; id < 128u; ++id) {
+        if (!(__atomic_load_n(&g_earned.bits[id >> 5], __ATOMIC_ACQUIRE) &
+              (1u << (id & 31u)))) continue;
+        if (mcsm_trophies_already_unlocked(id)) continue;
+        mcsm_trophies_unlock(id);
+        ++pushed;
+    }
+    if (pushed)
+        l_info("TROPHY: %s — re-sending %u earned achievement(s) the system does "
+               "not hold. Without this they stay missing for good and the platinum "
+               "can never complete.", why, pushed);
 }
 
 int mcsm_trophies_already_unlocked(uint32_t id) {

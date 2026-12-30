@@ -21,7 +21,7 @@ typedef struct {
 
 static __thread int g_errno_bionic_tls = 0;
 
-static newlib_errno_to_bionic_errno errno_translation[] = {
+static const newlib_errno_to_bionic_errno errno_translation[] = {
 	{ 0, 0, "Success" },
 	{ EPERM, EPERM_BIONIC, "Operation not permitted" },
 	{ ENOENT, ENOENT_BIONIC, "No such file or directory" },
@@ -114,16 +114,30 @@ static newlib_errno_to_bionic_errno errno_translation[] = {
 	{ EOWNERDEAD, EOWNERDEAD_BIONIC, "Owner died" },
 };
 
-static int translate_newlib_errno_to_bionic(int e) {
-	for (int i = 0; i < sizeof(errno_translation) / sizeof(errno_translation[0]); ++i) {
-		if (e == errno_translation[i].errno_newlib) {
-			return errno_translation[i].errno_bionic;
-		}
-	}
+#define ERRNO_COUNT (sizeof(errno_translation) / sizeof(errno_translation[0]))
 
-	// Preserve unknown values instead of silently converting them to success (0).
-	l_warn("Unexpected newlib errno %i, passing through", e);
-	return e;
+static int translate_newlib_errno_to_bionic(int e) {
+    /* The common POSIX codes already occupy their own row. Check the
+     * key before using that hint since SDK and Android numbers diverge. */
+    if ((unsigned)e < ERRNO_COUNT && errno_translation[e].errno_newlib == e)
+        return errno_translation[e].errno_bionic;
+    if (e == ETIMEDOUT) return ETIMEDOUT_BIONIC;
+    for (size_t i = 0; i < ERRNO_COUNT; ++i) {
+        if (e == errno_translation[i].errno_newlib)
+            return errno_translation[i].errno_bionic;
+    }
+    l_warn("Unexpected newlib errno %i, passing through", e);
+    return e;
+}
+
+static const char *bionic_message(int e) {
+    if ((unsigned)e < ERRNO_COUNT && errno_translation[e].errno_bionic == e)
+        return errno_translation[e].strerror;
+    for (size_t i = 0; i < ERRNO_COUNT; ++i) {
+        if (e == errno_translation[i].errno_bionic)
+            return errno_translation[i].strerror;
+    }
+    return NULL;
 }
 
 int * __errno_soloader(void) {
@@ -132,38 +146,18 @@ int * __errno_soloader(void) {
 }
 
 char * strerror_soloader(int error_number) {
-	static char unknown_buf[64];
-
-	for (int i = 0; i < sizeof(errno_translation) / sizeof(errno_translation[0]); ++i) {
-		if (error_number == errno_translation[i].errno_bionic)
-			return (char *) errno_translation[i].strerror;
-	}
-
-	l_warn("Unexpected bionic errno %i, returning generic message", error_number);
-	snprintf(unknown_buf, sizeof(unknown_buf), "Unknown error %d", error_number);
-	return unknown_buf;
+    const char *msg = bionic_message(error_number);
+    if (msg) return (char *)msg;
+    static __thread char unknown[64];
+    snprintf(unknown, sizeof(unknown), "Unknown error %d", error_number);
+    return unknown;
 }
 
 int strerror_r_soloader(int error_number, char* buf, size_t buf_len) {
-	const char * err = NULL;
-
-	for (int i = 0; i < sizeof(errno_translation) / sizeof(errno_translation[0]); ++i) {
-		if (error_number == errno_translation[i].errno_bionic)
-			err = errno_translation[i].strerror;
-	}
-
-	if (err == NULL) {
-		static char unknown_buf[64];
-		l_warn("Unexpected bionic errno %i, returning generic message", error_number);
-		snprintf(unknown_buf, sizeof(unknown_buf), "Unknown error %d", error_number);
-		err = unknown_buf;
-	}
-
-	size_t length = strlcpy(buf, err, buf_len);
-
-	if (length >= buf_len) {
-		return ERANGE_BIONIC;
-	}
-
-	return 0;
+    if (!buf_len) return ERANGE_BIONIC;
+    if (!buf) return EINVAL_BIONIC;
+    const char *msg = bionic_message(error_number);
+    if (msg) return strlcpy(buf, msg, buf_len) >= buf_len ? ERANGE_BIONIC : 0;
+    int n = snprintf(buf, buf_len, "Unknown error %d", error_number);
+    return n < 0 || (size_t)n >= buf_len ? ERANGE_BIONIC : 0;
 }

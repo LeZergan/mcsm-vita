@@ -1,0 +1,57 @@
+Minecraft Story Mode 2.0 | r363 release check and saves | 2026-12-27
+
+ASKED
+Be about 90 percent sure of the release; work in code only, no emulator; fix bugs,
+save problems and quality of life. Vita tests come later.
+
+FOUND AND FIXED
+1. An unfinished checkpoint breaks "restart episode". The game makes a new checkpoint
+   as an empty 40-byte bundle, writes the event log, and only then the real one. In the
+   recorded Vita logs the gap is 0.6 s in the middle and 1.6 s at most (25 cases).
+   Closed in between, the empty file stays. The loader could already put back a backup,
+   but a NEW checkpoint has none. SaveLoad.lua then compares its episode number, which
+   is nil, and stops with a script error on every restart of an episode of that slot.
+   Shown with all 6 versions of the game's own SaveLoad.lua. At start such a checkpoint
+   or event log is now moved to Temp/backup/<name>.broken. Pages, settings and the slot
+   file are left where they are.
+2. No warning on a full memory card. Below 8 MB free the game now says at start that
+   saving may fail. In all 7 languages.
+3. The shorter hold at camera cuts (r350) is off again for players. Nobody has seen it
+   on a Vita, the gain is an estimate (8 ms on average) and a mistake would show at
+   every cut. In the diagnostics build the folder tune/cut_1 turns it on.
+4. The licence of the Chinese font (Fusion Pixel, OFL) was not in the VPK. It is now.
+
+LOOKED AT, NO FAULT FOUND
+- All changes to saving, starting, mods and the Java side since r348: skipped event-log
+  pages, the faster log search, "given up" marks, bone tables, shadow boxes.
+- Saves are written over in place, so a file that is half old and half new seemed
+  possible. In 59 recorded logs every save file is written in ONE call (879 writes, not
+  one in two parts), so there is no point in between to be closed at. Not changed.
+- The files that would go public: no personal paths, addresses or keys.
+
+NOT SOLVED
+- GitHub issue 12 (Gabriel instead of Petra at the start of Episode 3), reported on
+  version 1.10. The player lost two choices at once (Petra, and going with Axel), so
+  the whole event log of the slot was gone, not one value. That is what the log-wipe
+  fault did, and it is fixed since. Also ruled out: every episode has the Petra key in
+  its own files, and only the files of the running episode are active. Not confirmed on
+  a Vita: test 4 of the list.
+
+TESTS
+- offline_empty_checkpoint_revision (new): the fault and the fix in real Lua 5.2 with
+  the game's scripts.
+- offline_save_delete, offline_prefs_recovery, offline_choice: moved away only without a
+  usable backup, for every length a cut-off file can have.
+- offline_full_setup: the full-card message at 0 and 7 MB, not at 8.
+- arm_camera_cut runs on the diagnostics build only, because players do not have it.
+- The first full run failed in 3 of 215: the two tests that repeat everything with all
+  patches in still expected the camera-cut trial. The tests were corrected, the game
+  code was not touched, and the whole suite was run again.
+
+NOT CHECKED
+Nothing here ran on a Vita. docs/VITA_TEST_LIST.txt says what to try.
+
+RESULT
+- 215/215 on both builds, 0 warnings, package check passes.
+- releases/local-2.0/MCSM-2.0.vpk sha256 354ae160034bcbdc47f5f6e6204501d142d3dbfa50c4fc166c7c0bf87ebb2866
+- r362 kept in releases/local-2.0-r362. Tester kit not changed: still r325.

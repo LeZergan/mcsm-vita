@@ -1,0 +1,110 @@
+MCSM Vita r320 audit notes (2026-12-16). Not device-tested: the Vita was not connected.
+
+DONE IN r320
+- Shader compiler (libshacccg.suprx): the file contents are now checked, not just
+  whether it exists. It must have the "SCE\0" header and be at least 512 KB; the
+  real file is 3,407,920 bytes.
+  * missing -> "not installed" message with the ShaRKBR33D steps
+  * empty / half-copied / wrong file -> "damaged" message: delete both copies and
+    extract again
+  * shark_init failing used to only log a warning, so the game started with no
+    shader compiler and drew nothing. It now stops with the error code and the fix.
+  * a damaged ur0:data/external copy is replaced from a good ur0:data copy.
+  * the copy log printed FAIL on success (bool compared with 0); fixed.
+- kubridge message pointed at ur0:tasks/config.txt; the right file is
+  ur0:tai/config.txt. Fixed.
+- Missing / unloadable game library, runtime pack read errors, chapter scan errors,
+  graphics start and display memory: every message now says what to do next.
+- System dialog sentence conversion capitalized file extensions after a dot
+  ("runtime.Pack", "auto-sort.Txt"). Fixed.
+
+OPEN ISSUES (found, not fixed)
+1. A downloaded ZIP that cannot be unpacked (damaged, or the wrong format) is renamed
+   to .failed with no message. The player only sees "copy the APK and OBBs" later.
+   It should say which ZIP failed and why.
+2. More than 16 ZIPs in ux0:data/mcsm: the rest are ignored without a word.
+3. An APK/OBB copied straight into ux0:data is moved in only when its size matches
+   1.37 PowerVR exactly. A wrong version is ignored without a word, so the player
+   gets the generic "copy the APK" message. Better: "found X.apk in ux0:data, but
+   it is not the PowerVR 1.37 version".
+4. An Android folder whose rename fails (no free name) is skipped without a word.
+5. Setup and error messages are English only. The Online Account pages already
+   follow the game language; setup runs before the game language is known, but the
+   system language could be used.
+6. OK on the setup/error system dialog: closing it with a real Cross press is still
+   unconfirmed (the test tool's Cross did nothing, touch worked). Needs one press on
+   the device.
+7. The "Graphics could not start" path calls mcsm_setup_error after vglInit. GXM is
+   owned by vitaGL at that point, so it relies on the CPU fallback screen. That path
+   was never seen on a device.
+8. Tester kit (assets/tester-kit-reference) still ships MCSM-1.10.vpk from August.
+9. r317-r320 are uncommitted (about 30 files); the last commit is r316.
+10. User data on the Vita: the real folder is still ux0:data/mcsm_old_r318, and
+    ux0:data/mcsm is the fresh-install test. Swap back before playing.
+11. Updating over an existing install that has the old 01/02/03 mods is covered by
+    the PC tests only, not tried on the device.
+
+IMPROVEMENTS (suggested)
+- Put the revision in the VPK file name (MCSM-1.50-r320.vpk) and show it in the
+  setup dialog or the Online Account page, so a report can be tied to a build.
+- Free-space check before unpacking a ZIP: the needed size is in the ZIP's central
+  directory.
+- Make one "setup report" file (ux0:data/mcsm/setup-report.txt) that says what was
+  found, moved, unpacked, skipped and why, even when logging is compiled out. It
+  would answer most "it says copy the APK but I did" questions.
+- Online Account pages: long labels still overlap in some languages (since r318).
+- Still open from earlier passes: NPC pop-in (not reproduced), the animation
+  catch-up question, and the 4.1 s Episode 5 scene-load pause (no safe single fix).
+
+
+UPDATE 2026-12-17 (release-readiness pass)
+
+DONE
+- Open items 1-5 are in the build: setup notes for a ZIP that cannot be unpacked,
+  more than 16 ZIPs, a wrong APK/OBB in ux0:data, an Android folder that cannot be
+  moved; ux0:data/mcsm/setup-report.txt; setup text in the game language.
+- Settings -> Plugins (new 4th page, source/utils/plugins.c): kubridge and the
+  shader compiler (required), FdFix (flags a rePatch clash), NoTrpDrm and
+  capUnlocker (suggested), each with its one-step fix. Read only.
+  Device 2026-12-17: kubridge + capUnlocker Running, shader compiler + NoTrpDrm
+  Installed, FdFix not installed; help text wraps inside its card.
+- tools/validate_livearea.ps1 still expected the old bg.png/settings.png, so
+  build_vpk.ps1 refused the new LiveArea (the earlier build used cmake directly).
+  It now checks bg0.png 840x500 and frame3.png 100x98, that every image the
+  template names exists, and that a psla:-config Settings button exists.
+- offline_ui_text_revision: Plugins texts must have rows; widths checked for the
+  name/state columns, the one-line descriptions and the two-line fixes.
+- Two host tests updated for the fourth tab: boot-UI stubs + a Plugins visit
+  (re-checked on every visit, read only); render goldens re-pinned after the old
+  pages were shown to differ only in the new label (x 59-164, y 330-357), plus
+  two new Plugins goldens.
+- FdFix: recommended only (README listed it as a prerequisite). The loader never
+  reopens files after resume, but the r218 performance.log shows 3 real
+  sleep/wake cycles with ~14,000 archive reads afterwards and 0 audio IO errors.
+  The July "EMFILE churn = no FdFix" note was a wrong attribution: EMFILE is
+  handled in the loader (fd cache trim + retry). A live sleep test was not
+  possible remotely (VitaLab has no suspend and keeps the Vita awake).
+- 0 compiler warnings.
+- r320 test eboot booted to the title screen on the Vita (fresh-install data).
+
+STILL OPEN
+- 6. Cross on the setup/error system dialog: needs one real button press.
+- 7. "Graphics could not start" CPU fallback: never seen on a device.
+- 8. Tester kit is still 1.10 with the old extracted-data layout (user decision).
+- 9. r317-r320 uncommitted (commit needs the user's OK).
+- 10. User data on the Vita is still ux0:data/mcsm_old_r318.
+- 11. Update over an install with the old 01/02/03 mods: PC tests only.
+- New LiveArea and built-in mods first install: need a full VPK install
+  (VitaLab only swaps eboots over the installed title).
+
+== 2.0 update (2026-12-17) ==
+- Language: Automatic (value 7) = the Vita's language, default; record v3; v2
+  English -> Automatic, other languages kept; game re-setting its language keeps
+  Automatic. Tests: runtime settings (all 20 Vita IDs, v2 migration, order),
+  perf prefs roundtrip, ARM boot UI, new settings-automatic render golden.
+- Built-in mods: Essentials, Optimisations, Evil PlayStation ("Evil").
+- Setup pickup from ux0:data, ux0:, ux0:download (new translated notes).
+- Archive: server answered (HTTPS 200/405 from the PC); Wi-Fi wait + one retry.
+- Cloud: failed apply restores the old save; 5 backups kept (host tests added).
+- Suite 139/139, 0 warnings. VPK sha 2efce49f... Not device-tested: the Vita
+  has a VitaShell install, which VitaLab cannot swap eboots over.

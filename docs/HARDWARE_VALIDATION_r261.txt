@@ -1,0 +1,78 @@
+MCSM r261 — PHYSICAL VITA ACCEPTANCE PLAN (NOT EXECUTED)
+2026-10-15
+======================================================
+
+No physical device is available or authorized for this local pass. This is a
+future test plan, not a hardware result or permission to connect/install/run.
+The candidate must not be publicly released before these gates pass.
+
+Preparation
+-----------
+Use the frozen production/diagnostic VPK and recorded SHA256SUMS. Verify the
+installed eboot hash and original APK/OBB/chapter identities. Back up player
+saves and settings before testing; use a separate test slot. Record firmware,
+plugins, clocks, card/free-space and game/mod/language configuration. Keep the
+native960x544/30 policy and authored content. Start without optional mods, then
+test the user's actual mod set independently. Preserve every failed log/core.
+
+Diagnostic collection
+---------------------
+The optional data/mcsm/logging folder enables logging. The diagnostic candidate
+also writes logging/state.bin every five seconds from the existing watchdog.
+It is a64-byte little-endian record: magic0x5043534D,version1,size64,stage,
+frames,polls,progress,scene,GLphase,uptimeLo,uptimeHi,freeUser,freeCDRAM,memoryRc,
+serial,FNV1a(first60bytes). Ignore partial/bad-checksum records. OS freeCDRAM0
+is expected when vitaGL owns its pool; measure the driver's mapped pools too.
+Pair logs with dumps, exact binary identity, last interaction, scene and save.
+Do not restart on a suspected stall before preserving the evidence.
+
+Feature acceptance
+------------------
+Execute every row and interaction in FEATURE_INVENTORY_r261.txt. Validate main
+menu/settings/chapters; actual gameplay and QTEs; all dialogue choice/timeout
+paths; authored cutscenes/animation/camera; voices/music/mix/lip synchronization;
+front/rear touch and physical inputs; shadows/lighting/transparency/particles;
+texture/mip/cube sampling; SELECT runtime settings; IME/trophies; save/checkpoint/
+slot/rewind/episode carryover; and pause/resume/exit/relaunch.
+
+Compare representative screenshots/audio/input behavior to the known-good game.
+Passing a component guard does not pass gameplay or visual acceptance. Include
+zero-size/incomplete texture sampling, valid cube faces, allocation replacement,
+attached FBO lifetimes and real asynchronous GPU retirement under pressure.
+
+Endurance ladder
+----------------
+1h basic play ->6h varied play ->12h ->24h ->48-72h. Record actual start/end and
+active gameplay time. Cover dialogue/cutscenes/scene loads/input/audio/saves in
+each run; an idle menu or empty render loop does not qualify. Log deterministic
+input/choice/scene scripts and expected checkpoints. Use10,000 REAL transitions
+and1,000 ENGINE save/load cycles when automation is available. Host resource
+cycles, asset-directory lifetimes and loader-file readbacks do not count here.
+
+Pressure and failure matrix
+---------------------------
+Test low free card space; missing/truncated/corrupted optional and required
+content; read/close/sync failures; controlled allocation failures in each loader
+subsystem; rapid navigation and held touch/buttons; repeated chapter entry/exit;
+and repeated settings/catalog use. Verify old valid GPU resources survive failed
+replacement, retired storage is not sampled/written, and retry works. Confirm
+scene-level failed jobs/OOM recover without waiting forever on an invalid handle.
+Keep every failing input. Never weaken a failed test to obtain a green gate.
+
+Save integrity and lifecycle
+----------------------------
+Take byte/generation snapshots around autosaves/checkpoints/choices. At each
+publication phase, interrupt only the test slot, relaunch and verify a complete
+recoverable generation plus correct in-game story progress. Test full card and
+write/rename/sync failure. Repeat across slots/rewinds/chapters/episodes. Test
+suspend/PS overlay/resume during gameplay, cutscene, loading, save and settings;
+repeat long sleeps and ensure no stuck keys/audio/threads or lost progress.
+
+Pass criteria
+-------------
+Zero reproducible crash/freeze/deadlock, unresolved critical memory defect,
+unbounded memory/resource growth, broken feature/regression or progress loss.
+No unexplained GPU errors or permanently stalled frames. All applicable feature
+and endurance gates pass with preserved evidence. Investigate any failure,
+repair it, rebuild and rerun the affected gate and regressions. Physical GPU,
+scheduler/card/suspend behavior cannot be approved from PC endpoint models.

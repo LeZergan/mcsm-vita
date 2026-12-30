@@ -1,0 +1,117 @@
+MCSM 1.50 / r263 loading and recovery candidate
+2026-10-18
+============================================
+
+Scope
+-----
+PC-only refinement of the canonical MCSM_VITA_RELEASE source. Fixed720x408/30,
+pre-game-only Settings, unified Mods and the prior renderer safeguards remain.
+Purple menu visuals are intentional and were not changed. Original engine,
+game assets, proprietary scripts, player saves, SDK and plugins are unchanged.
+No physical Vita access, installation, FTP or networking work was performed.
+Frozen r262 remains the recovery package. Public-release acceptance is BLOCKED.
+
+DLC and loading
+---------------
+Base-input discovery stops once all three required input candidates are found.
+When only an APK remains missing, already selected main/patch slots no longer
+cause size probes for every unrelated DLC OBB. Selection order, supported sizes,
+fresh enumeration and independent full chapter indexing/validation are retained.
+There is no persistent availability cache that could hide newly installed DLC.
+
+Actual-C directory fixture with64 nested download folders/512 DLC OBB names:
+all base inputs present:134 ->1 directory opens,1560 ->5 readdir calls,
+1091 ->3 metadata calls. Prepared-runtime/no-APK case retains full discovery,
+but metadata calls fall1090 ->578. Nested selection, invalid changed-size APK
+rejection and newly added APK detection pass. These are operation counts;
+they do not establish physical-card latency or a measured chapter speedup.
+
+Sorting, base discovery and installed-chapter enumeration now publish real
+work boundaries. Unknown totals show a moving bounded segment and Please wait;
+chapter preparation uses its actual container count. Duplicate-file byte
+comparison also updates the loading status instead of only power-ticking.
+Repeated updates throttle at100ms, fast hidden stages retain400ms suppression,
+and no artificial delay or gameplay-read worker was introduced. Original byte,
+CRC/hash, receipt and move-identity validation remains intact.
+
+All loader-owned progress/install/check and recovery pages share the Settings
+Minecraft font, dirt texture, warm stone panels, olive/green accents and spacing.
+Loading does not expose Settings navigation or actions after Continue. Counted
+and unknown progress, long labels and scrollable errors share bounded layout.
+Seven proven synchronous loader/relocation/graphics-init-owner failures use the same
+themed CPU error page through fatal_loader_error, preserving formatted details
+without reinitializing GL. Runtime/watchdog platform errors, native game menus,
+IME keyboards and trophy dialogs retain their existing handling and ownership.
+
+Optional account-link splash
+----------------------------
+Authored KP and BF Menu_Main_Start scripts show Join/Sign In/Not Now after DLC
+checks when SessionProperties_Get("Menu - Account Link First Splash") is false.
+SessionProperties_Get is pure Lua, implemented through PropertyExists/Get.
+Existing native property hooks now treat only that complete typed string key
+at argument2 as already declined. PropertyGet reuses its existing key read.
+Missing Lua APIs preserve native forwarding without partially changing stack.
+No account credential, TT User, authentication, ownership, Installed, Licensed,
+episode, choice or persistent preference behavior was changed by this fix.
+
+The actual user-supplied menu/session functions run in host Lua5.2: absent,
+false and true markers, repeated menu starts, play/playSkipCloud, partial-DLC
+warning and unrelated session/account/save values are checked. Actual final
+ARM hooks also run against frozen forwarding and missing-API/type/NUL faults.
+Private script bodies are not shipped. Complete in-game menu/DLC acceptance
+is still pending; this is evidence for the specific authored branch and hook.
+
+Input and recovery
+------------------
+Synthetic neutral after failed controller reads still releases stale engine
+inputs safely. Only valid physical samples clear dialog-held touch/button/stick
+gates. Unknown failed dialog takeover retains an unknown-button hold mask.
+Continue hands only its held START/CROSS bits to the same release gate before
+workers start; it cannot pause/select the first game screen while still held.
+Normal unrelated input remains available; scene changes do not re-arm the gate.
+
+Completed .new/.tmp/.old preference transactions recover by rename before
+historical migration or root/Temp mirroring can replace them. Renames preserve
+timestamps. Older backup restoration/refresh remains after reconciliation so a
+stale backup cannot acquire a newer date and overwrite intact preferences.
+Strictly older conflicting stages cannot block a newer complete live file.
+Unresolved ambiguity, failed publication or failed mirror reports failure before
+seeding/game loading, retaining surviving generations instead of overwriting
+them.13 frozen losses and24 current recovery/fault/order cases execute on real
+host files with synthetic data; native engine serialization is not exercised.
+
+Diagnostics
+-----------
+The emulator SceClibVsnprintf wrote text but returned success(0), hiding message
+bodies from loader.log. The logger uses already-linked standard vsnprintf for
+the byte-count contract. Truncation, disabled logging, queue ownership, failed/
+partial writes and critical-tail retention are tested. No new hot-path logging
+or production per-frame observer was added.
+
+Validation and limits
+---------------------
+All86 host/final-ARM suites pass on the final builds. Both64-C-unit analyzers
+retain exactly the reviewed r262 warning multisets (production2/diagnostic3);
+canonical build logs have zero compiler warnings/errors.34 general Linux
+sanitizer variants and focused controls/recovery/logger/loader/raster fixtures
+pass.1000 persistent modeled resource cycles per final ELF and1000 real host
+atomic save/readback cycles pass; these remain component measurements.
+
+See release-gate.json for exact final ELF identities, full suite count, compiler
+analysis, sanitizer variants and resource/save component runs. Current suites
+include real-C/Linux sanitizer fixtures and final linked ARM instructions with
+modeled Vita endpoints. Host save cycles and resource churn are not game saves,
+chapter transitions or gameplay endurance.20 full feature acceptance rows remain
+pending in FEATURE_INVENTORY_r263.txt.
+
+The requested brief visual check ran immutable r262 diagnostic for40.21 seconds
+in an isolated official Vita3K profile, observing183 frame heartbeats at the last
+sample and coherent upright landscape. The720x408 sky and960x544 terrain images
+are different targets/moments; they cannot prove missing objects or full visual
+fidelity. The r263 candidate has PC source/component/binary validation; this
+predecessor observation is not a new r263 runtime certificate. No additional
+emulator session was run after the user requested only a small check.
+
+Physical GPU behavior, sustained30 FPS, card durability, suspend/resume,
+complete chapters/choices/saves/audio and whole-scene OOM recovery remain
+unverified. No official-quality, all-loads-faster or zero-crash guarantee exists.

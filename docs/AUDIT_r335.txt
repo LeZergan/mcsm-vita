@@ -1,0 +1,61 @@
+r335 (2026-12-23): less waiting for memory, shaders not looked up again. No Vita used.
+
+HOW THE WORK WAS CHOSEN
+- New tools (r316-tools): tree.py builds a real call tree out of the old samples by checking that
+  each caller really calls the next function; before, leftovers on the stack counted too. hot.py
+  gives exact addresses, who.py callers. All from r317 recordings, crowd scene r317c4 4.5-7.6 s.
+- Percentages are shares of the game thread there. Nothing here was measured on a Vita.
+
+CHANGED
+- Shaders (part of routines=-2147483648): D3DMesh::GetEffect asks the shader cache for every part
+  drawn: the cache's lock twice, a table search, the list of used shaders (2.1%, particles another
+  0.4%). The answer is now kept for the frame it was given in, on the game thread, and only used
+  while the shader is created and nothing waits for it. The first question of each frame still goes
+  to the engine. The recordings know 47-64 shaders in all and up to 426-738 draws in one frame. In
+  a model with that mix: 52% of the instructions, 14% of the locks. A repeated question: 143
+  instructions and 2 locks -> 58 and none.
+- Looking ahead (part of trail=536870912, so far playback controllers and movers): models and
+  animation managers of the last frame say which memory comes next; it is fetched two steps
+  early. RenderObject_Mesh::Render spends 6% in its own code, much of it on first reads of the
+  model, its position, parts and light groups; _UpdateTriangleSetDirty (0.8%) does nothing else;
+  managers search their agent's list of parts (1.2%). Kept addresses are only fetched, never read.
+  How much waiting this saves cannot be told on a PC; the added work is a few dozen instructions
+  for each model.
+
+LOOKED AT, NOT CHANGED
+- _ResolveSkeleton (2.7% in one r317c recording, 0.1% in the heavy crowd): a single slow first read
+  of the model; now fetched ahead.
+- PropertySet::GetKeyInfo (2.2%), the look-at code (4.1%, runs on several cores already),
+  chore_set_time (recorded before r327).
+
+TESTS
+- arm_effect_trail_revision.py (new, both builds): the engine's shader cache on both sides, shaders
+  unloaded, loaded and waiting at random; managers and models freed between frames, their memory
+  full of bad addresses.
+
+FAULTS FOUND BY A REVIEW OF r334 AND r335 (all rare, all in saves and archives, all fixed)
+- A backup of a deleted save could come back. Restarting or deleting a slot removes the live files
+  and left Temp/backup alone; the new game uses the same names, so when its first save was cut off
+  the next start restored the OLD game's checkpoint. Older than r334 for files under 40 bytes, but
+  r334 widened it. Deleting a save now renames its backup to NAME.gone: still on the card, never
+  restored. Settings (.prop) are left out. The recordings show the game deleting only checkpoints.
+- A stranded file of a July build could replace a cut-off save although a newer backup existed.
+  The backup now goes first.
+- An OBB that failed to open at start and was then opened by the read-ahead kept one reader too
+  many: a dead handle later (after suspend) was never replaced, and reads failed after 30 s. From
+  r334.
+- Tests: offline_save_delete_revision.py (new), offline_pack_reopen_revision.py (extended); both
+  fail on the r334 source.
+- Reviewed without a fault: the handle counter, load pause, shader answers, looking ahead, save
+  size check, console id lock.
+- Known limit, as before: a save overwritten in place with the same or a shorter length and cut
+  off by a power loss cannot be told from a good one by its size.
+
+ALSO
+- trophies.c: warnings of a build without the trophy pack removed (same binary as before);
+  CMakeLists.txt no longer names a tool that is not published.
+
+RESULT
+- 172/172 on both builds, 0 warnings, package check passes.
+- releases/local-2.0/MCSM-2.0.vpk sha256 9821568d42608612915b72922cb038456145606b7467b84dd0265d066e9d1c1c
+- r334 kept in releases/local-2.0-r334. Tester kit not changed: still r325.

@@ -1,0 +1,58 @@
+r324 (2026-12-18) - setup finds files damaged on the way; review of everything since r316
+PC only, as asked. Nothing from r321-r324 has run on a Vita.
+
+WHY
+Copying over FTP often cuts files short, changes them (text mode) or drops some.
+Setup accepted any episode file that was not empty, so the game failed later.
+
+DAMAGED FILES (utils/file_check.c, utils/episode_files.h, game_data.c check_chapter_files)
+- Every Telltale archive states its own length (NCTT, ZCTT). All 258 real ones on this
+  PC agree with it, so a cut or text-mode copy always shows. Such a file stops setup,
+  named, with what to do. All names are in setup-report.txt.
+- Files of the known release (304 names, size + CRC-32, from ONE copy; its compressed
+  blocks all unpack) are read once when they arrive. A wrong CRC or a missing name only
+  warns: another release may differ. checked-files.bin keeps the result by path, size
+  and time. An install that was already playing gets the length check only, as a warning.
+- runtime.pack is read whole once when it is new or changed (a setup copied over FTP).
+- Copying a file again repairs it. Of two different copies: cut short or a base file with
+  the wrong checksum is removed; same size with other contents is moved to
+  assets/runtime/import-leftovers; anything else stays "different copies" as before.
+- APK/base OBB: a good copy under any name is used; the damaged one goes or is named.
+
+OTHER SETUP CHANGES
+- ZIPs are unpacked in any folder, also a ZIP in a ZIP; free space is asked first.
+- A folder with a modinfo goes to mods/; its files are never sorted into an episode.
+- Episode 7's dialogue file that 1.x left in chapter05 goes to chapter07.
+- RAR/7z in chapters/ and spare base OBBs are named instead of stopping the game.
+- The "game is ready" message lists what is new first.
+
+REVIEW (two independent reads of the diff since r316; 19 findings, 18 changed)
+- Today's own first version could delete a modded archive as "damaged": fixed, tested.
+- mods.c: installing a built-in mod deleted a player's changed copy. Now kept as "(old)",
+  switched off; stopping halfway is recovered.
+- online_cloud.c: after "use the archive's save" failed, a later start could put an old
+  copy over newer progress. The answer is now over once the old save is back.
+  A backup made with a reset clock is no longer pruned at once.
+- online_account.c: choice lists were marked sent before they were sent. Now when the
+  archive has taken the request; "Send choices now" waits and says if it failed.
+  The address on the account page follows signing in and out.
+- online_http.c: waits through FINALIZING after sleep; no second try once anything came back.
+- system_dialog.c: a slow dialog thread can no longer hang the start.
+- mod_zip.c: only a full card is called a full card.
+- chapter_import.c: a half-written conversion is removed instead of kept forever.
+- Not changed: an English choice from 1.x becomes Automatic once (the owner asked for
+  Automatic in 2.0); now in the changelog.
+
+TESTS
+- offline_full_setup_revision.py: cut, text-mode, empty, zero-filled, one wrong byte,
+  missing, unfinished, other letter case, mods next to episodes, adopted installs, spare
+  and damaged base files, ZIPs in folders, full card, old Episode 7 layout.
+- offline_bundled_mods_revision.py (new), account and cloud tests extended.
+- stress_setup_interrupts.py (new, by hand, long): first setup stopped, or one write
+  failed, at every file operation; the next start must give the same game and files.
+
+RESULT
+- 142/142 on both builds (production, diagnostic), 0 warnings, package check passes.
+- Interruptions: 817 file operations, 1634 cases, all the same game and files.
+- releases/local-2.0/MCSM-2.0.vpk sha256 f5fe9d5a0b1305f18f0d88bdca20b0d1cf7f5c0045d515e33467058d5472c8b3
+- Not run on a Vita. Uncommitted. Before publishing: the same owner items as r323.

@@ -25,6 +25,7 @@
  **************************************************************************/
 
 #include "miniz.h"
+#include <stddef.h>
 
 typedef unsigned char mz_validate_uint16[sizeof(mz_uint16) == 2 ? 1 : -1];
 typedef unsigned char mz_validate_uint32[sizeof(mz_uint32) == 4 ? 1 : -1];
@@ -39,6 +40,11 @@ extern "C"
 
     mz_ulong mz_adler32(mz_ulong adler, const unsigned char *ptr, size_t buf_len)
     {
+#ifdef MCSM_ADLER32
+        if (!ptr)
+            return MZ_ADLER32_INIT;
+        return MCSM_ADLER32((mz_uint32)adler, ptr, buf_len);
+#else
         mz_uint32 i, s1 = (mz_uint32)(adler & 0xffff), s2 = (mz_uint32)(adler >> 16);
         size_t block_len = buf_len % 5552;
         if (!ptr)
@@ -63,6 +69,7 @@ extern "C"
             block_len = 5552;
         }
         return (s2 << 16) + s1;
+#endif
     }
 
 /* Karl Malbrain's compact CRC-32. See "A compact CCITT crc16 and crc32 C implementation that balances processor cache usage against speed": http://www.geocities.com/malbrain/ */
@@ -200,7 +207,7 @@ mz_ulong mz_crc32(mz_ulong crc, const mz_uint8 *ptr, size_t buf_len)
 
         if (!pStream)
             return MZ_STREAM_ERROR;
-        if ((method != MZ_DEFLATED) || ((mem_level < 1) || (mem_level > 9)) || ((window_bits != MZ_DEFAULT_WINDOW_BITS) && (-window_bits != MZ_DEFAULT_WINDOW_BITS)))
+        if ((method != MZ_DEFLATED) || ((mem_level < 1) || (mem_level > 9)) || ((window_bits != MZ_DEFAULT_WINDOW_BITS) && (window_bits != -MZ_DEFAULT_WINDOW_BITS)))
             return MZ_PARAM_ERROR;
 
         pStream->data_type = 0;
@@ -244,7 +251,8 @@ mz_ulong mz_crc32(mz_ulong crc, const mz_uint8 *ptr, size_t buf_len)
         mz_ulong orig_total_in, orig_total_out;
         int mz_status = MZ_OK;
 
-        if ((!pStream) || (!pStream->state) || (flush < 0) || (flush > MZ_FINISH) || (!pStream->next_out))
+        if ((!pStream) || (!pStream->state) || (flush < 0) || (flush > MZ_FINISH) ||
+            (!pStream->next_out) || (!pStream->next_in && pStream->avail_in))
             return MZ_STREAM_ERROR;
         if (!pStream->avail_out)
             return MZ_BUF_ERROR;
@@ -322,6 +330,8 @@ mz_ulong mz_crc32(mz_ulong crc, const mz_uint8 *ptr, size_t buf_len)
         memset(&stream, 0, sizeof(stream));
 
         /* In case mz_ulong is 64-bits (argh I hate longs). */
+        if (!pDest_len || (!pDest && *pDest_len) || (!pSource && source_len))
+            return MZ_STREAM_ERROR;
         if ((mz_uint64)(source_len | *pDest_len) > 0xFFFFFFFFU)
             return MZ_PARAM_ERROR;
 
@@ -368,12 +378,24 @@ mz_ulong mz_crc32(mz_ulong crc, const mz_uint8 *ptr, size_t buf_len)
         tinfl_status m_last_status;
     } inflate_state;
 
+#ifdef SOLOADER_MINIZ_ZLIB_H
+    /* Keep at most one idle workspace (~41 KiB) between archive blocks.
+     * An atomic take grants exclusive use. Simultaneous streams still get
+     * independent storage. Never retain memory owned by a custom allocator. */
+    static inflate_state *mcsm_idle_inflater;
+
+    static int mcsm_default_inflater(mz_streamp s)
+    {
+        return s->zalloc == miniz_def_alloc_func && s->zfree == miniz_def_free_func;
+    }
+#endif
+
     int mz_inflateInit2(mz_streamp pStream, int window_bits)
     {
         inflate_state *pDecomp;
         if (!pStream)
             return MZ_STREAM_ERROR;
-        if ((window_bits != MZ_DEFAULT_WINDOW_BITS) && (-window_bits != MZ_DEFAULT_WINDOW_BITS))
+        if ((window_bits != MZ_DEFAULT_WINDOW_BITS) && (window_bits != -MZ_DEFAULT_WINDOW_BITS))
             return MZ_PARAM_ERROR;
 
         pStream->data_type = 0;
@@ -387,12 +409,21 @@ mz_ulong mz_crc32(mz_ulong crc, const mz_uint8 *ptr, size_t buf_len)
         if (!pStream->zfree)
             pStream->zfree = miniz_def_free_func;
 
-        pDecomp = (inflate_state *)pStream->zalloc(pStream->opaque, 1, sizeof(inflate_state));
+        pDecomp = NULL;
+#ifdef SOLOADER_MINIZ_ZLIB_H
+        if (mcsm_default_inflater(pStream))
+            pDecomp = __atomic_exchange_n(&mcsm_idle_inflater, NULL, __ATOMIC_ACQUIRE);
+#endif
+        if (!pDecomp)
+            pDecomp = (inflate_state *)pStream->zalloc(pStream->opaque, 1, sizeof(inflate_state));
         if (!pDecomp)
             return MZ_MEM_ERROR;
 
         pStream->state = (struct mz_internal_state *)pDecomp;
 
+        /* Clear the coroutine registers only. Tables are built before use,
+         * and the decoder rejects distances into unfilled history. */
+        memset(&pDecomp->m_decomp, 0, offsetof(tinfl_decompressor, m_look_up));
         tinfl_init(&pDecomp->m_decomp);
         pDecomp->m_dict_ofs = 0;
         pDecomp->m_dict_avail = 0;
@@ -412,7 +443,7 @@ mz_ulong mz_crc32(mz_ulong crc, const mz_uint8 *ptr, size_t buf_len)
     int mz_inflateReset(mz_streamp pStream)
     {
         inflate_state *pDecomp;
-        if (!pStream)
+        if (!pStream || !pStream->state)
             return MZ_STREAM_ERROR;
 
         pStream->data_type = 0;
@@ -442,7 +473,8 @@ mz_ulong mz_crc32(mz_ulong crc, const mz_uint8 *ptr, size_t buf_len)
         size_t in_bytes, out_bytes, orig_avail_in;
         tinfl_status status;
 
-        if ((!pStream) || (!pStream->state))
+        if (!pStream || !pStream->state || (!pStream->next_in && pStream->avail_in) ||
+            (!pStream->next_out && pStream->avail_out))
             return MZ_STREAM_ERROR;
         if (flush == MZ_PARTIAL_FLUSH)
             flush = MZ_SYNC_FLUSH;
@@ -553,7 +585,16 @@ mz_ulong mz_crc32(mz_ulong crc, const mz_uint8 *ptr, size_t buf_len)
             return MZ_STREAM_ERROR;
         if (pStream->state)
         {
-            pStream->zfree(pStream->opaque, pStream->state);
+            if (!pStream->zfree)
+                return MZ_STREAM_ERROR;
+#ifdef SOLOADER_MINIZ_ZLIB_H
+            inflate_state *empty = NULL;
+            if (!mcsm_default_inflater(pStream) ||
+                !__atomic_compare_exchange_n(&mcsm_idle_inflater, &empty,
+                                             (inflate_state *)pStream->state, 0,
+                                             __ATOMIC_RELEASE, __ATOMIC_RELAXED))
+#endif
+                pStream->zfree(pStream->opaque, pStream->state);
             pStream->state = NULL;
         }
         return MZ_OK;
@@ -565,6 +606,8 @@ mz_ulong mz_crc32(mz_ulong crc, const mz_uint8 *ptr, size_t buf_len)
         memset(&stream, 0, sizeof(stream));
 
         /* In case mz_ulong is 64-bits (argh I hate longs). */
+        if (!pSource_len || !pDest_len || (!pSource && *pSource_len) || (!pDest && *pDest_len))
+            return MZ_STREAM_ERROR;
         if ((mz_uint64)(*pSource_len | *pDest_len) > 0xFFFFFFFFU)
             return MZ_PARAM_ERROR;
 

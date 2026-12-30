@@ -31,9 +31,9 @@ void soloader_init_all();
  * which of the two copies is authoritative by seeing which one the engine actually
  * changed. Calling the "after" half without the "before" half falls back to
  * newest-wins, which is safe but coarser. */
-void mcsm_prefs_snapshot_before_save(void);
-void mcsm_sync_prefs_after_save(void);
-void mcsm_sync_prefs_files(void);
+void mcsm_sync_prefs_after_close(const char *written_path);
+/* Returns zero when an interrupted generation cannot be safely recovered. */
+int mcsm_sync_prefs_files(void);
 
 /* Boot-time save-data integrity pass: restores a save file from its backup when the
  * live one is provably broken, and refreshes the backup otherwise. */

@@ -3,6 +3,7 @@ using System.Reflection;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.RegularExpressions;
+using System.Text.Json;
 
 namespace McsmVitaDataBuilder;
 
@@ -836,7 +837,7 @@ public sealed class DataBuilderService
             throw new InvalidDataException("Choose a valid graphics profile.");
         }
         ValidateCustomProfile(request.CustomProfile ?? new CustomProfileSettings());
-        if (!new[] { "en", "fr", "de", "es", "pt", "ru", "zh" }.Contains(request.LanguageCode))
+        if (!new[] { "auto", "en", "fr", "de", "es", "pt", "ru", "zh" }.Contains(request.LanguageCode))
         {
             throw new InvalidDataException("Choose a valid language.");
         }
@@ -1251,36 +1252,135 @@ public sealed class DataBuilderService
             if (addon.Kind == DataAddonSourceKind.Folder)
             {
                 string root = DataAddonScanner.NormalizeFolderRoot(addon.Path);
+                string manifestPath = Path.Combine(root, "optimization-manifest.json");
+                Dictionary<string, (string Original, string Candidate)>? optimization = null;
+                if (File.Exists(manifestPath))
+                {
+                    using Stream manifest = File.OpenRead(manifestPath);
+                    optimization = ReadOptimizationManifest(manifest);
+                }
+                var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
                 foreach (string source in Directory.EnumerateFiles(root, "*", SearchOption.AllDirectories))
                 {
                     cancellationToken.ThrowIfCancellationRequested();
                     string relative = DataAddonScanner.NormalizeRelativePath(Path.GetRelativePath(root, source));
                     DataAddonScanner.EnsureNotCritical(relative);
                     string destination = SafeDestination(stagingDirectory, relative);
+                    if (optimization is not null)
+                    {
+                        if (relative.Equals("optimization-manifest.json", StringComparison.OrdinalIgnoreCase)) continue;
+                        if (!seen.Add(relative)) throw new InvalidDataException($"Duplicate optimization payload: {relative}");
+                        using Stream input = File.OpenRead(source);
+                        if (!await ValidateOptimizationReplacementAsync(optimization, relative, destination, input, cancellationToken))
+                        {
+                            report($"Skipped optimization for an absent chapter archive: {relative}");
+                            continue;
+                        }
+                    }
                     if (File.Exists(destination)) overwrites++;
                     await CopyFileAsync(source, destination, addBytes, cancellationToken);
+                    if (optimization is not null)
+                        await VerifyOptimizationCopyAsync(optimization[relative].Candidate, destination, cancellationToken);
                     files++;
                     report($"Applied data add-on file {relative}");
                 }
+                if (optimization is not null && !seen.SetEquals(optimization.Keys))
+                    throw new InvalidDataException("Optimized data is missing a listed archive.");
             }
             else
             {
                 using ZipArchive zip = ZipFile.OpenRead(addon.Path);
+                ZipArchiveEntry? manifestEntry = zip.Entries.FirstOrDefault(entry =>
+                    !string.IsNullOrEmpty(entry.Name) && DataAddonScanner.NormalizeArchivePath(entry.FullName)
+                        .Equals("optimization-manifest.json", StringComparison.OrdinalIgnoreCase));
+                Dictionary<string, (string Original, string Candidate)>? optimization = null;
+                if (manifestEntry is not null)
+                {
+                    using Stream manifest = manifestEntry.Open();
+                    optimization = ReadOptimizationManifest(manifest);
+                }
+                var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
                 foreach (ZipArchiveEntry entry in zip.Entries.Where(entry => !string.IsNullOrEmpty(entry.Name)))
                 {
                     cancellationToken.ThrowIfCancellationRequested();
                     string relative = DataAddonScanner.NormalizeArchivePath(entry.FullName);
                     DataAddonScanner.EnsureNotCritical(relative);
                     string destination = SafeDestination(stagingDirectory, relative);
+                    if (optimization is not null)
+                    {
+                        if (relative.Equals("optimization-manifest.json", StringComparison.OrdinalIgnoreCase)) continue;
+                        if (!seen.Add(relative)) throw new InvalidDataException($"Duplicate optimization payload: {relative}");
+                        using Stream candidate = entry.Open();
+                        if (!await ValidateOptimizationReplacementAsync(optimization, relative, destination, candidate, cancellationToken))
+                        {
+                            report($"Skipped optimization for an absent chapter archive: {relative}");
+                            continue;
+                        }
+                    }
                     if (File.Exists(destination)) overwrites++;
                     using Stream input = entry.Open();
                     await CopyStreamAsync(input, destination, entry.Length, addBytes, cancellationToken);
+                    if (optimization is not null)
+                        await VerifyOptimizationCopyAsync(optimization[relative].Candidate, destination, cancellationToken);
                     files++;
                     report($"Applied data add-on file {relative}");
                 }
+                if (optimization is not null && !seen.SetEquals(optimization.Keys))
+                    throw new InvalidDataException("Optimized data is missing a listed archive.");
             }
         }
         return (files, overwrites);
+    }
+
+    private static Dictionary<string, (string Original, string Candidate)> ReadOptimizationManifest(Stream stream)
+    {
+        using JsonDocument document = JsonDocument.Parse(stream);
+        JsonElement root = document.RootElement;
+        if (root.GetProperty("format").GetString() != "MCSM-OPTIMIZED-DATA-1")
+            throw new InvalidDataException("Unsupported optimized-data manifest.");
+        var files = new Dictionary<string, (string Original, string Candidate)>(StringComparer.OrdinalIgnoreCase);
+        foreach (JsonElement file in root.GetProperty("files").EnumerateArray())
+        {
+            string relative = DataAddonScanner.NormalizeRelativePath(file.GetProperty("path").GetString() ?? "");
+            if (!string.Equals(Path.GetDirectoryName(relative), "assets", StringComparison.OrdinalIgnoreCase)
+                || !Path.GetExtension(relative).Equals(".ttarch2", StringComparison.OrdinalIgnoreCase))
+                throw new InvalidDataException("Optimized data may replace named assets/*.ttarch2 archives only.");
+            string original = file.GetProperty("source_sha256").GetString() ?? "";
+            string candidate = file.GetProperty("destination_sha256").GetString() ?? "";
+            if (!Regex.IsMatch(original, "\\A[0-9a-fA-F]{64}\\z") || !Regex.IsMatch(candidate, "\\A[0-9a-fA-F]{64}\\z")
+                || !files.TryAdd(relative, (original, candidate)))
+                throw new InvalidDataException("Invalid or duplicate optimized-data identity.");
+        }
+        if (files.Count == 0) throw new InvalidDataException("Empty optimized-data manifest.");
+        return files;
+    }
+
+    private static async Task<bool> ValidateOptimizationReplacementAsync(
+        Dictionary<string, (string Original, string Candidate)> files,
+        string relative, string destination, Stream input, CancellationToken cancellationToken)
+    {
+        if (!files.TryGetValue(relative, out var identity))
+            throw new InvalidDataException($"Unlisted file in optimized data: {relative}");
+        string candidate = Convert.ToHexString(await SHA256.HashDataAsync(input, cancellationToken));
+        if (!candidate.Equals(identity.Candidate, StringComparison.OrdinalIgnoreCase))
+            throw new InvalidDataException($"Optimized archive identity mismatch: {relative}");
+        // Do not create a partial chapter merely because the add-on covers all
+        // episodes. The complete original chapter set must already be selected.
+        if (!File.Exists(destination)) return false;
+        using Stream original = File.OpenRead(destination);
+        string hash = Convert.ToHexString(await SHA256.HashDataAsync(original, cancellationToken));
+        if (!hash.Equals(identity.Original, StringComparison.OrdinalIgnoreCase)
+            && !hash.Equals(identity.Candidate, StringComparison.OrdinalIgnoreCase))
+            throw new InvalidDataException($"Original archive differs from this optimization's baseline: {relative}");
+        return true;
+    }
+
+    private static async Task VerifyOptimizationCopyAsync(string expected, string destination, CancellationToken cancellationToken)
+    {
+        using Stream copied = File.OpenRead(destination);
+        string actual = Convert.ToHexString(await SHA256.HashDataAsync(copied, cancellationToken));
+        if (!actual.Equals(expected, StringComparison.OrdinalIgnoreCase))
+            throw new InvalidDataException("Optimized archive changed while copying; existing data was preserved.");
     }
 
     private static async Task WriteSettingsAsync(
@@ -1288,6 +1388,8 @@ public sealed class DataBuilderService
         BuildRequest request,
         CancellationToken cancellationToken)
     {
+        string settings = Path.Combine(stagingDirectory, "settings");
+        Directory.CreateDirectory(settings);
         string graphics = await ReadEmbeddedTextAsync("graphics.txt", cancellationToken);
         graphics = ReplaceSettingValue(graphics, "profile", request.GraphicsProfile);
 
@@ -1327,18 +1429,23 @@ public sealed class DataBuilderService
             $"language = {request.LanguageCode}",
             RegexOptions.CultureInvariant);
 
-        string settings = Path.Combine(stagingDirectory, "settings");
         await File.WriteAllTextAsync(Path.Combine(settings, "graphics.txt"), graphics, new UTF8Encoding(false), cancellationToken);
         await File.WriteAllTextAsync(Path.Combine(settings, "game.txt"), game, new UTF8Encoding(false), cancellationToken);
+
+        await File.WriteAllTextAsync(Path.Combine(settings, "language.txt"),
+            "# Legacy language copy. Edit game.txt for the 1.50 loader.\n" + request.LanguageCode + "\n",
+            new UTF8Encoding(false), cancellationToken);
     }
 
     private static async Task WriteRuntimeSeedFilesAsync(
         string stagingDirectory,
         CancellationToken cancellationToken)
     {
-        // Match the small Android compatibility files shipped in the proven
-        // tester-kit layout. The loader can repair these at runtime, but placing
-        // them up front keeps a freshly built folder identical in structure.
+        // Android compatibility files required by the native libraries. Preference
+        // property sets are deliberately NOT seeded: a zero-byte prefs.prop makes
+        // ResourceExists succeed while loading an empty set, which prevents the real
+        // preference resource from being discovered. The loader registers and the
+        // engine creates those files when it has actual serialized content.
         var textFiles = new Dictionary<string, string>
         {
             ["cpu_possible"] = "0-3\n",
@@ -1369,20 +1476,6 @@ public sealed class DataBuilderService
                 cancellationToken);
         }
 
-        foreach (string relative in new[]
-        {
-            "prefs.prop",
-            "user.prop",
-            "game_prefs.prop",
-            Path.Combine("Temp", "prefs.prop"),
-            Path.Combine("Temp", "user.prop"),
-            Path.Combine("Temp", "game_prefs.prop")
-        })
-        {
-            string destination = Path.Combine(stagingDirectory, relative);
-            Directory.CreateDirectory(Path.GetDirectoryName(destination)!);
-            await File.WriteAllBytesAsync(destination, Array.Empty<byte>(), cancellationToken);
-        }
     }
 
     private static async Task WriteReadyMarkerAsync(
@@ -1409,7 +1502,7 @@ public sealed class DataBuilderService
             $"Controller button fix: {(buttonFix is null ? "not supplied" : $"included ({buttonFix.FileCount} assets)")}\r\n" +
             $"Offline choice statistics: {(choiceData is null ? "not supplied" : "included")}\r\n" +
             $"Experimental data add-ons: {dataAddonFileCount} files ({dataAddonOverwriteCount} replacements)\r\n\r\n" +
-            "Advanced graphics and episode controls are in the settings folder.\r\n" +
+            "Graphics: settings/graphics.txt. Language and episodes: settings/game.txt.\r\n" +
             "Data add-on / mod installation is experimental and has not been tested on Vita.\r\n" +
             "This folder was built from files you selected; no game data is included with the tool.\r\n";
         await File.WriteAllTextAsync(
@@ -1525,7 +1618,8 @@ public sealed class DataBuilderService
         var required = RequiredLibraries
             .Select(library => Path.Combine(output, library))
             .Append(Path.Combine(output, "settings", "graphics.txt"))
-            .Append(Path.Combine(output, "settings", "game.txt"));
+            .Append(Path.Combine(output, "settings", "game.txt"))
+            .Append(Path.Combine(output, "settings", "language.txt"));
 
         string? missing = required.FirstOrDefault(path => !File.Exists(path) || new FileInfo(path).Length == 0);
         if (missing is not null)
@@ -1597,11 +1691,18 @@ public sealed class DataBuilderService
     {
         foreach (int episode in episodes.Where(episode => episode >= 2))
         {
-            string marker = Path.Combine(output, "assets", $"MCSM_android_Minecraft10{episode}_data.ttarch2");
-            if (!File.Exists(marker) || new FileInfo(marker).Length == 0)
+            string[] archives = [
+                $"MCSM_android_Minecraft10{episode}_data.ttarch2",
+                $"MCSM_android-pvr_Minecraft10{episode}_txmesh.ttarch2",
+                $"MCSM_android_Minecraft10{episode}_anichore.ttarch2",
+                $"MCSM_android_Minecraft10{episode}_ms.ttarch2",
+                $"MCSM_android_Minecraft10{episode}_voice.ttarch2"
+            ];
+            foreach (string archive in archives)
             {
-                throw new InvalidDataException(
-                    $"Episode {episode} was detected, but its required marker archive is missing: {Path.GetFileName(marker)}");
+                string path = Path.Combine(output, "assets", archive);
+                if (!File.Exists(path) || new FileInfo(path).Length <= 16)
+                    throw new InvalidDataException($"Episode {episode} is incomplete: {archive} is missing or empty.");
             }
         }
     }

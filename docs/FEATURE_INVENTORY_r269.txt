@@ -1,0 +1,119 @@
+MCSM r269 — FEATURE INVENTORY AND ACCEPTANCE CHECKLIST
+2026-10-20
+====================================================
+Active compiled units: 66. Linked Android import entries: 846.
+Source hashes, every import and referenced engine symbols: feature-inventory.json.
+All feature-level end-to-end rows remain PENDING until actual game acceptance.
+Host/ARM component passes are separate evidence; no equivalent gameplay claim.
+Original engine libraries/assets are preserved. Their native internals are not available as complete source.
+
+[ ] Bootstrap and Android ABI
+Source: source/main.c source/dynlib.c source/java.c lib/so_util/so_util.c lib/falso_jni/FalsoJNI.c
+Component tests: arm_revision arm_jni_revision arm_engine_hooks arm_hook_revision offline_startup_threads_revision arm_startup_threads_revision
+Verify: All five modules, relocation/imports/JNI; missing/corrupt/truncated inputs and unsupported imports; boot through first frame.
+
+[ ] Original asset setup and chapter discovery
+Source: source/utils/game_data.c source/utils/chapter_import.c source/utils/content_layout.c source/utils/obb_verify.c source/utils/runtime_pack.c
+Component tests: offline_revision offline_loader_revision offline_system_revision offline_directory_snapshot_revision offline_loading_revision offline_chapter_publication_revision offline_obb_verify_revision offline_runtime_pack_io_revision
+Verify: Original APK/OBB hashes, packed/loose content, every installed chapter, missing/corrupted archives, read/open/close/ENOMEM faults; exact chapter entry and return.
+
+[ ] Android assets and archive IO
+Source: source/reimpl/asset_manager.cpp source/reimpl/io.c source/utils/archive_read_cache.c source/utils/pack_read_cache.c
+Component tests: offline_asset_directory_revision offline_async_revision offline_system_revision arm_loader_revision
+Verify: Sorted normalized directory names, fallback paths, streams/buffers/fd exports, concurrent cursors, short reads, descriptor pressure, repeated open/close and failed catalog construction.
+
+[ ] Main menu and gameplay
+Source: source/main.c source/patch.c source/java.c
+Component tests: arm_engine_hooks arm_optimization_revision offline_account_splash_revision arm_optional_splash_revision
+Verify: Native proprietary engine owns menus, movement, interactions, QTEs and story scenes. Play every menu/scene branch; compare authored behavior and progress. Component tests cannot pass this row.
+
+[ ] Dialogue and choices
+Source: source/patch.c source/reimpl/io.c source/utils/init.c
+Component tests: offline_choice_revision arm_choice_revision offline_save_admission_revision offline_save_transaction_revision
+Verify: Choose every dialogue branch and timeout, reload checkpoints, change slots, rewind, replay choices, confirm later scenes and episode carryover reflect durable choices.
+
+[ ] Cutscenes, camera and animation
+Source: source/utils/animation_clock.c source/patch.c source/utils/engine_continuation.c
+Component tests: arm_pose_revision arm_optimization_revision arm_protection_revision arm_fragment_revision
+Verify: Native camera/cutscene/animation remains; pose binding and epochs tested. Verify characters, attachments, camera cuts, pause/resume, long dialogue/cutscene synchronization and scene boundaries.
+
+[ ] Audio, music and voices
+Source: source/reimpl/fmod_output_vita.c source/reimpl/fmod_file_io.c source/utils/animation_clock.c
+Component tests: arm_safety_revision offline_safety_revision offline_optimization_revision
+Verify: Full/short/EOF/overreported reads and teardown faults; actual voice/music/mix timing, silence, clipping, pause, scene crossfade and lip synchronization require playback acceptance.
+
+[ ] Physical controls and touch
+Source: source/reimpl/controls.c source/main.c
+Component tests: offline_boot_ui_revision arm_revision arm_boot_ui_revision offline_controls_revision arm_controls_revision
+Verify: Face buttons, D-pad, sticks, shoulders; front touch and all four rear zones; held/released edges, rapid input, failed peeks, dialogs, suspend and input ownership.
+
+[ ] Pre-game settings and text UI
+Source: source/utils/boot_settings.c source/utils/setup_screen.c source/utils/boot_font.h source/utils/mods.c
+Component tests: offline_boot_ui_revision offline_settings_render_revision arm_boot_ui_revision offline_error_presentation_revision
+Verify: First setup preparation meter, durable completion; automatic subsequent boots; held/fresh SELECT800ms window; General/Mods D-pad/stick/L/R and front touch tap/swipe; Save/Discard/readback/failed reads; held boot input cannot leak into gameplay. No runtime menu ownership.
+
+[ ] Mods and content ownership
+Source: source/utils/mods.c source/utils/ingame_settings.c source/utils/content_layout.c
+Component tests: offline_revision arm_boot_ui_revision
+Verify: Global OFF, per-folder markers, legacy/current roots, duplicate names, folder129, scan/allocation failure; settings finish before loading and native preparation. Native mod compatibility/playthrough pending.
+
+[ ] Save/load/checkpoints and recovery
+Source: source/reimpl/io.c source/utils/utils.c source/utils/init.c source/utils/boot_settings.c
+Component tests: offline_choice_revision offline_save_admission_revision offline_save_transaction_revision arm_save_admission_revision offline_prefs_recovery_revision
+Verify: Real write/fsync/atomic rename/readback, .new/.old/.tmp recovery, interruption/rollback/full tracking tables, slots and sidecar cleanup; engine serialization and physical-card power-loss acceptance pending.
+
+[ ] Texture definitions and streaming
+Source: source/utils/glutil.c source/utils/texture_update.c source/utils/texture_storage.c source/utils/texture_mips.c source/utils/gpu_memory.c source/utils/gpu_memory.h
+Component tests: arm_empty_texture_revision arm_texture_guard_revision arm_image_definition_revision arm_texture_transaction_revision arm_cube_transaction_revision arm_fidelity_revision offline_gpu_memory_revision arm_gpu_memory_revision
+Verify: RGBA/RGB/alpha/luminance/BGRA, packed/half-float and authored PVRTC; alignment, native mips, alias, OOM and retirement saturation; cube six-face generation. Empty cube/empty higher mip semantics, authored mip bytes and transfer ordering guarded; arbitrary independent nonempty mip layouts remain unsupported.
+
+[ ] GPU buffers, VAOs and attributes
+Source: source/utils/buffer_guard.c source/utils/vitagl_gc.c
+Component tests: arm_buffer_lifetime_revision arm_vertex_lifetime_revision arm_attribute_revision arm_safety_revision
+Verify: Valid constructors, bindings, maps, pool exhaustion, invalid indices/names/queries; delete/reuse and retained VAO references; native retirement horizon.
+
+[ ] Framebuffer, depth and GPU ownership
+Source: source/utils/vitagl_gc.c source/utils/glutil.c source/utils/gpu_completion.c
+Component tests: arm_renderbuffer_revision arm_framebuffer_storage_revision arm_framebuffer_lifetime_revision arm_gxm_revision
+Verify: Color/depth/stencil storage and attachment refs, incomplete/mismatched targets, null allocations, target/pixel queues, duplicate deletes, full-size render targets and native synchronization. Physical GPU fences and visual depth pending.
+
+[ ] Shaders, lighting and visual effects
+Source: source/utils/glutil.c source/utils/program_cache.c source/utils/program_writer.c source/utils/uniform_pack.c source/utils/material_budget.c source/utils/gxm_state.c
+Component tests: arm_gxm_revision arm_fragment_revision arm_fidelity_revision offline_async_revision offline_optimization_revision arm_uniform_performance_revision
+Verify: Compile/link/cache persistence, generated-register upload, shadows/outlines/materials, native transforms and fidelity. Existing unsupported depth-sampling DOF restriction retained; physical lighting/particles/transparency acceptance pending.
+
+[ ] Jobs, threading and decompression
+Source: source/reimpl/pthr.c source/utils/job_dispatch.c source/utils/asset_decompress.c source/reimpl/mem.c source/utils/frame_work.c
+Component tests: offline_system_revision offline_safety_revision arm_protection_revision arm_pose_revision arm_async_revision offline_job_pool_revision arm_job_pool_revision
+Verify: Real-C concurrency and bounded queues, semaphores/deadlines, allocator and decompressor faults, failed job construction and cache generations. Complete native scene failed-job/OOM recovery remains unproved.
+
+[ ] Timing and native display policy
+Source: source/utils/config.c source/utils/glutil.c source/main.c
+Component tests: offline_perf_revision arm_fidelity_revision arm_gxm_revision
+Verify: Fixed720x408/30 policy and old preference migration; pacing and display queue contracts. Actual sustained FPS, loading latency and GPU occupancy are hardware/emulator measurements, not instruction-test claims.
+
+[ ] Pause, suspend/resume and exit
+Source: source/main.c source/reimpl/egl.c source/utils/dialog.c source/utils/lifecycle.h
+Component tests: arm_loader_revision offline_loader_revision offline_boot_ui_revision
+Verify: Pause during interaction, cutscene, load, save and settings; long sleep/wake, PS overlay, input recovery, foreground gates, close/relaunch and persisted progress. Physical lifecycle acceptance pending.
+
+[ ] Trophies, dialogs and platform services
+Source: source/utils/trophies.c source/utils/dialog.c source/java.c source/reimpl/sys.c
+Component tests: arm_jni_revision offline_system_revision arm_boot_ui_revision
+Verify: Local trophy/IME setup, input conflicts and service failures; compare implemented stubs to native service requests. Online/cloud features are not assumed functional; no networking work performed.
+
+[ ] Diagnostics and release artifacts
+Source: source/utils/logger.c source/utils/telemetry.c source/utils/launch_state.c tools/package_local_revision.py
+Component tests: offline_loader_revision arm_probe_revision run_local_revision offline_logger_revision offline_loader_visuals_revision
+Verify: Optional logging, short/failed IO and no-log allocation bypass; checksummed diagnostic state; SELF/SFO/CRC/hashes, pinned ABI and frozen rollback packages.
+
+Interaction matrix (all pending full-game execution):
+[ ] Pause/resume during dialogue, cutscene, asset load and save.
+[ ] Before loading: Settings, held buttons, Cancel, reopen and Save; after Continue: all runtime open attempts stay closed.
+[ ] Mod/language selection followed by correct slot/checkpoint/choices.
+[ ] Scene transition while audio plays and resource pools approach reserve.
+[ ] Failed allocation/load followed by retry, successful scene entry and save.
+[ ] Save/quit/relaunch/rewind/episode carryover, including interrupted publication.
+[ ] Suspend during each of those operations and resume without lost input/progress.
+
+Release remains BLOCKED by native/emulator/hardware acceptance gaps.

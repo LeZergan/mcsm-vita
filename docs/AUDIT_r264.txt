@@ -1,0 +1,120 @@
+MCSM 1.50 / r264 loading lifecycle candidate
+2026-10-18
+===========================================
+
+Scope
+-----
+PC-only continuation of r263. Internal game resolution remains720x408 with a
+30FPS cap; crisp native960x544 loader text and pre-game-only Settings remain.
+Progress, installation, checks and loader recovery screens retain the Settings
+Minecraft font, dirt, warm stone and olive/green styling. All11 accepted raster
+previews are byte-identical to r263. Purple native menu visuals are intentional.
+The r263 DLC discovery and optional account-link splash changes are retained.
+Original engine libraries, game assets, player saves, SDK and plugins unchanged.
+No physical Vita access, observation, transfer, installation or launch occurred.
+Frozen r263 and r262 remain recovery points. Full release acceptance is BLOCKED.
+
+Chapter publication and interrupted preparation
+---------------------------------------------
+Reproduced with actual chapter importer, miniz CRC/inflate, mount_obb and
+prepare_chapters using synthetic five-file archives. A modeled successful write
+that changed one payload byte was accepted by r263 and the caller consumed its
+ZIP. Reintroducing that identical source made the existing CRC-resume path reject
+the same output. This is a fault-injection finding, not observed card corruption.
+A separate truncated generated .pack caused repeated failed boots even with its
+intact valid ZIP; removing only the stale generated output allowed conversion.
+The runtime packer's existing readback correctly rejected the identical fault.
+
+r264 factors exact header, records, names and every payload CRC into one closed
+readback check. Fresh output must pass it before publication. Source/readback
+read and close errors prevent success. Existing matching outputs use the same
+single16-read pass as r263 without rewriting; raw NCTT still opens/closes directly.
+Fresh conversion adds one full generated-pack readback: an intentional one-time
+integrity cost, not a measured install-time speedup. Future boots use the prepared
+NCTT path. Content/hash/ownership checks are never skipped.
+
+Matching .new/.old files can recover without recompression. Stale regular files
+are preserved under unused bounded .held-N names; exclusive staging prevents
+truncating another candidate. Replacement preserves the previous generation and
+attempts rollback only into an absent destination. Directories, metadata/read
+errors, exhausted preservation names and insufficient space stop safely. Failed
+flush/sync/close/publication retains the original ZIP and recoverable stages.
+Preserving a stale generation can require more free space than the previous
+truncate-and-reclaim behavior; a full preservation namespace stops safely.
+The unchanged caller consumes its ZIP only after success and a successful mount.
+
+The focused canonical fixture passes81 executions, including stored/deflate,
+overwrite/nonoverwrite rename semantics, valid resumes, source/output/readback
+IO faults, sync/close failures, rename/rollback faults, sidecar combinations and
+retry recovery. Real host files and modeled platform/discovery endpoints are
+component evidence; actual card power-loss and full native DLC flow remain open.
+
+Main OBB verifier worker lifetime
+--------------------------------
+Actual frozen/current C runs with six pinned synthetic digests and an83-byte
+file, including a3-byte final chunk. Frozen r263 reproduces24 defective cases
+among82 scenarios: lost notifications/wait errors can strand completion, and
+unconfirmed joins can return after releasing live-worker state.
+
+r264 checks notification/wait results and publishes the first infrastructure
+failure atomically. Idle semaphore waits poll at100ms to observe stop/failure;
+normal wakeups remain immediate. There is no total hash deadline. Shutdown
+publishes stop before draining and confirms every started worker exited before
+deleting objects or releasing any worker buffer. Safe infrastructure failure
+returns the existing whole-file SHA fallback only after cleanup. Hash mismatch
+and source open/read/close errors retain rejection semantics. An unconfirmed join
+or failed kernel-object deletion enters the boot-owned themed noreturn error;
+it cannot return or unwind the referenced queue into gameplay.
+
+Current84 cases and84 ASan/UBSan replays pass. Create/start/alloc/signal/wait/join/
+delete ordinals, partial startup, hardware-hash/software fallback selection,
+short/extra/read/close failures, virtual timeouts and slow hashing are covered.
+Cooperative host workers/mock SDK/hash endpoints establish component ownership,
+not native scheduler/endurance or hardware digest correctness. Shutdown still
+waits for active hashing; no arbitrary termination or speed claim is made.
+
+Loader error presentation
+-------------------------
+error_page now reports failure when display submission fails. Initial or scrolled
+page failure exits before another input poll/delay, preserving existing scanout
+lifetime guards. The previous code could wait indefinitely for input when no
+error page was accepted or keep scrolling an invisible logical page.
+Only two statements change; successful screen pixels and ordinary/transient
+controller, held-release and close/scanout behavior remain identical. Controller
+read-failure policy has no new timeout or retry limit.20 frozen/current cases
+and21 focused ASan/UBSan scenarios including the full raster fixture pass.
+
+Final build and validation
+--------------------------
+Production and diagnostic VPK/SELF/ELF build through the canonical pinned softfp
+VitaSDK/vitaGL pipeline. Exact final binaries, test results, source inventories,
+analyzer warnings and remaining acceptance gates are bound in release-gate.json.
+Build inputs are captured before compilation and checked again during the gate
+and packaging. Every executed test script is hashed; package creation rechecks
+all gate-captured source/report/fixture/binary hashes before freezing anything.
+Unchanged r263 focused sanitizer evidence is explicitly carried forward only
+after exact production source/fixture identity checks. It is not a new run.
+Current changed UI/chapter/verifier code has fresh focused sanitizer evidence.
+
+All89 host/final-ARM suites pass. Both64-unit C analyzers retain exactly the
+prior2/3 warning multisets; canonical builds have no compiler warnings/errors.
+General34-variant ASan/UBSan, builder smoke tests, supplemental
+save/audio/retirement faults,1000 modeled resource cycles per final ELF and1000
+real host atomic-save/readback cycles are separate component evidence. They do
+not prove proprietary serialization, GPU fences, physical durability or gameplay.
+Package inspection checks ZIP CRC, SFO, SELF, exact payload/source and checksums;
+game libraries/assets are never bundled. Frozen revisions are immutable.
+
+Runtime limits and remaining acceptance
+--------------------------------------
+No emulator run was added in this pass. The requested40.21s isolated PC visual
+check belongs to the frozen r262 diagnostic, recorded in r263 evidence. Its
+terrain/frame observations are predecessor evidence, not r264 acceptance.
+Native game/DLC/title/choices/save/audio/visual acceptance, physical GPU/card/
+suspend behavior, demanding character scenes, sustained FPS and long gameplay
+remain unverified. The20 feature-level end-to-end rows remain PENDING. Prior
+whole-scene OOM recovery and the original earlier corruption writer remain open.
+No locked30FPS, all-loading-speedup, zero-crash or official-release claim is made.
+
+Evidence: _AI_OUTPUTS/Codex/reviews/r264-loading-lifecycle.
+Artifacts: _AI_OUTPUTS/Codex/vpk/r264; shared latest local copies after verification.

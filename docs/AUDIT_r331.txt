@@ -1,0 +1,52 @@
+r331 (2026-12-22) - work done for models nobody sees, lights, texture detail
+PC only. NOT measured on a Vita. Chosen from the r317 crowd recording (r317c4, seconds 4.5-7.6,
+where the game thread is the limit). Percentages are shares of that thread in that recording.
+
+CHANGED
+- Models too small to see (bit unseen=1048576): in the wide crowd shots about 4 of 10 models are
+  left out because every part is below 1.25 pixels. That was decided at the very last step; lights,
+  textures and shader values had been worked out before. The engine has its own way out in front
+  of that work for a model without a view (0xac3d18), and it is now taken for these. Expected:
+  about 6% of a crowd frame. An estimate, not a measurement.
+  Not taken for: a model that was unseen the frame before, one drawn only for its shadow, and for
+  every model once in 16 frames, so its files stay marked as in use. The engine's exit also stops
+  moving the bones; that flag is put back, because something larger may hang on them.
+  Needs small and warm.
+- Lights per model (bit lights=262144, light_fast.c): the search for the nearest lights without
+  the engine's temporary memory. Instructions 1614 -> 1077 per search, pool blocks 3 -> 0.
+  Over 48 lights of a kind, or odd numbers: engine code.
+- Texture detail (bit detail=524288): when all textures of a model are loaded, only the "in use"
+  mark is set. Instructions 757 -> 502 per call; logarithms and tangents 3187 -> 504 in 900 calls.
+- Model names for the engine's tools were put together for every model and frame (1.3%). Nothing
+  in the release engine reads them. Part of unseen.
+- Diagnostics only: cmpa/cmpb did nothing if the first mask had its highest bit set, which is the
+  case with all parts on since r329 (bit routines). Fixed. Off is now cmpa-4294967295.
+
+TESTS (new, both builds)
+- arm_lights_revision.py: 700 searches (42 left to the engine), memory the same as the engine's;
+  900 texture detail calls, 114 with a texture still loading, same list and memory.
+- arm_unseen_revision.py: 3000 models; the 1045 that leave early are exactly those of which no part
+  would be drawn. Switch, bones flag in the draw loop, and (diagnostics) cmpa/cmpb.
+- First full run: 158/160. offline_targets_revision.py lacked declarations for the new code.
+  arm_uniform_arrays_revision.py stopped at a valid branch in unchanged code: an emulator fault.
+  With a memory hook, a conditional store that is last before a 1 KB boundary leaves the IT state
+  set. Reproduced alone with the same bytes, and only at that address. arm_harness.py corrects
+  exactly that case; a really undefined instruction still fails.
+
+LOOKED AT, LEFT ALONE
+- Moving the bones in Render (12%): runs on several cores already.
+- Drawing the parts that are seen (11.5%): own code 4.2% without a hot spot, D3DMesh::GetEffect
+  2.4%, the rest below 1.5% each.
+- chore_set_time (6.9% in the recording): rewritten in r327/r328, after the recording.
+- T3EffectParameterGroup::Initialize; a kept _GetSkeletonInstance answer (cannot be checked).
+
+TO MEASURE ON THE VITA
+- A new recording first: r326-r331 are all unmeasured.
+- Crowd: cmpa/cmpb with and without 1835008 (= 262144 + 524288 + 1048576), then each alone.
+- Look for: characters or props missing or popping in at a distance, hats and held things standing
+  still, wrong light on characters, textures that stay blurred.
+
+RESULT
+- 160/160 on both builds, 0 warnings, package check passes.
+- releases/local-2.0/MCSM-2.0.vpk sha256 91576b380ecf4d8c17fe312834ae207ae1ee191f53bd3f0fb8c7be1708f7b6b4
+- r330 kept in releases/local-2.0-r330. Tester kit not changed: still r325.

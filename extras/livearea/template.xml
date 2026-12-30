@@ -1,11 +1,19 @@
 <?xml version="1.0" encoding="utf-8"?>
-
-<livearea style="a5" format-ver="01.00" content-rev="3">
+<livearea style="ad1" format-ver="01.00" content-rev="1"> 
 	<livearea-background>
-		<image>bg0.png</image>
+		<image>ql-bg0.png</image> 
 	</livearea-background>
 
-	<gate>
-		<startup-image>startup.png</startup-image>
-	</gate>
+	<frame id="frame1" multi="o" autoflip="1">  
+		<liveitem> 
+			<target>psla:eboot</target>
+			<image y="-20" x="6" width="296" height="204" align="center" valign="center" origin="frame">ql-frame1.png</image>  
+		</liveitem>
+	</frame>
+
+	<frame id="frame3">
+		<liveitem>
+			<target>psla:-config</target>
+			<image align="center" valign="center" width="208" height="60" x="50" y="-7" origin="frame">ql-frame3.png</image></liveitem>
+	</frame>
 </livearea>

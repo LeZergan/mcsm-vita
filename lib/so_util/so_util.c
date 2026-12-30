@@ -17,6 +17,7 @@
 
 #include "utils/dialog.h"
 #include "so_util.h"
+#include "import_index.h"
 
 #ifndef SCE_KERNEL_MEMBLOCK_TYPE_USER_RX
 #define SCE_KERNEL_MEMBLOCK_TYPE_USER_RX                 (0x0C20D050)
@@ -73,6 +74,8 @@ so_hook hook_thumb(uintptr_t addr, uintptr_t dst) {
     addr &= ~1;
     if (addr & 2) {
         uint16_t nop = 0xbf00;
+        kuKernelCpuUnrestrictedMemcpy(&h.orig_halfword,(void *)addr,2);
+        h.patch_halfword=nop;
         kuKernelCpuUnrestrictedMemcpy((void *)addr, &nop, sizeof(nop));
         addr += 2;
         sceClibPrintf("THUMB UNALIGNED\n");
@@ -114,13 +117,33 @@ so_hook hook_addr(uintptr_t addr, uintptr_t dst) {
         return hook_arm(addr, dst);
 }
 
+/* Cold fallback only. Hot concurrent hooks must use a permanent continuation.
+ * Reconstruct all TEN original bytes, including half of a possible 32-bit first
+ * Thumb instruction, before entering its original odd address. */
+void so_hook_restore(const so_hook *h) {
+    if (!h || !h->addr) return;
+    kuKernelCpuUnrestrictedMemcpy((void *)h->addr,h->orig_instr,8);
+    uintptr_t start=h->thumb_addr?h->thumb_addr&~(uintptr_t)1:h->addr;
+    if (start!=h->addr) kuKernelCpuUnrestrictedMemcpy((void *)start,&h->orig_halfword,2);
+    kuKernelFlushCaches((void *)start,h->addr-start+8);
+}
+void so_hook_reapply(const so_hook *h) {
+    if (!h || !h->addr) return;
+    uintptr_t start=h->thumb_addr?h->thumb_addr&~(uintptr_t)1:h->addr;
+    if (start!=h->addr) kuKernelCpuUnrestrictedMemcpy((void *)start,&h->patch_halfword,2);
+    kuKernelCpuUnrestrictedMemcpy((void *)h->addr,h->patch_instr,8);
+    kuKernelFlushCaches((void *)start,h->addr-start+8);
+}
+
 void so_flush_caches(so_module *mod) {
     kuKernelFlushCaches((void *)mod->text_base, mod->text_size);
 }
 
 int _so_load(so_module *mod, SceUID so_blockid, void *so_data, uintptr_t load_addr) {
-    int res = 0;
+    int res = -1;
     uintptr_t data_addr = 0;
+    mod->patch_blockid=mod->text_blockid=-1;
+    for(unsigned i=0;i<MAX_DATA_SEG;i++)mod->data_blockid[i]=-1;
 
     if (memcmp(so_data, ELFMAG, SELFMAG) != 0) {
         res = -1;
@@ -151,7 +174,8 @@ int _so_load(so_module *mod, SceUID so_blockid, void *so_data, uintptr_t load_ad
                 if (res < 0)
                     goto err_free_so;
 
-                sceKernelGetMemBlockBase(mod->patch_blockid, (void **) &mod->patch_base);
+                res=sceKernelGetMemBlockBase(mod->patch_blockid, (void **) &mod->patch_base);
+                if(res<0)goto err_free_so;
                 mod->patch_head = mod->patch_base;
 
                 prog_size = ALIGN_MEM(mod->phdr[i].p_memsz, mod->phdr[i].p_align);
@@ -163,7 +187,8 @@ int _so_load(so_module *mod, SceUID so_blockid, void *so_data, uintptr_t load_ad
                 if (res < 0)
                     goto err_free_so;
 
-                sceKernelGetMemBlockBase(mod->text_blockid, &prog_data);
+                res=sceKernelGetMemBlockBase(mod->text_blockid, &prog_data);
+                if(res<0)goto err_free_so;
 
                 mod->phdr[i].p_vaddr += (Elf32_Addr)prog_data;
 
@@ -172,10 +197,10 @@ int _so_load(so_module *mod, SceUID so_blockid, void *so_data, uintptr_t load_ad
 
                 // Use the .text segment padding as a code cave
                 // Word-align it to make it simpler for instruction arena allocation
-                mod->cave_size = ALIGN_MEM(prog_size - mod->phdr[i].p_memsz, 0x4);
                 mod->cave_base = mod->cave_head = (uintptr_t) prog_data + mod->phdr[i].p_memsz;
                 mod->cave_base = ALIGN_MEM(mod->cave_base, 0x4);
                 mod->cave_head = mod->cave_base;
+                mod->cave_size = (uintptr_t)prog_data + prog_size - mod->cave_base;
                 sceClibPrintf("code cave: %d bytes (@0x%08X).\n", mod->cave_size, mod->cave_base);
 
                 data_addr = (uintptr_t)prog_data + prog_size;
@@ -186,7 +211,10 @@ int _so_load(so_module *mod, SceUID so_blockid, void *so_data, uintptr_t load_ad
                 if (mod->n_data >= MAX_DATA_SEG)
                     goto err_free_data;
 
-                prog_size = ALIGN_MEM(mod->phdr[i].p_memsz + mod->phdr[i].p_vaddr - (data_addr - mod->text_base), mod->phdr[i].p_align);
+                uint64_t begin=(uint64_t)mod->text_base+mod->phdr[i].p_vaddr;
+                uint64_t end=begin+mod->phdr[i].p_memsz;
+                if(begin<data_addr || end>UINT32_MAX || end-data_addr>0x7ffff000u)goto err_free_so;
+                prog_size = ALIGN_MEM((size_t)(end-data_addr), mod->phdr[i].p_align);
 
                 SceKernelAllocMemBlockKernelOpt opt;
                 memset(&opt, 0, sizeof(SceKernelAllocMemBlockKernelOpt));
@@ -197,7 +225,8 @@ int _so_load(so_module *mod, SceUID so_blockid, void *so_data, uintptr_t load_ad
                 if (res < 0)
                     goto err_free_text;
 
-                sceKernelGetMemBlockBase(mod->data_blockid[mod->n_data], &prog_data);
+                res=sceKernelGetMemBlockBase(mod->data_blockid[mod->n_data], &prog_data);
+                if(res<0)goto err_free_so;
                 data_addr = (uintptr_t)prog_data + prog_size;
 
                 mod->phdr[i].p_vaddr += (Elf32_Addr)mod->text_base;
@@ -207,12 +236,24 @@ int _so_load(so_module *mod, SceUID so_blockid, void *so_data, uintptr_t load_ad
                 mod->n_data++;
             }
 
-            char *zero = malloc(prog_size - mod->phdr[i].p_filesz);
-            memset(zero, 0, prog_size - mod->phdr[i].p_filesz);
-            kuKernelCpuUnrestrictedMemcpy(prog_data + mod->phdr[i].p_filesz, zero, prog_size - mod->phdr[i].p_filesz);
-            free(zero);
-
-            kuKernelCpuUnrestrictedMemcpy((void *)mod->phdr[i].p_vaddr, (void *)((uintptr_t)so_data + mod->phdr[i].p_offset), mod->phdr[i].p_filesz);
+            const uintptr_t payload=mod->phdr[i].p_vaddr;
+            const size_t gap=payload-(uintptr_t)prog_data,bytes=mod->phdr[i].p_filesz;
+            if(payload<(uintptr_t)prog_data || gap>prog_size || bytes>prog_size-gap)goto err_free_so;
+            const void *source=(const char *)so_data+mod->phdr[i].p_offset;
+            if(!(mod->phdr[i].p_flags&PF_X)) {
+                /* USER_RW segments need neither a shadow zero buffer nor kernel
+                 * copies. Clear BSS/padding around the exact initialized range. */
+                memset(prog_data,0,gap);
+                memcpy((void *)payload,source,bytes);
+                memset((void *)(payload+bytes),0,prog_size-gap-bytes);
+            } else {
+                static const unsigned char zero[4096]={0};
+                for(size_t at=bytes;at<prog_size;) {
+                    size_t n=prog_size-at;if(n>sizeof(zero))n=sizeof(zero);
+                    kuKernelCpuUnrestrictedMemcpy((char *)prog_data+at,zero,n);at+=n;
+                }
+                kuKernelCpuUnrestrictedMemcpy((void *)payload,source,bytes);
+            }
         }
     }
 
@@ -274,55 +315,144 @@ int _so_load(so_module *mod, SceUID so_blockid, void *so_data, uintptr_t load_ad
     return 0;
 
     err_free_data:
-    for (int i = 0; i < mod->n_data; i++)
-        sceKernelFreeMemBlock(mod->data_blockid[i]);
     err_free_text:
-    sceKernelFreeMemBlock(mod->text_blockid);
     err_free_so:
+    for(unsigned i=0;i<MAX_DATA_SEG;i++)if(mod->data_blockid[i]>=0)sceKernelFreeMemBlock(mod->data_blockid[i]);
+    if(mod->text_blockid>=0)sceKernelFreeMemBlock(mod->text_blockid);
+    if(mod->patch_blockid>=0)sceKernelFreeMemBlock(mod->patch_blockid);
     sceKernelFreeMemBlock(so_blockid);
+    return res<0?res:-1;
+}
 
-    return res;
+/* Reject truncated tables/segments before the native mapper follows offsets.
+ * This port supports little-endian ELF32 ARM shared libraries with one text
+ * mapping at virtual zero; the packaged PowerVR libraries use that layout. */
+static int so_image_valid(const void *buffer,size_t size) {
+    if(!buffer || size<sizeof(Elf32_Ehdr) || size>0x7ffff000u)return 0;
+    const Elf32_Ehdr *h=buffer;
+    if(memcmp(h->e_ident,ELFMAG,SELFMAG) || h->e_ident[EI_CLASS]!=ELFCLASS32 ||
+       h->e_ident[EI_DATA]!=ELFDATA2LSB || h->e_machine!=EM_ARM || h->e_type!=ET_DYN ||
+       h->e_phentsize!=sizeof(Elf32_Phdr) || h->e_shentsize!=sizeof(Elf32_Shdr) ||
+       !h->e_phnum || !h->e_shnum || h->e_shstrndx>=h->e_shnum ||
+       (uint64_t)h->e_phoff+(uint64_t)h->e_phnum*sizeof(Elf32_Phdr)>size ||
+       (uint64_t)h->e_shoff+(uint64_t)h->e_shnum*sizeof(Elf32_Shdr)>size)return 0;
+    const Elf32_Phdr *ph=(const void *)((const char *)buffer+h->e_phoff);
+    unsigned text=0,data=0;
+    for(unsigned i=0;i<h->e_phnum;i++)if(ph[i].p_type==PT_LOAD) {
+        uint32_t align=ph[i].p_align;
+        if(align<4096 || (align&(align-1)) || !ph[i].p_memsz ||
+           ph[i].p_filesz>ph[i].p_memsz || (uint64_t)ph[i].p_offset+ph[i].p_filesz>size ||
+           (uint64_t)ph[i].p_memsz+align-1>0x7ffff000u)return 0;
+        if(ph[i].p_flags&PF_X){if(text++ || ph[i].p_vaddr)return 0;}
+        else if(!text || ++data>MAX_DATA_SEG)return 0;
+    }
+    if(text!=1)return 0;
+    const Elf32_Shdr *sh=(const void *)((const char *)buffer+h->e_shoff);
+    const Elf32_Shdr *names=&sh[h->e_shstrndx];
+    if(names->sh_type!=SHT_STRTAB || (uint64_t)names->sh_offset+names->sh_size>size)return 0;
+    const char *strings=(const char *)buffer+names->sh_offset;
+    const Elf32_Shdr *dynsym=NULL,*dynstr=NULL;
+    for(unsigned i=0;i<h->e_shnum;i++) {
+        if(sh[i].sh_name>=names->sh_size || !memchr(strings+sh[i].sh_name,0,names->sh_size-sh[i].sh_name) ||
+           (sh[i].sh_type!=SHT_NOBITS && (uint64_t)sh[i].sh_offset+sh[i].sh_size>size))return 0;
+        if (sh[i].sh_flags&SHF_ALLOC) {
+            int mapped=0;
+            for(unsigned j=0;j<h->e_phnum;j++) if(ph[j].p_type==PT_LOAD &&
+                sh[i].sh_addr>=ph[j].p_vaddr && sh[i].sh_size<=ph[j].p_memsz &&
+                sh[i].sh_addr-ph[j].p_vaddr<=ph[j].p_memsz-sh[i].sh_size) {
+                if (sh[i].sh_type!=SHT_NOBITS &&
+                    ((uint64_t)sh[i].sh_addr-ph[j].p_vaddr+sh[i].sh_size>ph[j].p_filesz ||
+                     (uint64_t)ph[j].p_offset+sh[i].sh_addr-ph[j].p_vaddr!=sh[i].sh_offset))return 0;
+                mapped=1;break;
+            }
+            if (!mapped) return 0;
+        }
+        const char *name=strings+sh[i].sh_name;
+        if(!strcmp(name,".dynsym")) dynsym=&sh[i];
+        if(!strcmp(name,".dynstr")) dynstr=&sh[i];
+    }
+    if(!dynsym || !dynstr || dynsym->sh_type!=SHT_DYNSYM || dynstr->sh_type!=SHT_STRTAB ||
+       !(dynsym->sh_flags&SHF_ALLOC) || !(dynstr->sh_flags&SHF_ALLOC) ||
+       dynsym->sh_offset%4 || !dynstr->sh_size || dynsym->sh_size%sizeof(Elf32_Sym)) return 0;
+    const Elf32_Sym *symbols=(const void *)((const char *)buffer+dynsym->sh_offset);
+    const char *symbol_names=(const char *)buffer+dynstr->sh_offset;
+    unsigned symbol_count=dynsym->sh_size/sizeof(*symbols);
+    for(unsigned i=0;i<symbol_count;i++) if(symbols[i].st_name>=dynstr->sh_size ||
+        !memchr(symbol_names+symbols[i].st_name,0,dynstr->sh_size-symbols[i].st_name))return 0;
+    for(unsigned i=0;i<h->e_shnum;i++) {
+        const char *name=strings+sh[i].sh_name;
+        if(!strcmp(name,".hash")) {
+            if(sh[i].sh_type!=SHT_HASH || !(sh[i].sh_flags&SHF_ALLOC) ||
+               sh[i].sh_offset%4 || sh[i].sh_size<8)return 0;
+            const uint32_t *hash=(const void *)((const char *)buffer+sh[i].sh_offset);
+            uint64_t words=2u+(uint64_t)hash[0]+hash[1];
+            if(!hash[0] || hash[1]!=symbol_count || words*4>sh[i].sh_size)return 0;
+            for(uint64_t j=2;j<words;j++) if(hash[j]>=symbol_count)return 0;
+        } else if(!strcmp(name,".rel.dyn") || !strcmp(name,".rel.plt")) {
+            if(sh[i].sh_type!=SHT_REL || !(sh[i].sh_flags&SHF_ALLOC) ||
+               sh[i].sh_offset%4 || sh[i].sh_size%sizeof(Elf32_Rel))return 0;
+            const Elf32_Rel *rel=(const void *)((const char *)buffer+sh[i].sh_offset);
+            for(unsigned k=0;k<sh[i].sh_size/sizeof(*rel);k++) {
+                if(ELF32_R_SYM(rel[k].r_info)>=symbol_count)return 0;
+                int mapped=0;
+                for(unsigned j=0;j<h->e_phnum;j++) if(ph[j].p_type==PT_LOAD &&
+                    ph[j].p_memsz>=4 && rel[k].r_offset>=ph[j].p_vaddr &&
+                    rel[k].r_offset-ph[j].p_vaddr<=ph[j].p_memsz-4) {mapped=1;break;}
+                if(!mapped)return 0;
+            }
+        } else if(!strcmp(name,".dynamic")) {
+            if(sh[i].sh_type!=SHT_DYNAMIC || !(sh[i].sh_flags&SHF_ALLOC) ||
+               sh[i].sh_offset%4 || sh[i].sh_size%sizeof(Elf32_Dyn))return 0;
+            const Elf32_Dyn *dyn=(const void *)((const char *)buffer+sh[i].sh_offset);
+            for(unsigned k=0;k<sh[i].sh_size/sizeof(*dyn);k++) if(dyn[k].d_tag==DT_NEEDED || dyn[k].d_tag==DT_SONAME) {
+                unsigned at=dyn[k].d_un.d_val;
+                if(at>=dynstr->sh_size || !memchr(symbol_names+at,0,dynstr->sh_size-at))return 0;
+            }
+        } else if(!strcmp(name,".init_array") &&
+                  (!(sh[i].sh_flags&SHF_ALLOC) || sh[i].sh_type==SHT_NOBITS || sh[i].sh_size%4))return 0;
+    }
+    return 1;
 }
 
 int so_mem_load(so_module *mod, void *buffer, size_t so_size, uintptr_t load_addr) {
-    SceUID so_blockid;
-    void *so_data;
-
-    memset(mod, 0, sizeof(so_module));
-
-    so_blockid = sceKernelAllocMemBlock("so block", SCE_KERNEL_MEMBLOCK_TYPE_USER_RW, (so_size + 0xfff) & ~0xfff, NULL);
-    if (so_blockid < 0)
-        return so_blockid;
-
-    sceKernelGetMemBlockBase(so_blockid, &so_data);
-    sceClibMemcpy(so_data, buffer, so_size);
-
-    return _so_load(mod, so_blockid, so_data, load_addr);
+    if(!mod || !so_image_valid(buffer,so_size))return -1;
+    memset(mod,0,sizeof(*mod));
+    SceUID block=sceKernelAllocMemBlock("so block",SCE_KERNEL_MEMBLOCK_TYPE_USER_RW,(so_size+0xfff)&~0xfff,NULL);
+    if(block<0)return block;
+    void *data=NULL;int rc=sceKernelGetMemBlockBase(block,&data);
+    if(rc<0){sceKernelFreeMemBlock(block);return rc;}
+    memcpy(data,buffer,so_size);
+    return _so_load(mod,block,data,load_addr);
 }
 
-int so_file_load(so_module *mod, const char *filename, uintptr_t load_addr) {
-    SceUID so_blockid;
-    void *so_data;
-
-    memset(mod, 0, sizeof(so_module));
-
-    SceUID fd = sceIoOpen(filename, SCE_O_RDONLY, 0);
-    if (fd < 0)
-        return fd;
-
-    size_t so_size = sceIoLseek(fd, 0, SCE_SEEK_END);
-    sceIoLseek(fd, 0, SCE_SEEK_SET);
-
-    so_blockid = sceKernelAllocMemBlock("so block", SCE_KERNEL_MEMBLOCK_TYPE_USER_RW, (so_size + 0xfff) & ~0xfff, NULL);
-    if (so_blockid < 0)
-        return so_blockid;
-
-    sceKernelGetMemBlockBase(so_blockid, &so_data);
-
-    sceIoRead(fd, so_data, so_size);
-    sceIoClose(fd);
-
-    return _so_load(mod, so_blockid, so_data, load_addr);
+/* A zero requested length means the remainder of a standalone file. Pack
+ * callers pass the exact indexed length; no read can escape that slice. */
+int so_file_load_range(so_module *mod,const char *filename,uint32_t offset,size_t length,uintptr_t load_addr) {
+    if(!mod || !filename)return -1;
+    memset(mod,0,sizeof(*mod));
+    SceUID fd=sceIoOpen(filename,SCE_O_RDONLY,0);if(fd<0)return fd;
+    SceOff end=sceIoLseek(fd,0,SCE_SEEK_END);
+    if(end<0 || (uint64_t)offset>=(uint64_t)end){sceIoClose(fd);return -1;}
+    uint64_t size=length?length:(uint64_t)end-offset;
+    if(size<sizeof(Elf32_Ehdr) || size>0x7ffff000u || size>(uint64_t)end-offset ||
+       sceIoLseek(fd,offset,SCE_SEEK_SET)!=offset){sceIoClose(fd);return -1;}
+    SceUID block=sceKernelAllocMemBlock("so block",SCE_KERNEL_MEMBLOCK_TYPE_USER_RW,((size_t)size+0xfff)&~0xfff,NULL);
+    if(block<0){sceIoClose(fd);return block;}
+    void *data=NULL;int rc=sceKernelGetMemBlockBase(block,&data);
+    if(rc<0){sceIoClose(fd);sceKernelFreeMemBlock(block);return rc;}
+    size_t done=0;
+    while(done<size) {
+        size_t n=size-done;if(n>1024*1024)n=1024*1024;
+        int got=sceIoRead(fd,(char *)data+done,n);
+        if(got<=0){sceIoClose(fd);sceKernelFreeMemBlock(block);return got<0?got:-1;}
+        done+=(size_t)got;
+    }
+    rc=sceIoClose(fd);
+    if(rc<0 || !so_image_valid(data,(size_t)size)){sceKernelFreeMemBlock(block);return rc<0?rc:-1;}
+    return _so_load(mod,block,data,load_addr);
+}
+int so_file_load(so_module *mod,const char *filename,uintptr_t load_addr) {
+    return so_file_load_range(mod,filename,0,0,load_addr);
 }
 
 /* PERF: a relocation into a USER_RW data segment (GOT / .data.rel.ro — ~99% of a
@@ -377,7 +507,7 @@ int so_relocate(so_module *mod) {
                 break;
             }
             default:
-                fatal_error("Error unknown relocation type %x\n", type);
+                fatal_loader_error("Error unknown relocation type %x\n", type);
                 break;
         }
     }
@@ -417,7 +547,7 @@ void reloc_err(uintptr_t got0)
     so_module *curr = head;
     while (curr && !found) {
         for (int i = 0; i < curr->n_data; i++)
-            if ((got0 >= curr->data_base[i]) && (got0 <= (uintptr_t)(curr->data_base[i] + curr->data_size)))
+            if (got0 >= curr->data_base[i] && got0-curr->data_base[i] < curr->data_size[i])
                 found = 1;
 
         if (!found)
@@ -456,6 +586,8 @@ __attribute__((naked)) void plt0_stub()
 
 int so_resolve(so_module *mod, so_default_dynlib *default_dynlib, int size_default_dynlib, int default_dynlib_only) {
     uintptr_t val;
+    unsigned count = size_default_dynlib > 0 ? (unsigned)size_default_dynlib/sizeof(*default_dynlib) : 0;
+    so_import_index imports = so_import_index_build(default_dynlib,count);
     for (int i = 0; i < mod->num_reldyn + mod->num_relplt; i++) {
         Elf32_Rel *rel = i < mod->num_reldyn ? &mod->reldyn[i] : &mod->relplt[i - mod->num_reldyn];
         Elf32_Sym *sym = &mod->dynsym[ELF32_R_SYM(rel->r_info)];
@@ -469,7 +601,14 @@ int so_resolve(so_module *mod, so_default_dynlib *default_dynlib, int size_defau
             {
                 if (sym->st_shndx == SHN_UNDEF) {
                     int resolved = 0;
-                    if (!default_dynlib_only) {
+                    int native = so_import_index_find(&imports,default_dynlib,count,mod->dynstr+sym->st_name);
+                    if (native >= 0) {
+                        /* Native table overrides dependencies, including ABS32,
+                         * in the existing resolver. Skip a lookup whose result
+                         * would be immediately overwritten. */
+                        so_reloc_store(mod,ptr,default_dynlib[native].func);
+                        resolved = 1;
+                    } else if (!default_dynlib_only) {
                         uintptr_t link = so_resolve_link(mod, mod->dynstr + sym->st_name);
                         if (link) {
                             sceClibPrintf("Resolved from dependencies: %s\n", mod->dynstr + sym->st_name);
@@ -481,15 +620,6 @@ int so_resolve(so_module *mod, so_default_dynlib *default_dynlib, int size_defau
                                 so_reloc_store(mod, ptr, val);
                             }
                             resolved = 1;
-                        }
-                    }
-
-                    for (int j = 0; j < size_default_dynlib / sizeof(so_default_dynlib); j++) {
-                        if (strcmp(mod->dynstr + sym->st_name, default_dynlib[j].symbol) == 0) {
-                            val = default_dynlib[j].func;
-                            so_reloc_store(mod, ptr, val);
-                            resolved = 1;
-                            break;
                         }
                     }
 
@@ -511,6 +641,7 @@ int so_resolve(so_module *mod, so_default_dynlib *default_dynlib, int size_defau
         }
     }
 
+    free(imports.slots);
     return 0;
 }
 
@@ -574,12 +705,19 @@ static int so_symbol_index(so_module *mod, const char *symbol)
         uint32_t nbucket = mod->hash[0];
         uint32_t *bucket = &mod->hash[2];
         uint32_t *chain = &bucket[nbucket];
-        for (int i = bucket[hash % nbucket]; i; i = chain[i]) {
+        if (!nbucket) return -1;
+        unsigned remaining = mod->num_dynsym;
+        for (unsigned i = bucket[hash % nbucket]; i && remaining--; i = chain[i]) {
+            if (i >= (unsigned)mod->num_dynsym) return -1;
             if (mod->dynsym[i].st_shndx == SHN_UNDEF)
                 continue;
             if (mod->dynsym[i].st_info != SHN_UNDEF && strcmp(mod->dynstr + mod->dynsym[i].st_name, symbol) == 0)
                 return i;
         }
+        /* A valid SysV hash table already indexes every dynamic symbol. A miss
+         * is a miss. Scanning the entire engine afterwards made every absent
+         * dependency export cost tens of thousands of extra strcmp calls. */
+        return -1;
     }
 
     for (int i = 0; i < mod->num_dynsym; i++) {

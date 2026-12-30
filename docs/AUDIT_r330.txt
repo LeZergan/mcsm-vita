@@ -1,0 +1,50 @@
+r330 (2026-12-22) - the last large items in the recordings
+PC only. NOT measured on a Vita. Chosen from the r317 recordings: the crowd, and the Episode 4
+storm, where one scene change took 9.2 s.
+
+CHANGED
+- Skinning loops (skin_fast.c, bit skinfast=32768): own NEON code for 1 to 4 bones, result the
+  same to the last bit. Cycles per vertex in a rough Cortex-A9 model, engine -> ours:
+  71 -> 33, 86 -> 54, 116 -> 67, 131 -> 96. A model, not a measurement. Bent matrices and odd
+  addresses go to the engine.
+- Large meshes (bit split=65536): 1024 vertices or more are cut into parts of 512, taken by the
+  helpers and by the game thread while it waits. In heavy frames the game thread waited 2-10 ms
+  for skinning, mostly one large mesh on one helper.
+- Names in archives (bit names=131072): each time a resource set is switched, the sound system
+  asks every archive for "*.soundeventbankmap", and each archive read all its names from the
+  card again: 2.0 s in one go in the storm. The answers are now kept in memory. The key covers
+  the hash of every name in the archive and the question. The first time still reads the card.
+  Over 256 names in one answer, or 1024 answers: engine code.
+- Refresh rounds (part of locate=67108864): a switched set makes the engine look up every object
+  without a file, in every archive; four such rounds took 2.8 s in the storm, before r326. The
+  objects come in the order of their name hash and so do the archives' tables, so one round is
+  now one walk along both. 6000 objects, 58 places, instructions per object:
+  4321 (r326 and r329 lookups) -> 1139. Over 512 places, or 256 sets at one level: as before.
+
+TESTS (new, both builds)
+- arm_skinning_revision.py: 520 runs with NaN, infinity and bent matrices, every byte the same;
+  8 cut meshes. offline_crowd_revision.py: 2600 threaded frames with cut meshes.
+- arm_archive_names_revision.py: 1195 questions against the engine, nothing lost or freed twice,
+  one name changed anywhere is a new question.
+- arm_refresh_revision.py: 12 whole rounds, same location for every object, same counters.
+- Checked on 1114 archives on the PC (copies included): all tables sorted. An earlier key took a
+  sample of the entries only; it gave no wrong answer there, but could have with a mod.
+- arm_small_routines_revision.py: the emulator ignored jumps after the division routine had run
+  from where this build put it, in the copy with only the engine's code. The routine now runs
+  from a fixed place. No game code involved.
+
+LOOKED AT, LEFT ALONE
+- AsyncLoadManager::Wait (about 1 s of the storm) and page reads while meshes are set up (about
+  1.2 s of a crowd load): waiting for the card and the loading threads, not processor work.
+- The rest of a scene change: many parts of a few percent each. Lock wrappers: nothing to gain.
+- Skinning with tangents (N2, N3): seen only in a few samples on helper threads.
+
+TO MEASURE ON THE VITA
+- A new recording first: these ones are from r317 and used up.
+- Crowd: cmpa/cmpb with and without 98304. Storm: length of the scene change with
+  skip_1_131072 and skip_1_67108864. Look for bent models, missing sounds and missing textures.
+
+RESULT
+- 156/156 on both builds, 0 warnings, package check passes.
+- releases/local-2.0/MCSM-2.0.vpk sha256 d252fa344dccd9554f96e6f280b52e607da1aae02a3872c319f1746dc3ca0441
+- r329 kept in releases/local-2.0-r329. Tester kit not changed: still r325.

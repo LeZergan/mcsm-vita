@@ -1,3 +1,5 @@
+#include "utils/kept_reads.h"
+#include "utils/perf_trace.h"
 /*
  * Copyright (C) 2023 Volodymyr Atamanenko
  *
@@ -14,6 +16,7 @@
 #include <kubridge/kubridge.h>
 #include <so_util/so_util.h>
 
+#include <psp2/io/stat.h>
 #include <psp2/kernel/threadmgr.h>
 #include <psp2/kernel/clib.h>
 #include <psp2/io/fcntl.h>
@@ -22,15 +25,42 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <stdio.h>
+#include <stdatomic.h>
 #include <string.h>
+#include <strings.h>
 
+#include "utils/online_account.h"
+#include "utils/online_cloud.h"
 #include "reimpl/mem.h"
+#include "reimpl/fmod_file_io.h"
+#include "reimpl/io.h"   /* mcsm_prefs_io_report() — preference persistence verdict */
 #include "utils/glutil.h"
 #include "utils/init.h"
 #include "utils/launch_state.h"
+#include "utils/game_data.h"
 #include "utils/logger.h"
 #include "utils/utils.h"
 #include "utils/config.h"
+#include "utils/boot_settings.h"
+#include "utils/byte_equal.h"
+#include "utils/engine_continuation.h"
+#include "utils/animation_clock.h"
+#include "utils/property_watch.h"
+#include "utils/load_wait.h"
+#include "utils/crowd_perf.h"
+#include "utils/page_probe.h"
+#include "utils/engine_pack.h"
+#include "utils/sound_fast.h"
+#include "utils/script_gc.h"
+#include "utils/material_budget.h"
+#include "utils/texture_update.h"
+#include "utils/texture_storage.h"
+#include "utils/frame_work.h"
+#include "utils/gpu_completion.h"
+#include "utils/job_dispatch.h"
+#include "utils/asset_decompress.h"
+#include "utils/lightprobe_guard.h"
+#include "utils/buffer_guard.h"
 
 
 extern so_module so_mod_gameengine;
@@ -51,34 +81,34 @@ extern void mcsm_register_virtual_controller(void);
 #endif
 
 #define SO_CONTINUE_VOID(h, ...) do { \
-    kuKernelCpuUnrestrictedMemcpy((void *)(h).addr, (h).orig_instr, sizeof((h).orig_instr)); \
-    kuKernelFlushCaches((void *)(h).addr, sizeof((h).orig_instr)); \
+    if ((h).continuation) { \
+        ((void(*)())(h).continuation)(__VA_ARGS__); \
+    } else { \
+    so_hook_restore(&(h)); \
     if ((h).thumb_addr) { \
         ((void(*)())(h).thumb_addr)(__VA_ARGS__); \
     } else { \
         ((void(*)())(h).addr)(__VA_ARGS__); \
     } \
-    kuKernelCpuUnrestrictedMemcpy((void *)(h).addr, (h).patch_instr, sizeof((h).patch_instr)); \
-    kuKernelFlushCaches((void *)(h).addr, sizeof((h).patch_instr)); \
+    so_hook_reapply(&(h)); \
+    } \
 } while (0)
 
 #define INLINE_HOOK_BYTES (sizeof(uint32_t) * 2U)
 
 static so_hook g_hook_gameengine_start;
 static so_hook g_hook_gameengine_loop;
+#ifdef DEBUG_SOLOADER
 static so_hook g_hook_gameengine_render;
+#endif
 static so_hook g_hook_metrics_new_frame;
 static so_hook g_hook_render_begin_frame;
 static so_hook g_hook_renderframe_execute;
 static so_hook g_hook_renderframe_allocate_view;
 static so_hook g_hook_renderframe_push_view;
-static so_hook g_hook_gamerender_render_frame;
 static so_hook g_hook_gamerender_render_scene;
-static so_hook g_hook_playback_controller_update;
 static uintptr_t g_renderframe_execute_tramp;
-static uintptr_t g_gamerender_render_frame_tramp;
 static uintptr_t g_gamerender_render_scene_tramp;
-static uintptr_t g_playback_controller_update_tramp;
 static uintptr_t g_metrics_new_frame_tramp;
 static so_hook g_hook_android_pump_events;
 static so_hook g_hook_android_jni_poll_input_devices;
@@ -95,7 +125,7 @@ static so_hook g_hook_touch_set_legacy_pointer;
 static so_hook g_hook_fmod_studio_initialize;
 
 /* Defined with the render-lever trampoline implementation below. Hot hooks use
- * the same validated cave builder and retain SO_CONTINUE as a fail-safe fallback. */
+ * the same validated cave builder. Unrelocatable hot entries remain native. */
 static uintptr_t mcsm_build_tramp(so_hook *h);
 static uintptr_t mcsm_build_metrics_new_frame_tramp(so_hook *h);
 
@@ -104,11 +134,6 @@ static uintptr_t g_renderframe_push_view_addr = 0;
 static size_t g_renderframe_push_view_size = 0;
 static uintptr_t g_renderoverlay_update_render_thread_addr = 0;
 static size_t g_renderoverlay_update_render_thread_size = 0;
-typedef void (*engine_bool_setter_fn)(int);
-static engine_bool_setter_fn g_set_chore_filter_includes_non_skeleton = NULL;
-static engine_bool_setter_fn g_set_fix_recursive_animation_contribution = NULL;
-static uint8_t *g_fix_recursive_animation_contribution = NULL;
-static int g_animation_flag_symbols_resolved = 0;
 /* Set once the first real scene renders = boot/loading is done. While this is
  * 0 we yield CPU in the render-thread overlay loop (below) so the worker
  * threads doing async resource loading aren't starved by the render thread
@@ -159,7 +184,10 @@ static uint32_t g_vb_tid = 0;
  * instead of allocating. Both should dominate their totals once warm. */
 static uint32_t g_vb_subdata = 0;
 static uint32_t g_vb_reuse = 0;
+static uint32_t g_vb_index_unchanged = 0;
+static uint32_t g_vb_vertex_unchanged = 0;
 static uint32_t g_vb_evict = 0;   /* table evictions -- if this tracks locks/f, the keys are transient */
+static uint32_t g_vb_gpu_syncs = 0; /* once/frame safety fence before in-place uploads */
 #define MCSM_VB_DIAG(code) do { code; } while (0)
 #else
 #define MCSM_VB_DIAG(code) do { } while (0)
@@ -285,7 +313,8 @@ static void resolve_fmod_audio_symbols(void) {
     }
 }
 
-static int hook_symbol_checked(so_module *mod,
+/* Cold installer: keep its checked ABI intact for linked instruction audits. */
+__attribute__((noipa)) static int hook_symbol_checked(so_module *mod,
                                const char *symbol,
                                const char *label,
                                uintptr_t dst,
@@ -305,9 +334,42 @@ static int hook_symbol_checked(so_module *mod,
         return 0;
     }
 
+    const uintptr_t entry=fn&~(uintptr_t)1;
+    const size_t patch_bytes=INLINE_HOOK_BYTES+((fn&1u)&&(entry&2u)?2u:0u);
+    if (!so_text_range_valid(mod,entry,patch_bytes)) {
+        l_warn("Patch: skipping %s; complete text span unavailable",label);
+        return 0;
+    }
+    /* The pinned SDL replacement's 8-byte unaligned function has two padding
+     * bytes. An unknown next function's leading halfword is not padding. */
+    if (symbol_size && symbol_size<patch_bytes &&
+        !(symbol_size==8u && patch_bytes==10u &&
+          (*(const uint16_t *)(entry+8u)==0u || *(const uint16_t *)(entry+8u)==0xbf00u))) {
+        l_warn("Patch: skipping %s; Thumb jump would cross live function bytes",label);
+        return 0;
+    }
+
     *out = hook_addr(fn, dst);
+    if (mod == &so_mod_gameengine) {
+        out->continuation = mcsm_engine_continuation(mod, out, symbol);
+    }
     l_info("Patch: hooked %s at %p.", label, (void *)fn);
     return 1;
+}
+
+/* FMOD's low-level System, kept for the diagnostics line in the audio report. */
+static void *g_fmod_low_level;
+void mcsm_fmod_usage(int *playing, float cpu[5]) {
+    typedef int (*playing_fn)(void *, int *, int *);
+    typedef int (*cpu_fn)(void *, float *, float *, float *, float *, float *);
+    static playing_fn get_playing; static cpu_fn get_cpu;
+    *playing = -1; for (int i = 0; i < 5; ++i) cpu[i] = -1.0f;
+    if (!g_fmod_low_level) return;
+    if (!get_playing) get_playing = (playing_fn)so_symbol(&so_mod_fmod, "FMOD_System_GetChannelsPlaying");
+    if (!get_cpu) get_cpu = (cpu_fn)so_symbol(&so_mod_fmod, "FMOD_System_GetCPUUsage");
+    int real = 0;
+    if (get_playing) (void)get_playing(g_fmod_low_level, playing, &real);
+    if (get_cpu) (void)get_cpu(g_fmod_low_level, &cpu[0], &cpu[1], &cpu[2], &cpu[3], &cpu[4]);
 }
 
 static int hook_fmod_studio_initialize(void *studio_system,
@@ -359,18 +421,69 @@ static int hook_fmod_studio_initialize(void *studio_system,
              * Must be called before FMOD's init, which is exactly where we are --
              * the same window that makes registerOutput legal. Override with
              * settings/audio_rate.txt (e.g. 24000) if it ever misbehaves. */
+            g_fmod_low_level = low_level;
+            /* SOFTWARE VOICES. FMOD mixes at most this many voices for real; the
+             * quietest beyond it go virtual (silent, still tracked). The mix runs
+             * on the output thread and costs ~half a core in crowded scenes. */
+            if (low_level && mcsm_cfg()->fmod_soft_channels > 0) {
+                typedef int (*soft_fn)(void *, int);
+                soft_fn set_soft = (soft_fn)so_symbol(&so_mod_fmod, "FMOD_System_SetSoftwareChannels");
+                const int rc = set_soft ? set_soft(low_level, mcsm_cfg()->fmod_soft_channels) : -1;
+                l_info("FMODVOICES: software voices -> %d rc=%d", mcsm_cfg()->fmod_soft_channels, rc);
+            }
             if (low_level) {
-                /* graphics.txt `audio_rate`; 0 = keep the 44100 the assets use. */
+                /* ★★★ 2026-08-18 — THE LOADER NO LONGER OVERRIDES THE MIX RATE. THIS IS
+                 * THE AUDIO FIX, AND IT IS A REMOVAL.
+                 *
+                 * This used to unconditionally force FMOD's software mixer to 44100 Hz,
+                 * on the reasoning that the source assets are 44100 and mixing at the
+                 * engine's 24000 "discarded everything above 12kHz". The reasoning is
+                 * true about the ASSETS and irrelevant to the SYSTEM, because the mix
+                 * rate is not a private FMOD setting -- the engine builds its whole
+                 * audio layer around it. From the device log, in this order:
+                 *
+                 *     [ALOG][libtool] Sample Rate set = 24000
+                 *     [ALOG][libtool] Frames Per Buffer Set = 1024
+                 *     FMODRATE: software mix rate -> 44100 Hz rc=0
+                 *
+                 * The engine sized its buffers and its streaming/decode scheduling for
+                 * 24000 Hz -- 1024 frames is 42.7ms there -- and then we changed the rate
+                 * under it, making the same buffer 23.2ms. FMOD consumes what the engine
+                 * feeds it nearly twice as fast as the engine expects, so streamed voices
+                 * run dry between refills.
+                 *
+                 * That is exactly the failure the instrumented log describes and nothing
+                 * else explained: the output stage measured PERFECT -- 58 reports, zero
+                 * underruns, zero clipping, 431 grains per 10s window = 44100Hz to the
+                 * sample -- while the audio sounded broken. Our plugin was faithfully
+                 * playing a mix that was already wrong, and every counter in the drain
+                 * thread is downstream of the damage.
+                 *
+                 * So: leave the engine's audio configuration alone. Band-limited at
+                 * 12kHz and COHERENT beats full-bandwidth and starved. The loader's job
+                 * here is to provide an output device, not to retune the mixer.
+                 *
+                 * graphics.txt `audio_rate` still forces a specific rate for anyone who
+                 * wants to experiment; it is no longer applied by default. */
                 const int cfg_rate = mcsm_cfg()->audio_rate;
-                int want_rate = cfg_rate > 0 ? cfg_rate : 44100;
-                typedef int (*setfmt_fn)(void *, int, int, int);
-                setfmt_fn setfmt = (setfmt_fn)so_symbol(&so_mod_fmod, "FMOD_System_SetSoftwareFormat");
-                if (setfmt) {
-                    int rc = setfmt(low_level, want_rate, 0 /* SPEAKERMODE_DEFAULT */, 0);
-                    l_info("FMODRATE: software mix rate -> %d Hz rc=%d (source assets are 44100; "
-                           "was 24000, which discarded everything above 12kHz)", want_rate, rc);
+                if (cfg_rate > 0) {
+                    typedef int (*setfmt_fn)(void *, int, int, int);
+                    setfmt_fn setfmt = (setfmt_fn)so_symbol(&so_mod_fmod, "FMOD_System_SetSoftwareFormat");
+                    if (setfmt) {
+                        int rc = setfmt(low_level, cfg_rate, 0 /* SPEAKERMODE_DEFAULT */, 0);
+                        l_warn("FMODRATE: ☠ software mix rate FORCED to %d Hz rc=%d by "
+                               "graphics.txt audio_rate. The engine configured its audio "
+                               "layer for its own rate, so overriding this desynchronises "
+                               "its buffer sizing from the mixer — it is what made audio "
+                               "sound broken while every output counter read clean. "
+                               "Remove the line to let the engine decide.", cfg_rate, rc);
+                    } else {
+                        l_warn("FMODRATE: FMOD_System_SetSoftwareFormat not found — staying at the engine default");
+                    }
                 } else {
-                    l_warn("FMODRATE: FMOD_System_SetSoftwareFormat not found — staying at the engine default");
+                    l_info("FMODRATE: leaving FMOD's software mix rate at the engine's "
+                           "own value. The loader used to force 44100 here, which "
+                           "desynchronised the engine's buffer sizing from the mixer.");
                 }
             }
 
@@ -448,40 +561,99 @@ static void patch_fmod_audio_hooks(void) {
                               &g_hook_fmod_studio_initialize);
 }
 
-static int patch_arm32_instruction(const char *label,
-                                   uintptr_t addr,
-                                   uint32_t expected,
-                                   uint32_t replacement) {
-    if (!addr) {
-        l_warn("Patch: %s instruction address is null.", label);
-        return 0;
+/* r171: two native unweighted-mesh paths call memcpy once per vertex, even
+ * when both vertex layouts are identical. Preserve every byte and the original
+ * forward order for strided/overlapping ranges; only coalesce disjoint, tightly
+ * packed copies. No skin weights, matrix math, visibility or shaders change. */
+static void mesh_copy_vertices(void *dst, const void *src, uint32_t src_stride,
+                               uint32_t dst_stride, uint32_t count) {
+    if (!count || !dst_stride) return;
+    const uint64_t total = (uint64_t)count * dst_stride;
+    if (src_stride == dst_stride && total <= UINT32_MAX) {
+        uintptr_t d = (uintptr_t)dst, s = (uintptr_t)src;
+        uintptr_t separation = d > s ? d - s : s - d;
+        if (separation >= total) {
+            sceClibMemcpy(dst, src, (size_t)total);
+            return;
+        }
+    }
+    unsigned char *d = dst;
+    const unsigned char *s = src;
+    do {
+        sceClibMemcpy(d, s, dst_stride);
+        d += dst_stride;
+        s += src_stride;
+    } while (--count);
+}
+
+static void hook_mesh_skinning_zero(void *mesh, void *dst, const void *src,
+                                    uint32_t src_stride, uint32_t dst_stride,
+                                    const void *matrices, uint32_t count,
+                                    const void *entry) {
+    (void)mesh; (void)matrices; (void)entry;
+    mesh_copy_vertices(dst, src, src_stride, dst_stride, count);
+}
+
+static void patch_mesh_vertex_copies(void) {
+    const char *zero_name = "_ZN17RenderObject_Mesh11DoSkinning0EPS_PcPKcjjPK7Matrix4jRKN7D3DMesh13SkinningEntryE";
+    uintptr_t zero = so_symbol(&so_mod_gameengine, zero_name);
+    /* Entire function, including the stack argument loads and copy loop. */
+    static const uint32_t zero_words[] = {
+        0xE92D41F0, 0xE59D7020, 0xE59D6018, 0xE3570000, 0x08BD81F0,
+        0xE1A0C001, 0xE1A04002, 0xE1A08003, 0xE3A05000, 0xE1A0000C,
+        0xE1A01004, 0xE1A02006, 0xE2855001, 0xEBE9C83D, 0xE1550007,
+        0xE0844008, 0xE080C006, 0x1AFFFFF6, 0xE8BD81F0
+    };
+    if (so_text_range_valid(&so_mod_gameengine,zero,sizeof(zero_words)) &&
+        !memcmp((const void *)zero, zero_words, sizeof(zero_words))) {
+        so_hook hook;
+        (void)hook_symbol_checked(&so_mod_gameengine, zero_name,
+                                  "RenderObject_Mesh::DoSkinning0 bulk copy",
+                                  (uintptr_t)hook_mesh_skinning_zero, &hook);
+    } else {
+        l_warn("MESHCOPY: unrecognized DoSkinning0; native copy retained");
     }
 
-    const uint32_t current = *(volatile uint32_t *)(void *)addr;
-    if (current == replacement) {
-        l_info("Patch: %s already patched at %p (%08X).",
-               label,
-               (void *)addr,
-               current);
-        return 1;
+    uintptr_t skin = so_symbol(&so_mod_gameengine,
+        "_ZN17RenderObject_Mesh18DoSoftwareSkinningEP16RenderJobManagerR21RenderFrameUpdateListRNS_12MeshInstanceEP16SkeletonInstance");
+    /* +0x154 through +0x1b8: guard the entry condition, complete loop AND
+     * continuation. All live inputs: r0=dst, r4=src, r5=count, r6=dst stride,
+     * r8=src stride. The continuation only consumes fp/sl and native memory.
+     * Its next call restores the temp-buffer marker before the native epilogue. */
+    static const uint32_t copy_words[] = {
+        0xE3520000, 0x1A00001D, 0xE3550000, 0x0A00000A,
+        0xE1A09002, 0xE1A03000, 0xE1A00003, 0xE1A01004,
+        0xE1A02006, 0xE2899001, 0xEBE9B897, 0xE1550009,
+        0xE0844008, 0xE0803006, 0x1AFFFFF6,
+        0xEDDF7AB8, 0xE59F32EC, 0xE51B00EC, 0xE79A3003,
+        0xED937A00, 0xEE777A87, 0xEDC37A00, 0xEB06D174,
+        0xE24BD030, 0xECBD8B04, 0xE8BD8FF0
+    };
+    if (!so_text_range_valid(&so_mod_gameengine,skin,0x154u+sizeof(copy_words)) ||
+        *(uint32_t *)skin != 0xE92D4FF0u ||
+        memcmp((const void *)(skin + 0x154), copy_words, sizeof(copy_words))) {
+        l_warn("MESHCOPY: unrecognized software-skin copy block; native copy retained");
+        return;
     }
-    if (current != expected) {
-        l_warn("Patch: %s at %p has unexpected instruction %08X; expected %08X, skip.",
-               label,
-               (void *)addr,
-               current,
-               expected);
-        return 0;
-    }
-
-    kuKernelCpuUnrestrictedMemcpy((void *)addr, &replacement, sizeof(replacement));
-    kuKernelFlushCaches((void *)addr, sizeof(replacement));
-    l_info("Patch: %s at %p %08X->%08X.",
-           label,
-           (void *)addr,
-           expected,
-           replacement);
-    return 1;
+    /* In-place ARM call sequence replaces only the unweighted copy loop.
+     * push {r5,lr} supplies count at [sp] and preserves 8-byte stack alignment.
+     * BLX accepts the helper's ARM/Thumb bit; B skips the literal and resumes at
+     * +0x190. Installed before engine threads start, never toggled at runtime. */
+    const uint32_t replacement[] = {
+        0xE1A01004,                         /* mov r1,r4 */
+        0xE1A02008,                         /* mov r2,r8 */
+        0xE1A03006,                         /* mov r3,r6 */
+        0xE92D4020,                         /* push {r5,lr} */
+        0xE59FC008,                         /* ldr ip,[pc,#8] */
+        0xE12FFF3C,                         /* blx ip */
+        0xE8BD4020,                         /* pop {r5,lr} */
+        0xEA000002,                         /* b native continuation */
+        (uint32_t)(uintptr_t)mesh_copy_vertices,
+        0xE1A00000, 0xE1A00000
+    };
+    kuKernelCpuUnrestrictedMemcpy((void *)(skin + 0x164), replacement, sizeof(replacement));
+    kuKernelFlushCaches((void *)(skin + 0x164), sizeof(replacement));
+    l_info("MESHCOPY: contiguous unweighted mesh copies coalesced; strided copies retained");
 }
 
 /* FRAME PACING (2026-06-23): the animation judder isn't low fps (avg ~50-60 in
@@ -730,14 +902,6 @@ static float float_from_bits(uint32_t value) {
     return cvt.f;
 }
 
-static int float_bits_finite(float value) {
-    return (float_bits(value) & 0x7F800000U) != 0x7F800000U;
-}
-
-static int float_bits_sane_range(float value, float min_value, float max_value) {
-    return float_bits_finite(value) && value >= min_value && value <= max_value;
-}
-
 static float *metrics_float_symbol(const char *symbol) {
     uintptr_t addr = so_symbol(&so_mod_gameengine, symbol);
     if (!addr) {
@@ -870,38 +1034,6 @@ static void init_render_gate_diag(void) {
     g_render_gate_diag.game_height =
         diag_u32_symbol("_ZN12RenderDevice11mGameHeightE", "RenderDevice::mGameHeight");
     g_render_gate_diag.initialized = 1;
-}
-
-static int repair_metric_float(float *slot,
-                               const char *name,
-                               float replacement,
-                               float min_value,
-                               float max_value,
-                               char *repairs,
-                               size_t repairs_size) {
-    if (!slot) {
-        return 0;
-    }
-
-    const float before = *slot;
-    if (float_bits_sane_range(before, min_value, max_value)) {
-        return 0;
-    }
-
-    *slot = replacement;
-#ifdef DEBUG_SOLOADER
-    if (repairs && repairs_size > 0) {
-        const size_t used = strlen(repairs);
-        if (used < repairs_size - 1U) {
-            snprintf(repairs + used, repairs_size - used, "%s%s", used ? "," : "", name);
-        }
-    }
-#else
-    (void)name;
-    (void)repairs;
-    (void)repairs_size;
-#endif
-    return 1;
 }
 
 #ifdef DEBUG_SOLOADER
@@ -1103,475 +1235,25 @@ static void log_metrics_diag(uint32_t loop_count, const char *phase, int repairs
 }
 #endif
 
+/* Diagnostics never repair engine time. Finite authored scale/delay/fixed-step
+ * values and long-running totals are engine state, not corruption. In particular
+ * resetting mTotalTime at 86400 seconds or clamping mScale changes gameplay. */
 static void metrics_diag_tick(uint32_t loop_count, const char *phase) {
 #ifdef DEBUG_SOLOADER
-    char repairs[96] = {0};
+    if (mcsm_logging_enabled()) log_metrics_diag(loop_count, phase, 0, NULL);
 #else
-    char *repairs = NULL;
+    (void)loop_count; (void)phase;
 #endif
-    int repair_count = 0;
-
-    repair_count += repair_metric_float(g_metrics_diag.frame_time,
-                                        "mFrameTime",
-                                        1.0f / 30.0f,
-                                        0.0f,
-                                        5.0f,
-                                        repairs,
-#ifdef DEBUG_SOLOADER
-                                        sizeof(repairs));
-#else
-                                        0);
-#endif
-    repair_count += repair_metric_float(g_metrics_diag.actual_frame_time,
-                                        "mActualFrameTime",
-                                        1.0f / 30.0f,
-                                        0.0f,
-                                        5.0f,
-                                        repairs,
-#ifdef DEBUG_SOLOADER
-                                        sizeof(repairs));
-#else
-                                        0);
-#endif
-    repair_count += repair_metric_float(g_metrics_diag.average_frame_time,
-                                        "mAverageFrameTime",
-                                        1.0f / 30.0f,
-                                        0.0f,
-                                        5.0f,
-                                        repairs,
-#ifdef DEBUG_SOLOADER
-                                        sizeof(repairs));
-#else
-                                        0);
-#endif
-    repair_count += repair_metric_float(g_metrics_diag.total_time,
-                                        "mTotalTime",
-                                        0.0f,
-                                        0.0f,
-                                        86400.0f,
-                                        repairs,
-#ifdef DEBUG_SOLOADER
-                                        sizeof(repairs));
-#else
-                                        0);
-#endif
-    repair_count += repair_metric_float(g_metrics_diag.scale,
-                                        "mScale",
-                                        1.0f,
-                                        0.0f,
-                                        10.0f,
-                                        repairs,
-#ifdef DEBUG_SOLOADER
-                                        sizeof(repairs));
-#else
-                                        0);
-#endif
-    /* Metrics::NewFrame stores -1.0 in mNextFrameTime as a sentinel. */
-    repair_count += repair_metric_float(g_metrics_diag.fixed_time_step,
-                                        "mFixedTimeStep",
-                                        0.0f,
-                                        0.0f,
-                                        5.0f,
-                                        repairs,
-#ifdef DEBUG_SOLOADER
-                                        sizeof(repairs));
-#else
-                                        0);
-#endif
-    repair_count += repair_metric_float(g_metrics_diag.delay,
-                                        "mDelay",
-                                        0.0f,
-                                        0.0f,
-                                        5.0f,
-                                        repairs,
-#ifdef DEBUG_SOLOADER
-                                        sizeof(repairs));
-#else
-                                        0);
-#endif
-    repair_count += repair_metric_float(g_metrics_diag.min_frame_time,
-                                        "mMinFrameTime",
-                                        0.0f,
-                                        0.0f,
-                                        5.0f,
-                                        repairs,
-#ifdef DEBUG_SOLOADER
-                                        sizeof(repairs));
-#else
-                                        0);
-#endif
-
-#ifdef DEBUG_SOLOADER
-    log_metrics_diag(loop_count, phase, repair_count, repairs);
-#else
-    (void)loop_count;
-    (void)phase;
-    (void)repair_count;
-#endif
-}
-
-static int playback_dt_is_usable(float value);
-
-/* ANIMATION DELTA GOVERNOR ------------------------------------------------
- *
- * Metrics::NewFrame (disassembled 2026-08-06 at 0x00c71d58) computes
- *     frameTime = elapsed - Metrics::mMinFrameTime
- * and then hard-clamps it:
- *     if (frameTime > 5.0f)  frameTime = <const>
- *     if (frameTime > 0.1f)  frameTime = 0.1f      <-- 0x3dcccccd at 0xc7212c
- *
- * mMinFrameTime is BSS and nothing on this platform writes it, so the
- * subtraction is a no-op and the engine's delta is true elapsed -- RIGHT UP TO
- * THE 0.1s CLAMP. Below 10fps (heavy crowd scenes, and every scene-load hitch)
- * the engine advances animation by at most 100ms per frame while real time and
- * the FMOD audio clock advance by more. That is slow-motion animation that
- * drifts behind dialogue, and it gets worse the heavier the scene -- which is
- * exactly the "animations play at the wrong speed" and "facial animation breaks
- * in high-load scenes" reports.
- *
- * 1.10 removed this governor and left Metrics::NewFrame native. The intent was
- * right -- the engine keeps a safe delta and a real delta and controllers pick
- * between them, so flattening both is lossy -- but the 0.1s clamp means native
- * is not correct either.
- *
- * So: widen the ceiling to 0.25s instead of removing the correction. Normal
- * frames are untouched (the engine's own value is already true elapsed and well
- * under the clamp, so the >0.5ms guard below simply never fires). Only frames
- * the engine would have clamped get repaired, and genuine multi-second stalls
- * still clamp so a scene load cannot fling the pose across the room. */
-#define ANIM_DT_MIN_SECONDS   (1.0f / 240.0f)
-/* ★ 2026-08-11 — 0.25s -> 0.1s. The ceiling only ever applies to a frame the engine
- * ALREADY clamped at 0.1s (Metrics::NewFrame's own limit, device-confirmed), so any
- * ceiling above that is pure overshoot: it hands animation MORE time than the engine
- * believes passed, on exactly the frames that are already the roughest. Matching the
- * engine's clamp means the repair can restore a truncated hitch and can never
- * manufacture motion beyond it. */
-#define ANIM_DT_MAX_SECONDS   (1.0f / 10.0f)
-#define ANIM_STALL_RESET_US   500000ULL
-
-static float clamp_animation_dt(float value) {
-    if (!float_bits_finite(value) || value <= 0.0f) {
-        return ANIM_DT_MIN_SECONDS;
-    }
-    if (value < ANIM_DT_MIN_SECONDS) {
-        return ANIM_DT_MIN_SECONDS;
-    }
-    if (value > ANIM_DT_MAX_SECONDS) {
-        return ANIM_DT_MAX_SECONDS;
-    }
-    return value;
-}
-
-static float abs_float_delta(float a, float b) {
-    return (a >= b) ? (a - b) : (b - a);
-}
-
-static float g_anim_governed_dt = ANIM_DT_MIN_SECONDS;
-static uint64_t g_anim_governor_last_us = 0;
-static int g_anim_governor_initialized = 0;
-
-static float animation_governor_update(float engine_frame_time,
-                                       float engine_actual_frame_time,
-                                       const char *phase,
-                                       uint32_t count) {
-    const uint64_t now = sceKernelGetSystemTimeWide();
-    float target = ANIM_DT_MIN_SECONDS;
-    uint64_t elapsed_us = 0;
-
-    if (g_anim_governor_last_us != 0ULL && now >= g_anim_governor_last_us) {
-        elapsed_us = now - g_anim_governor_last_us;
-    }
-    g_anim_governor_last_us = now;
-
-    if (elapsed_us >= 4000ULL && elapsed_us <= ANIM_STALL_RESET_US) {
-        target = clamp_animation_dt((float)elapsed_us / 1000000.0f);
-    } else if (elapsed_us > ANIM_STALL_RESET_US) {
-        /* ★ 2026-08-11 — A LOAD IS A PAUSE, NOT LOST TIME. THIS IS THE LURCH.
-         *
-         * This used to force ANIM_DT_MAX (0.25s) after any stall over half a second,
-         * on the reasoning that dropping the pause entirely is what put mouths behind
-         * the soundtrack. That reasoning conflates two different events:
-         *
-         *   - a HITCH (100-500ms): the game kept running, audio kept playing, and the
-         *     engine's own 0.1s clamp threw away the difference. Real time genuinely
-         *     elapsed and animation must catch up. The branch above does exactly that.
-         *   - a LOAD (multi-second): the whole engine was blocked. Audio is blocked
-         *     with it -- there is no soundtrack running ahead to catch up TO. Feeding
-         *     0.25s here does not fix a desync, it invents a quarter-second of motion
-         *     nobody asked for, applied to every animated object at once, on the first
-         *     frame after every scene transition. That single frame is the visible
-         *     lurch, and it is why this whole repair was switched off as "breaks
-         *     gameplay animation" rather than being narrowed to the case it fixes.
-         *
-         * Advance by nothing across a load: hand back the engine's own value so this
-         * frame is a no-op and the pose resumes exactly where it paused. */
-        if (playback_dt_is_usable(engine_frame_time)) {
-            target = clamp_animation_dt(engine_frame_time);
-        } else {
-            target = ANIM_DT_MIN_SECONDS;
-        }
-    } else if (playback_dt_is_usable(engine_frame_time)) {
-        target = clamp_animation_dt(engine_frame_time);
-    } else if (playback_dt_is_usable(engine_actual_frame_time)) {
-        target = clamp_animation_dt(engine_actual_frame_time);
-    }
-
-    /* Animation and audio must see the same wall-clock cadence, so no EMA here:
-     * smoothing intentionally lags variable-rate scenes by a frame or more. */
-    g_anim_governed_dt = target;
-    g_anim_governor_initialized = 1;
-
-    if (count <= 16U ||
-        elapsed_us > ANIM_STALL_RESET_US ||
-        (abs_float_delta(engine_frame_time, g_anim_governed_dt) > 0.020f) ||
-        (count % 512U) == 0U) {
-        l_info("ANIM: dt governor[%s] count=%u elapsed=%lluus engine=%.6f/%.6f target=%.6f out=%.6f",
-               phase ? phase : "?",
-               count,
-               (unsigned long long)elapsed_us,
-               engine_frame_time,
-               engine_actual_frame_time,
-               target,
-               g_anim_governed_dt);
-    }
-
-    return g_anim_governed_dt;
-}
-
-static float animation_governor_current_or_repair(float frame_time,
-                                                  float actual_frame_time) {
-    if (g_anim_governor_initialized) {
-        return clamp_animation_dt(g_anim_governed_dt);
-    }
-    if (playback_dt_is_usable(frame_time)) {
-        return clamp_animation_dt(frame_time);
-    }
-    if (playback_dt_is_usable(actual_frame_time)) {
-        return clamp_animation_dt(actual_frame_time);
-    }
-    return ANIM_DT_MIN_SECONDS;
-}
-
-static void metrics_force_animation_dt(float dt, const char *phase, uint32_t count) {
-    if (!g_boot_scene_active || !g_metrics_diag.initialized) {
-        return;
-    }
-
-    const float fixed_dt = clamp_animation_dt(dt);
-    const float old_ft = g_metrics_diag.frame_time ? *g_metrics_diag.frame_time : fixed_dt;
-    const float old_aft = g_metrics_diag.actual_frame_time ? *g_metrics_diag.actual_frame_time : fixed_dt;
-    const float old_total = g_metrics_diag.total_time ? *g_metrics_diag.total_time : 0.0f;
-    int changed = 0;
-
-    /* Only correct a delta the engine actually got wrong. On a normal frame the
-     * engine's value already IS the elapsed time, both of these differ by well
-     * under half a millisecond, and this whole function is a no-op -- which is
-     * what preserves the engine's own safe/actual distinction in the common
-     * case and limits the rewrite to frames the 0.1s clamp truncated. */
-    if (g_metrics_diag.frame_time && abs_float_delta(*g_metrics_diag.frame_time, fixed_dt) > 0.0005f) {
-        *g_metrics_diag.frame_time = fixed_dt;
-        changed = 1;
-    }
-    /* ★ 2026-08-06 — WRITE BOTH, EXACTLY AS SHIPPED IN v1.10.
-     *
-     * I split these for a while. Metrics::NewFrame produces two clocks on
-     * purpose -- mFrameTime is the safe delta it clamps at 0.1s, mActualFrameTime
-     * is the real wall-clock delta -- so repairing only the clamped one is the
-     * theoretically correct shape, and the log after a 2.6s load looked wrong
-     * doing otherwise (aft 2.585000 -> 0.250000, discarding catch-up information
-     * the engine had computed correctly).
-     *
-     * The device disagreed. Animation was reported clearly worse with the split,
-     * and worse again with the whole repair disabled, measured against a v1.10
-     * baseline that wrote BOTH. The report wins: restored to what shipped.
-     *
-     * Do not re-split this without a device run showing the split is actually
-     * better. The argument above is exactly as convincing as it was the first
-     * time, and it was wrong. */
-    if (g_metrics_diag.actual_frame_time &&
-        abs_float_delta(*g_metrics_diag.actual_frame_time, fixed_dt) > 0.0005f) {
-        *g_metrics_diag.actual_frame_time = fixed_dt;
-        changed = 1;
-    }
-    /* averageFrameTime, fixedTimeStep and delay have separate engine meanings;
-     * flattening them to one value destabilizes pacing and simulation. */
-    if (g_metrics_diag.total_time &&
-        playback_dt_is_usable(old_ft) &&
-        old_ft <= 1.0f &&
-        *g_metrics_diag.total_time >= old_ft) {
-        /* Metrics::NewFrame already folded old_ft into mTotalTime. Apply the
-         * difference in both directions so the clock the engine reports stays
-         * consistent with the deltas we just handed it. */
-        *g_metrics_diag.total_time += (fixed_dt - old_ft);
-        changed = 1;
-    }
-
-    if (changed &&
-        (count <= 32U ||
-         old_ft > ANIM_DT_MAX_SECONDS ||
-         old_aft > ANIM_DT_MAX_SECONDS ||
-         (count % 512U) == 0U)) {
-        l_info("ANIM: metrics fixed[%s] count=%u ft %.6f->%.6f aft %.6f->%.6f total %.3f->%.3f",
-               phase ? phase : "?",
-               count,
-               old_ft,
-               g_metrics_diag.frame_time ? *g_metrics_diag.frame_time : fixed_dt,
-               old_aft,
-               g_metrics_diag.actual_frame_time ? *g_metrics_diag.actual_frame_time : fixed_dt,
-               old_total,
-               g_metrics_diag.total_time ? *g_metrics_diag.total_time : old_total);
-    }
 }
 
 static int return_address_in_symbol(void *retaddr, uintptr_t symbol_addr, size_t symbol_size) {
     const uintptr_t addr = (uintptr_t)retaddr;
-
-    return symbol_addr &&
-           symbol_size &&
-           addr >= symbol_addr &&
-           addr < symbol_addr + symbol_size;
+    return symbol_addr && symbol_size && addr >= symbol_addr && addr < symbol_addr + symbol_size;
 }
 
-
-static void resolve_animation_runtime_flags(void) {
-    if (g_animation_flag_symbols_resolved) {
-        return;
-    }
-    g_animation_flag_symbols_resolved = 1;
-
-    g_set_chore_filter_includes_non_skeleton =
-        (engine_bool_setter_fn)so_symbol(&so_mod_gameengine,
-            "_ZN10GameEngine43SetChoreAgentGroupFilterIncludesNonSkeletonEb");
-    g_set_fix_recursive_animation_contribution =
-        (engine_bool_setter_fn)so_symbol(&so_mod_gameengine,
-            "_ZN10GameEngine36SetFixRecursiveAnimationContributionEb");
-    g_fix_recursive_animation_contribution =
-        (uint8_t *)so_symbol(&so_mod_gameengine,
-            "_ZN10GameEngine35mbFixRecursiveAnimationContributionE");
-
-    l_info("ANIM: runtime flag symbols nonSkeleton=%p fixRecursiveSetter=%p fixRecursiveValue=%p",
-           (void *)g_set_chore_filter_includes_non_skeleton,
-           (void *)g_set_fix_recursive_animation_contribution,
-           (void *)g_fix_recursive_animation_contribution);
-}
-
-/* Codex's recursive-bone-contribution fix is what makes skeletal animation
- * work, but recursive per-bone contribution is CPU-heavy and is the prime
- * suspect for the ~40ms sim spikes in animated scenes. Make it tunable so its
- * real cost can be measured / the user can pick perf-vs-animation:
- * settings/graphics.txt `skinning` = "0" -> disable (faster, animation degraded),
- * absent or "1" -> full (default, current behaviour). */
-static int mcsm_anim_full(void) { return mcsm_cfg()->skinning_full; }
-
-/* ANIMATION UPDATE-RATE CONTROL (2026-07-20, priority-3 sim lever). The heaviest
- * scenes spend ~50ms in the sim, dominated by animation blend across many
- * PlaybackControllers. Advancing them every Nth frame with N*accumulated-dt halves
- * (N=2) the blend cost at CORRECT wall-clock speed (no slow-mo). Opt-in + tunable:
- * settings/graphics.txt `anim_rate` = 1 (full, default) / 2 (half) / 3 (third).
- * Visual trade: close-up motion + lip-sync step at ~15Hz (N=2), so it's for heavy
- * gameplay/crowd scenes, not dialogue. Default 1 = zero change. */
-static int mcsm_anim_rate(void) {
-    /* Consolidated into settings/graphics.txt (`anim_rate`). mcsm_cfg() caches, so this is
-     * just a field read; the value is already clamped to 1..3 at parse time. */
-    const int rate = mcsm_cfg()->anim_rate;
-#ifdef DEBUG_SOLOADER
-    static int logged = 0;
-    if (!logged) { logged = 1; l_info("ANIM: update-rate = 1/%d", rate); }
-#endif
-    return rate;
-}
-
-static void force_animation_runtime_flags(const char *phase) {
-    static uint32_t count = 0;
-    static int last_recursive_full = -1;
-
-    /* ★ ON BY DEFAULT, AND IT MUST STAY THAT WAY (2026-08-01).
-     *
-     * These flags were briefly defaulted OFF on the theory that forcing
-     * GameEngine::mbFixRecursiveAnimationContribution from our thread was racing the
-     * engine's animation update and causing the reported intermittent head detachment.
-     * DEVICE RESULT: animation got dramatically WORSE, not better. The theory was
-     * wrong and the header comment above already said so -- the recursive-bone
-     * contribution fix "is what makes skeletal animation work". The engine's own
-     * default leaves it off; forcing it on is the thing holding skeletons together.
-     *
-     * So the residual "heads disconnect sometimes" is NOT caused by this override --
-     * it is what remains WITH the override doing its job, and the next suspects are
-     * elsewhere (detail/LOD picking a character mesh with different skinning weights,
-     * or gpu_tier selecting a cheaper engine path).
-     *
-     * `anim_engine_flags = off` in graphics.txt still exists, but only to reproduce
-     * the broken state for comparison. It is not a performance setting. */
-    if (!mcsm_cfg()->anim_engine_flags) {
-        if (count == 0U) {
-            l_warn("ANIM: engine animation flags NOT forced (anim_engine_flags = off) — "
-                   "skeletal animation is known to break without them.");
-            count = 1U;
-        }
-        return;
-    }
-
-    resolve_animation_runtime_flags();
-    /* Function scope so the diagnostic below can print what was ACTUALLY applied. */
-    static int s_nonskel = -1;
-    const int recursive_full = mcsm_anim_full();
-    const int recursive_value =
-        g_fix_recursive_animation_contribution ? (int)*g_fix_recursive_animation_contribution : -1;
-    const int refresh = (count < 8U) || ((count & 0x3fU) == 0U);
-    const int recursive_needs_write =
-        refresh || last_recursive_full != recursive_full || recursive_value != recursive_full;
-
-    /* This was forced to 1 unconditionally with no config and no measurement.
-     * Including non-skeleton chores means MORE chores walked per frame, and the
-     * chore tick is a nested linked-list walk (UpdateChoreInstances -> per-chore
-     * -> per-agent) that scales directly with how many characters are on screen
-     * -- which is exactly the reported symptom: fine with one or two characters,
-     * collapses with more. Make it settable so its real cost can be measured
-     * rather than assumed: anim_nonskel.txt = 0 disables it. */
-    if (g_set_chore_filter_includes_non_skeleton && refresh) {
-        if (s_nonskel < 0) {
-            /* Default follows the profile rather than being hardcoded on.
-             * Including non-skeleton chores means MORE entries in a walk that is
-             * already O(chores x agents) on one thread, and it was forced to 1
-             * with no measurement behind it. The max-fps profile turns it off
-             * along with the other per-character costs; quality/default keep it,
-             * since it is the engine's corrected behaviour. graphics.txt
-             * `anim_nonskel` overrides; -1 there means "follow skinning". */
-            const int want = mcsm_cfg()->anim_nonskel;
-            s_nonskel = (want < 0) ? (mcsm_cfg()->skinning_full ? 1 : 0) : (want ? 1 : 0);
-            l_info("ANIM: chore filter includes non-skeleton = %d (%s)", s_nonskel,
-                   (want < 0) ? "from skinning" : "graphics.txt anim_nonskel");
-        }
-        g_set_chore_filter_includes_non_skeleton(s_nonskel);
-    }
-    /* BOTH the setter AND the direct write, deliberately. Dropping the raw write on
-     * 2026-08-01 (reasoning: two writers for one piece of state) made animation
-     * WORSE on device, so the direct poke is doing something the setter alone does
-     * not -- most likely the setter only latches a value the engine re-reads later,
-     * while the live global is what the animation update actually consults. Restored.
-     * Do not remove it again without a device test proving animation still works. */
-    if (g_set_fix_recursive_animation_contribution && recursive_needs_write) {
-        g_set_fix_recursive_animation_contribution(recursive_full);
-    }
-    if (g_fix_recursive_animation_contribution && recursive_needs_write) {
-        *g_fix_recursive_animation_contribution = (uint8_t)recursive_full;
-    }
-    last_recursive_full = recursive_full;
-
-    count++;
-    if (count <= 8U || (count & 0x1ffU) == 0U) {
-        /* ☠ nonSkeleton was a LITERAL "1" in this format string, so the line
-         * reported the chore filter as enabled even when anim_nonskel had turned
-         * it off. A diagnostic that states a value it never read is worse than no
-         * diagnostic -- this project reads these logs to decide what is broken. */
-        l_info("ANIM: forced runtime flags #%u phase=%s nonSkeleton=%d recursive=%d value=%u",
-               count,
-               phase ? phase : "?",
-               s_nonskel,
-               recursive_full,
-               g_fix_recursive_animation_contribution ? (unsigned)*g_fix_recursive_animation_contribution : 0U);
-    }
-}
+/* The pinned engine already initializes recursive animation contribution to
+ * true. Its setter and authored policy now own subsequent changes; do not
+ * periodically overwrite script choices from a loader graphics preference. */
 
 /* CHARACTER-SCALING PROBE (2026-07-30). Reported symptom: one or two characters
  * hold 60fps, more and the frame collapses, with a single CPU core pinned at 99%
@@ -1785,11 +1467,10 @@ static void hook_unlock_achievement(void *self, const void *str) {
         extern void mcsm_trophies_unlock_by_name(const char *);
         mcsm_trophies_unlock_by_name(name);
     } else {
-        /* Keep the raw bytes in the log: if the String layout ever changes this is
-         * what identifies it, instead of a silent "(unreadable)". */
-        const uint32_t *w = (const uint32_t *)str;
-        l_warn("ACHIEVEMENT unlock: name unreadable | String bytes %08X %08X %08X %08X",
-               str ? w[0] : 0u, str ? w[1] : 0u, str ? w[2] : 0u, str ? w[3] : 0u);
+        /* The failed decoder may have rejected an invalid pointer. Do not dereference
+         * it again in the diagnostic branch—the logging path must never turn a bad
+         * achievement name into a crash. */
+        l_warn("ACHIEVEMENT unlock: name unreadable (String object=%p)", str);
     }
     SO_CONTINUE_VOID(g_hook_unlock_achievement, self, str);
 }
@@ -1911,14 +1592,15 @@ void mcsm_skin_report(void) {
      * KB/f x 2 us is a first-order estimate of the time this path costs per
      * frame -- before the GPU alloc/free churn and the malloc/free pair. */
     l_info("SKINPROBE: frames=%u locks/f=%u.%02u respec/f=%u.%02u KB/f=%u.%02u malloc/f=%u.%02u "
-           "maxbytes=%u tid=0x%08X subdata=%u reuse=%u evict=%u skin=%.3fms(raw=%u) est=%u.%02ums/f "
+           "maxbytes=%u tid=0x%08X subdata=%u reuse=%u evict=%u gpuSync=%u indexSame=%u vertexSame=%u skin=%.3fms(raw=%u) est=%u.%02ums/f "
            "[locks=%u respec=%u KB=%u malloc=%u]",
            dframes_raw,
            dlocks / dframes,   (dlocks   * 100u / dframes) % 100u,
            drespec / dframes,  (drespec  * 100u / dframes) % 100u,
            dkb / dframes,      (dkb      * 100u / dframes) % 100u,
            dmallocs / dframes, (dmallocs * 100u / dframes) % 100u,
-           g_vb_max_bytes, g_vb_tid, g_vb_subdata, g_vb_reuse, g_vb_evict,
+           g_vb_max_bytes, g_vb_tid, g_vb_subdata, g_vb_reuse, g_vb_evict, g_vb_gpu_syncs,
+           g_vb_index_unchanged, g_vb_vertex_unchanged,
            (double)(skin_f * 1000.0f), skin_bits,
            (dkb * 2u / dframes) / 1000u, ((dkb * 2u / dframes) / 10u) % 100u,
            locks, respec, kb, mallocs);
@@ -2305,17 +1987,57 @@ static void ensure_user_space_location(void) {
     done = 1;
 
     if (!mcsm_cfg()->user_space_repair) {
-        l_info("USERSPACE: repair disabled (user_space_repair=off) — <User> stays "
-               "unregistered, so GameEngine::OpenUserPrefs will exit at its first "
-               "branch and preferences will not be read back this boot");
+        l_info("USERSPACE: broad registry repair disabled (user_space_repair=off) — "
+               "OpenUserPrefs uses the narrow <Temp>/ concrete-directory patch; no "
+               "duplicate <User> patch set is created");
         return;
     }
 
-    if (resource_concrete_location_find(MCSM_USER_SPACE_NAME)) {
-        l_info("USERSPACE: the platform registered '%s' itself — nothing to repair",
-               MCSM_USER_SPACE_NAME);
-        g_user_location_registered = 1;
-        return;
+    /* ★★★ 2026-08-16 — "THE PLATFORM REGISTERED IT ITSELF" WAS THE BUG, NOT THE
+     * REASON TO STOP.
+     *
+     * This function used to return here the moment ResourceConcreteLocation::Find
+     * answered non-NULL, logging "nothing to repair". The device agreed that Find
+     * succeeds -- and preferences still were never read. Disassembling what the
+     * platform actually registers explains both facts at once:
+     *
+     *     Platform_Android::CreateUserLocation(const Symbol&, const String&)  0x5895fc
+     *         ldr  r5,[r1,#20]              ; cached location
+     *         cmp  r5,#0 ; bne <return it>
+     *         mov  r0,#72 ; bl operator new
+     *         bl   ResourceConcreteLocation_Lazy::ResourceConcreteLocation_Lazy(const Symbol&)
+     *         str  r7,[r6,#20]
+     *
+     * It builds a ResourceConcreteLocation_**Lazy** from the SYMBOL ALONE. The String
+     * it is handed -- GameEngine::GetProjectName's result, the only thing in the call
+     * that could name a directory -- is never used. So `<User>/` exists as a NAME with
+     * no directory behind it, and that is a completely different thing from a user
+     * space being available:
+     *
+     *     ResourceConcreteLocation::Find("<User>/")      -> non-NULL   (the lazy stub)
+     *     ResourceLogicalLocation::Find("<User>")        -> non-NULL
+     *     concrete->OpenDataStream(Symbol("prefs.prop")) -> NULL       (nothing behind it)
+     *
+     * GameEngine::OpenUserPrefs (0xcb1870) then takes its beq at 0xcb1b30 and returns
+     * without touching a file. That is precisely the device symptom that has survived
+     * every previous attempt: "prefs.prop is written correctly and never opened for
+     * reading, in a 3375-line session". Every repair aimed at the WRITE side worked and
+     * changed nothing, because the read never got as far as a filename.
+     *
+     * So the existence check is now a diagnostic, not an exit. We build a real
+     * directory location under the same symbol and register it through the engine's own
+     * ResourceFinder::InitializeUser -- the identical call OpenUserSpace makes one
+     * instruction later with the lazy stub, so the engine is doing this to itself in the
+     * same order; ours simply has a directory in it. And the directory is <Temp>'s,
+     * which is where SavePrefs already writes, so the read and the write finally address
+     * the same bytes instead of two locations that have to be kept in step. */
+    void *const pre_existing = resource_concrete_location_find(MCSM_USER_SPACE_NAME);
+    if (pre_existing) {
+        l_info("USERSPACE: '%s' is already registered (%p) — but the platform's own "
+               "CreateUserLocation builds a ResourceConcreteLocation_Lazy from the "
+               "symbol and never gives it a directory, so this location cannot open a "
+               "file. Registering a real directory location over it.",
+               MCSM_USER_SPACE_NAME, pre_existing);
     }
 
     SymbolCtorFn   symctor = (SymbolCtorFn)so_symbol(&so_mod_gameengine, "_ZN6SymbolC1EPKc");
@@ -2345,23 +2067,65 @@ static void ensure_user_space_location(void) {
         return;
     }
 
-    /* Hand it to the engine's own registration, which is what OpenUserSpace would
-     * have called had the platform produced a location: it creates the LOGICAL
-     * "<User>", maps this concrete location into it, and adds the set to the master
-     * locator. Both halves of OpenUserPrefs's lookup are satisfied by this one call. */
-    inituser(&loc);
+    /* ☠ ResourceFinder::InitializeUser IS NOT IDEMPOTENT, so call it only if it is
+     * actually needed. Disassembly (0xb63eac) shows it unconditionally does
+     *     new ResourcePatchSet  -> SetName -> MapLocation
+     *     new ResourceLogicalLocation -> Apply(false,false)
+     *     GetMasterLocator() ... add the set
+     * with no check for an existing registration. The engine ALREADY called it from
+     * OpenUserSpace one instruction before this hook returns, with its lazy stub, so
+     * calling it unconditionally would leak that pair and leave TWO "<User>" logical
+     * locations and two patch sets in the master locator at the same priority —
+     * bare-name lookups could then resolve through either, non-deterministically.
+     *
+     * CreateDirectory above is the call that actually matters: it is what puts a real
+     * directory location under the "<User>/" symbol, which is what
+     * GameEngine::OpenUserPrefs calls OpenDataStream on. If Find already returns our
+     * new location, the read path is fixed and InitializeUser has nothing to add. */
+    void *now = resource_concrete_location_find(MCSM_USER_SPACE_NAME);
+    if (now == pre_existing) {
+        l_info("USERSPACE: CreateDirectory did not displace the registered location, "
+               "so running the engine's own ResourceFinder::InitializeUser with the "
+               "real directory (this is the call OpenUserSpace made with the lazy stub)");
+        inituser(&loc);
+        now = resource_concrete_location_find(MCSM_USER_SPACE_NAME);
+    } else {
+        l_info("USERSPACE: CreateDirectory alone displaced the location — skipping "
+               "ResourceFinder::InitializeUser, which is not idempotent and would "
+               "register a second <User> set alongside the engine's own");
+    }
     g_user_location_registered = 1;
 
-    if (resource_concrete_location_find(MCSM_USER_SPACE_NAME)) {
-        l_info("USERSPACE: ★ built the <User> space the platform never provided — "
-               "concrete '%s' -> %s, logical <User> registered via "
-               "ResourceFinder::InitializeUser. GameEngine::OpenUserPrefs runs next "
-               "and can now LOAD prefs.prop, which is the half of settings "
-               "persistence that has never worked.",
-               MCSM_USER_SPACE_NAME, MCSM_USER_SPACE_DIR);
+    if (now && now != pre_existing) {
+        l_info("USERSPACE: ★ '%s' now resolves to a REAL directory location %p -> %s "
+               "(it was %p, the platform's directory-less lazy stub). "
+               "GameEngine::OpenUserPrefs runs next and can finally reach "
+               "MetaStream::Attach on prefs.prop — the half of settings persistence "
+               "that has never worked. The same lookup names the player's event log, "
+               "so choices depend on it too.",
+               MCSM_USER_SPACE_NAME, now, MCSM_USER_SPACE_DIR, pre_existing);
+    } else if (now) {   /* non-NULL and not != pre_existing, so it IS pre_existing */
+        /* The registry kept the first location registered under this symbol. Nothing
+         * is broken that was not already broken, and the filesystem-level
+         * canonicalisation in reimpl/io.c is the independent second mechanism that
+         * covers exactly this case -- say so rather than imply the read now works. */
+        /* Downgraded from a warning 2026-08-18: this is now a known, BENIGN outcome.
+         * The device log shows the registry keeping the lazy stub AND OpenUserPrefs
+         * returning 1 with the preference reads landing (PREFSDIAG read count rising on
+         * every SavePrefs) -- because canonicalize_prefs_path() routes every prefs.prop
+         * open to the one real file regardless of what the resource system resolved.
+         * The old wording asserted that reads "will still find nothing", which was
+         * disproven by measurement and sent a diagnosis down the wrong path. */
+        l_info("USERSPACE: ResourceConcreteLocation::Find('%s') still returns the "
+               "PRE-EXISTING location %p, so the registry kept the platform's lazy "
+               "stub. This is EXPECTED and not a failure: the prefs.prop path "
+               "canonicalisation in the I/O layer means preference reads and writes "
+               "reach the same real file whatever the resource system resolves. Check "
+               "the PREFSDIAG line for whether reads are actually happening.",
+               MCSM_USER_SPACE_NAME, now);
     } else {
-        l_warn("USERSPACE: created '%s' but ResourceConcreteLocation::Find still "
-               "does not see it — OpenUserPrefs will exit at 0xcb18a8 as before",
+        l_warn("USERSPACE: created '%s' but ResourceConcreteLocation::Find no longer "
+               "sees anything — OpenUserPrefs will exit at 0xcb18a8 as before",
                MCSM_USER_SPACE_NAME);
     }
 }
@@ -2429,6 +2193,148 @@ static int hook_ge_open_user_prefs(void *self) {
     return ret;
 }
 
+/* The sign-in file has the same directory-less "<User>/" problem, see below.
+ * Only its own lookup moves, and only with the online mod. */
+static void patch_credentials_location(void) {
+    static const char place[] = "<Temp>/";
+    const uintptr_t fn = so_symbol(&so_mod_gameengine, "_ZN24NetworkIdentificationMgr19GetLocalCredentialsEv");
+    if (!so_text_range_valid(&so_mod_gameengine, fn, 0x644u)) return;
+    const uintptr_t base = fn + 0x84 + 8, pool = fn + 0x638;
+    const uintptr_t old = base + *(volatile uint32_t *)pool;
+    if (*(volatile uint32_t *)(fn + 0x7c) != 0xE59F15B4u || *(volatile uint32_t *)(fn + 0x84) != 0xE08F1001u ||
+        !so_text_range_valid(&so_mod_gameengine, old, sizeof(MCSM_USER_SPACE_NAME)) ||
+        memcmp((const char *)old, MCSM_USER_SPACE_NAME, sizeof(MCSM_USER_SPACE_NAME))) {
+        l_warn("ONLINE: the sign-in file could not be moved");
+        return;
+    }
+    const uint32_t want = (uint32_t)((uintptr_t)place - base);
+    kuKernelCpuUnrestrictedMemcpy((void *)pool, &want, sizeof(want));
+    kuKernelFlushCaches((void *)pool, sizeof(want));
+}
+
+/* OpenUserPrefs has two separate location lookups.  The logical lookup must remain
+ * "<User>" because that is the preference resource set, but the first concrete
+ * lookup is used only as the directory whose vtable opens "prefs.prop":
+ *
+ *   +0x0c  ldr r1,[pc,#0x4ec]  -> "<User>/"
+ *   +0x14  add r1,pc,r1
+ *   ...
+ *   +0x108 blx [concrete->vtable+0x4c]  -> OpenDataStream("prefs.prop")
+ *
+ * The Android platform object registered under "<User>/" is a directory-less
+ * ResourceConcreteLocation_Lazy.  Device evidence from r167 is decisive: Find()
+ * returns that non-NULL stub, OpenUserPrefs returns 1, and prefs.prop is never opened
+ * for reading.  Filesystem canonicalisation cannot repair a call that never reaches
+ * the filesystem.
+ *
+ * Point ONLY that concrete lookup at "<Temp>/", whose real directory is already the
+ * canonical save target. There is one more boot-order trap: the logical resource-map
+ * query at +0x5c can return NULL before Lua has registered prefs.prop, even though a
+ * valid file from the previous session is already on disk. Its BEQ normally diverts
+ * into the create-new-property-set path. Redirect that NULL branch to the existing
+ * direct-open block at +0xb0 instead; a missing file still yields a null DataStream and
+ * native default preferences, while an existing file is finally deserialised.
+ *
+ * The logical "<User>" object, PropertySet import, save format, and every other
+ * resource lookup stay native. Verify all instruction encodings and the old string
+ * before touching either word so a different engine binary fails closed. */
+static void patch_openuserprefs_concrete_location(void) {
+    static int applied = 0;
+    static const char k_temp_concrete_name[] = "<Temp>/";
+    if (applied) return;
+    applied = 1;
+
+    const uintptr_t fn = so_symbol(&so_mod_gameengine, "_ZN10GameEngine13OpenUserPrefsEv");
+    if (!so_text_range_valid(&so_mod_gameengine,fn,0x504u)) {
+        l_warn("PREFSLOAD: GameEngine::OpenUserPrefs not found — concrete-directory repair skipped");
+        return;
+    }
+
+    const uint32_t ldr_insn = *(volatile uint32_t *)(fn + 0x0c);
+    const uint32_t add_insn = *(volatile uint32_t *)(fn + 0x14);
+    const uint32_t missing_resource_branch = *(volatile uint32_t *)(fn + 0xa0);
+    volatile uint32_t *const pool = (volatile uint32_t *)(fn + 0x500);
+    if (ldr_insn != 0xE59F14ECu || add_insn != 0xE08F1001u ||
+        missing_resource_branch != 0x0A000047u) {
+        l_warn("PREFSLOAD: unexpected OpenUserPrefs concrete-lookup sequence "
+               "(ldr=0x%08X add=0x%08X gate=0x%08X) — not patching",
+               (unsigned)ldr_insn, (unsigned)add_insn,
+               (unsigned)missing_resource_branch);
+        return;
+    }
+
+    /* ARM reads pc as instruction+8 at the ADD: (fn+0x14)+8 = fn+0x1c. */
+    const uintptr_t old_addr = (fn + 0x1c) + (uintptr_t)*pool;
+    if (!so_text_range_valid(&so_mod_gameengine,old_addr,sizeof(MCSM_USER_SPACE_NAME)) ||
+        memcmp((const char *)old_addr,MCSM_USER_SPACE_NAME,sizeof(MCSM_USER_SPACE_NAME))) {
+        l_warn("PREFSLOAD: OpenUserPrefs concrete literal is not '%s' — not patching",
+               MCSM_USER_SPACE_NAME);
+        return;
+    }
+
+    const uint32_t want = (uint32_t)((uintptr_t)k_temp_concrete_name - (fn + 0x1c));
+    /* At fn+0xa0 ARM's PC is fn+0xa8. imm24=2 branches to fn+0xb0, immediately
+     * after the skipped NULL Ptr<ResourceConcreteLocation> release. */
+    const uint32_t open_even_if_unregistered = 0x0A000002u;
+    kuKernelCpuUnrestrictedMemcpy((void *)pool, &want, sizeof(want));
+    kuKernelCpuUnrestrictedMemcpy((void *)(fn + 0xa0),
+                                  &open_even_if_unregistered,
+                                  sizeof(open_even_if_unregistered));
+    kuKernelFlushCaches((void *)pool, sizeof(want));
+    kuKernelFlushCaches((void *)(fn + 0xa0), sizeof(open_even_if_unregistered));
+
+    const uintptr_t now = (fn + 0x1c) + (uintptr_t)*pool;
+    if (now == (uintptr_t)k_temp_concrete_name) {
+        l_info("PREFSLOAD: OpenUserPrefs concrete directory '%s' -> '%s', and a missing "
+               "pre-Lua resource-map entry now falls through to direct open — prefs.prop "
+               "loads from the same Temp location SavePrefs writes; logical '<User>' "
+               "and native PropertySet import are unchanged",
+               MCSM_USER_SPACE_NAME, (const char *)now);
+    } else {
+        l_warn("PREFSLOAD: concrete-directory literal verification failed after patch");
+    }
+}
+
+/* The script-visible FPS display asks luaGetAverageFrameTime, which returns the
+ * engine-loop average.  On this port that number can sit on the 30 Hz cap while the
+ * display queue is landing at 20 Hz or recovering from a multi-second load.  Replace
+ * only this diagnostic query with gl_swap's 30-present rolling mean; do not modify
+ * Metrics::mAverageFrameTime itself because the engine may use it for gameplay/LOD. */
+typedef void (*LuaSetTopFpsFn)(void *L, int idx);
+typedef void (*LuaPushNumberFpsFn)(void *L, float value);
+static LuaSetTopFpsFn g_lua_settop_fps;
+static LuaPushNumberFpsFn g_lua_pushnumber_fps;
+static int hook_lua_get_average_frame_time(void *L) {
+    float actual = mcsm_present_average_frame_time();
+    if (actual <= 0.0f && g_metrics_diag.average_frame_time) {
+        actual = *g_metrics_diag.average_frame_time;
+    }
+    if (actual <= 0.0f) actual = 1.0f / 30.0f;
+
+    g_lua_settop_fps(L, 0);
+    g_lua_pushnumber_fps(L, actual);
+    return 1;
+}
+
+static void patch_truthful_fps_query(void) {
+    g_lua_settop_fps = (LuaSetTopFpsFn)so_symbol(&so_mod_gameengine, "lua_settop");
+    g_lua_pushnumber_fps = (LuaPushNumberFpsFn)so_symbol(&so_mod_gameengine, "lua_pushnumber");
+    if (!g_lua_settop_fps || !g_lua_pushnumber_fps) {
+        l_warn("FPS: lua_settop/lua_pushnumber unavailable — average-frame-time query left native");
+        return;
+    }
+
+    so_hook hook;
+    if (hook_symbol_checked(&so_mod_gameengine,
+                            "_Z22luaGetAverageFrameTimeP9lua_State",
+                            "luaGetAverageFrameTime (true present cadence)",
+                            (uintptr_t)&hook_lua_get_average_frame_time,
+                            &hook)) {
+        l_info("FPS: script average-frame-time now uses the last 30 REAL presents; "
+               "engine Metrics timing remains untouched");
+    }
+}
+
 static void patch_resource_default_location(void) {
     (void)hook_symbol_checked(&so_mod_gameengine,
                               "_ZN14ResourceFinder14InitializeTempE3PtrI24ResourceConcreteLocationE",
@@ -2450,6 +2356,157 @@ static void patch_resource_default_location(void) {
                               "GameEngine::OpenUserPrefs",
                               (uintptr_t)&hook_ge_open_user_prefs,
                               &g_hook_ge_open_user_prefs);
+}
+
+/* r169: the r168 log has seven SavePrefs calls, but only luaCreate writes an
+ * empty header. The native serializer exits at 0xcb0844 because LocateResource
+ * cannot bind the bare name. Fix ONLY that call site, preserving its native
+ * PropertySet serialization, async job, ownership, and completion callback.
+ * The permanent island is installed before any engine thread starts. */
+extern uintptr_t so_alloc_arena(so_module *, uintptr_t, uintptr_t, size_t);
+static int g_prefs_native_save_ready;
+static void (*g_prefs_locate_native)(void **, const void *);
+static void (*g_prefs_location_ref)(void *, int);
+static uint64_t g_prefs_name_symbol;
+
+static void prefs_save_location(void **out, const void *symbol) {
+    uint64_t name = 0;
+    if (symbol) memcpy(&name, symbol, sizeof(name));
+    if (name == g_prefs_name_symbol && g_temp_concrete_loc) {
+        /* Ptr<> return uses a hidden result pointer; its destructor releases this
+         * reference in the unmodified native caller, including failure exits. */
+        g_prefs_location_ref(g_temp_concrete_loc, 1);
+        *out = g_temp_concrete_loc;
+#ifdef DEBUG_SOLOADER
+        static unsigned saves;
+        if (++saves <= 16u) l_info("PREFSSAVE: native save lookup %u -> Temp", saves);
+#endif
+        return;
+    }
+    g_prefs_locate_native(out, symbol);
+}
+
+static void patch_native_prefs_save_location(void) {
+    uintptr_t save = so_symbol(&so_mod_gameengine, "_ZN10GameEngine9SavePrefsEv");
+    uintptr_t locate = so_symbol(&so_mod_gameengine, "_ZN14ResourceFinder14LocateResourceERK6Symbol");
+    uintptr_t ref = so_symbol(&so_mod_gameengine, "_Z17PtrModifyRefCountP24ResourceConcreteLocationi");
+    void (*symbol_ctor)(void *, const char *) = (void (*)(void *, const char *))
+        so_symbol(&so_mod_gameengine, "_ZN6SymbolC1EPKc");
+    if (!save || !locate || !ref || !symbol_ctor) {
+        l_error("PREFSSAVE: required native symbol missing; repair not installed");
+        return;
+    }
+    if (!so_text_range_valid(&so_mod_gameengine,save,0x54u)) return;
+    /* The BL at SavePrefs+0x50 points to its internal preference serializer. */
+    uint32_t call = *(uint32_t *)(save + 0x50);
+    if (call != 0xEBFFFE71u) {
+        l_error("PREFSSAVE: unsupported SavePrefs callsite %08X", call);
+        return;
+    }
+    uintptr_t helper = save + 0x58 + ((int32_t)(call << 8) >> 6);
+    uintptr_t site = helper + 0x30;
+    if (!so_text_range_valid(&so_mod_gameengine,helper,0x34u)) return;
+    uint32_t old = *(uint32_t *)site;
+    if (*(uint32_t *)helper != 0xE92D47F0u || old != 0xEBFACEA0u ||
+        site + 8 + ((int32_t)(old << 8) >> 6) != locate) {
+        l_error("PREFSSAVE: unsupported native serializer; lookup repair not installed");
+        return;
+    }
+    uintptr_t island = so_alloc_arena(&so_mod_gameengine, 0x01FFFFFCu, site + 8, 8);
+    int64_t delta = (int64_t)island - (int64_t)(site + 8);
+    if (!island || (delta & 3) || delta < -33554432LL || delta > 33554428LL) {
+        l_error("PREFSSAVE: no reachable branch island; repair not installed");
+        return;
+    }
+    symbol_ctor(&g_prefs_name_symbol, "prefs.prop");
+    g_prefs_locate_native = (void (*)(void **, const void *))locate;
+    g_prefs_location_ref = (void (*)(void *, int))ref;
+    const uint32_t jump[2] = {0xE51FF004u, (uint32_t)(uintptr_t)prefs_save_location};
+    uint32_t branch = 0xEB000000u | ((uint32_t)(delta >> 2) & 0x00FFFFFFu);
+    kuKernelCpuUnrestrictedMemcpy((void *)island, jump, sizeof(jump));
+    kuKernelFlushCaches((void *)island, sizeof(jump));
+    kuKernelCpuUnrestrictedMemcpy((void *)site, &branch, sizeof(branch));
+    kuKernelFlushCaches((void *)site, sizeof(branch));
+    g_prefs_native_save_ready = 1;
+    l_info("PREFSSAVE: native prefs serializer bound to the writable Temp directory; "
+           "empty-resource creation and late preference reload disabled");
+}
+
+/* r286: CHOICE HISTORY STOPPED AT THE NEWEST PAGE.
+ *
+ * _saveslotN_id.estore holds only recent events; older ones are flushed to
+ * _saveslotN_id_PageNNNN.epage and listed in the index as bare name hashes. The
+ * Lua redirects cannot see those names, and on this port no location on the
+ * finder's search path covers <Temp>, so the engine could write pages but never
+ * read one back: My Choices and choice queries lost everything before the newest
+ * page. HandleObjectInfo resolves a bare name in exactly two places. When the
+ * native lookup there finds nothing AND the object is an EventStoragePage, also
+ * look in <Temp>. Every other resource type resolves as before. */
+static void (*g_page_locate_native)(void **, const void *);
+static void (*g_page_location_ref)(void *, int);
+static const void *g_page_class;
+
+static void event_page_location(void **out, const void *symbol) {
+    g_page_locate_native(out, symbol);
+    /* Both callers pass &HandleObjectInfo::mName (+0x10); the class is at +0x20. */
+    if (*out || !symbol || !g_temp_concrete_loc ||
+        *(const void *const *)((const char *)symbol + 0x10) != g_page_class) return;
+    void *location = g_temp_concrete_loc;
+    int (*has_resource)(void *, const void *) =
+        (int (*)(void *, const void *))(*(uintptr_t **)location)[12];
+    const int found = has_resource(location, symbol) & 0xff;
+    if (found) {
+        g_page_location_ref(location, 1);
+        *out = location;
+    }
+#ifdef DEBUG_SOLOADER
+    static unsigned lookups;
+    if (++lookups <= 32u) l_info("EVENTPAGE: lookup %u -> %s", lookups, found ? "Temp" : "missing");
+#endif
+}
+
+static void patch_event_page_location(void) {
+    const uintptr_t ctor = so_symbol(&so_mod_gameengine, "_ZN16HandleObjectInfoC1ERK15ResourceAddressPK20MetaClassDescriptionPv");
+    const uintptr_t refresh = so_symbol(&so_mod_gameengine, "_ZN16HandleObjectInfo15RefreshLocationEv");
+    const uintptr_t locate = so_symbol(&so_mod_gameengine, "_ZN14ResourceFinder14LocateResourceERK6Symbol");
+    const uintptr_t ref = so_symbol(&so_mod_gameengine, "_Z17PtrModifyRefCountP24ResourceConcreteLocationi");
+    const uintptr_t page = so_symbol(&so_mod_gameengine, "_ZZN26MetaClassDescription_TypedI16EventStoragePageE23GetMetaClassDescriptionEvE26metaClassDescriptionMemory");
+    if (!ctor || !refresh || !locate || !ref || !page ||
+        !so_text_range_valid(&so_mod_gameengine, ctor, 0x19cu) ||
+        !so_text_range_valid(&so_mod_gameengine, refresh, 0x50u)) {
+        l_error("EVENTPAGE: required native symbol missing; older choice pages stay unreadable");
+        return;
+    }
+    const uintptr_t sites[2] = {ctor + 0x198, refresh + 0x4c};
+    const uint32_t expected[2] = {0xEB07F96Eu, 0xEB07FC86u};
+    for (int i = 0; i < 2; ++i) {
+        const uint32_t old = *(const uint32_t *)sites[i];
+        if (old != expected[i] || sites[i] + 8 + ((int32_t)(old << 8) >> 6) != locate) {
+            l_error("EVENTPAGE: unsupported callsite %d (%08X); repair not installed", i, (unsigned)old);
+            return;
+        }
+    }
+    uintptr_t island = so_alloc_arena(&so_mod_gameengine, 0x01FFFFFCu, sites[0] + 8, 8);
+    uint32_t branch[2];
+    for (int i = 0; i < 2; ++i) {
+        const int64_t delta = (int64_t)island - (int64_t)(sites[i] + 8);
+        if (!island || (delta & 3) || delta < -33554432LL || delta > 33554428LL) {
+            l_error("EVENTPAGE: no reachable branch island; repair not installed");
+            return;
+        }
+        branch[i] = 0xEB000000u | ((uint32_t)(delta >> 2) & 0x00FFFFFFu);
+    }
+    g_page_locate_native = (void (*)(void **, const void *))locate;
+    g_page_location_ref = (void (*)(void *, int))ref;
+    g_page_class = (const void *)page;
+    const uint32_t jump[2] = {0xE51FF004u, (uint32_t)(uintptr_t)event_page_location};
+    kuKernelCpuUnrestrictedMemcpy((void *)island, jump, sizeof(jump));
+    kuKernelFlushCaches((void *)island, sizeof(jump));
+    for (int i = 0; i < 2; ++i) {
+        kuKernelCpuUnrestrictedMemcpy((void *)sites[i], &branch[i], sizeof(branch[i]));
+        kuKernelFlushCaches((void *)sites[i], sizeof(branch[i]));
+    }
+    l_info("EVENTPAGE: older choice-history pages resolve in the save folder");
 }
 
 static void patch_saveprefs_path(void) {
@@ -2490,7 +2547,7 @@ static void patch_saveprefs_path(void) {
     static const char k_prefs_path[] = "logical:<Temp>/prefs.prop";
 
     const uintptr_t fn = so_symbol(&so_mod_gameengine, "_ZN10GameEngine9SavePrefsEv");
-    if (!fn) {
+    if (!so_text_range_valid(&so_mod_gameengine,fn,0xc8u)) {
         l_warn("PREFSPATH: GameEngine::SavePrefs not found — in-game settings will not persist");
         return;
     }
@@ -2507,7 +2564,8 @@ static void patch_saveprefs_path(void) {
     /* `add r1, pc, r1` reads PC as (its own address + 8) = fn + 0x20. */
     volatile uint32_t *pool = (volatile uint32_t *)(fn + 0xC4);
     const uintptr_t cur = (fn + 0x20) + (uintptr_t)*pool;
-    if (!cur || strcmp((const char *)cur, "prefs.prop") != 0) {
+    if (!so_text_range_valid(&so_mod_gameengine,cur,sizeof("prefs.prop")) ||
+        memcmp((const char *)cur,"prefs.prop",sizeof("prefs.prop"))) {
         l_warn("PREFSPATH: literal is not \"prefs.prop\" — not patching; "
                "in-game settings will not persist");
         return;
@@ -2529,42 +2587,8 @@ static void patch_chore_full_update_path(void) {
     }
     applied = 1;
 
-    /* The Android engine's global chore tick calls ChoreInst::Update(false),
-     * which in turn passes false down into ChoreAgentInst::SetCurrentTime.
-     * On Vita this leaves menu/diorama agents with advancing controllers but
-     * incomplete value application. Patch the call sites to use the engine's
-     * own full-update path without adding hot per-chore hooks. */
-    uintptr_t set_controller = so_symbol(&so_mod_gameengine,
-        "_ZN14ChoreAgentInst13SetControllerE3PtrI18PlaybackControllerE");
-
-    int ok_set_controller = 0;
-    /* ★ REMOVED 2026-07-30 -- this patch was a PROVEN NO-OP, verified by
-     * disassembly, and its comment claimed a fix it never delivered.
-     *
-     * It flipped `mov r1,#0` -> `mov r1,#1` inside UpdateChoreInstances, i.e.
-     * forced the bool argument of ChoreInst::Update(bool) true for every chore.
-     * Following that argument all the way down:
-     *     ChoreInst::Update(bool)        r1 -> r5 -> r1, just forwards it
-     *     ChoreAgentInst::Update(bool)   r1 -> r2, tail-calls SetCurrentTime
-     *     ChoreAgentInst::SetCurrentTime(float, bool)
-     *         r2 is NEVER READ. It is overwritten with #0 at +0x4c, +0x9c and
-     *         +0xf0 before each virtual call, and appears as a source operand
-     *         nowhere in the function.
-     * So the flag was discarded. The patch changed no behaviour, fixed no
-     * animation, and left a comment asserting otherwise -- which is worse than
-     * doing nothing, because it makes the next reader believe the chore update
-     * path has already been addressed. The symbol lookup that fed it is gone
-     * too -- the hook install below resolves the same name independently. */
-
-    if (set_controller) {
-        ok_set_controller = patch_arm32_instruction(
-            "ANIM ChoreAgentInst::SetController initial full update",
-            set_controller + 0x178U,
-            0xE1A01009U, /* mov r1,r9 (r9 is zero here) */
-            0xE3A01001U  /* mov r1,#1 */);
-    } else {
-        l_warn("ANIM: ChoreAgentInst::SetController symbol not found.");
-    }
+    /* Both former "full update" boolean patches were ineffective: the native
+     * SetCurrentTime implementation ignores that argument. Keep native bytes. */
 
 #if MCSM_SIM_PROBES
     /* Opt-in: this hooks the CHORE SYSTEM, i.e. instrumentation sitting directly on
@@ -2626,53 +2650,188 @@ static void patch_chore_full_update_path(void) {
     }
 #endif
 
-    /* Only set_controller is still a patch. update_all was removed as a proven
-     * no-op (see above); reporting it as `update_all=0` forever read as a failing
-     * patch on every boot, in a log that is the primary debugging surface. */
-    l_info("ANIM: full chore update patch set_controller=%d", ok_set_controller);
+    l_info("ANIM: native authored chore update flags retained");
 }
 
 static void hook_gameengine_start(void) {
-    force_animation_runtime_flags("start-pre");
     SO_CONTINUE_VOID(g_hook_gameengine_start);
-    force_animation_runtime_flags("start-post");
     /* Engine resource setup is complete by here, so a missing <User> or default
      * location is genuinely missing rather than merely not registered yet. */
     repair_resource_locations();
 }
 
-static void hook_metrics_new_frame(uint32_t min_frame_time_bits) {
-    MCSM_DIAG_COUNTER(count);
+#include <psp2/display.h>
+static int float_bits_finite(float value) {
+    uint32_t bits;
+    memcpy(&bits,&value,sizeof(bits));
+    return (bits & 0x7f800000u) != 0x7f800000u;
+}
+#define ANIM_ENGINE_CLAMP_SECONDS 0.1f
+#define ANIM_HITCH_MAX_SECONDS    0.25f
+#define ANIM_LOAD_SECONDS         0.5f
 
-    typedef void (*metrics_new_frame_raw_fn)(uint32_t);
-    if (g_metrics_new_frame_tramp) {
-        ((metrics_new_frame_raw_fn)g_metrics_new_frame_tramp)(min_frame_time_bits);
-    } else {
-        /* Exact-prologue validation failed: retain the old, slower correctness path. */
-        kuKernelCpuUnrestrictedMemcpy((void *)g_hook_metrics_new_frame.addr,
-                                      g_hook_metrics_new_frame.orig_instr,
-                                      sizeof(g_hook_metrics_new_frame.orig_instr));
-        kuKernelFlushCaches((void *)g_hook_metrics_new_frame.addr,
-                            sizeof(g_hook_metrics_new_frame.orig_instr));
-        metrics_new_frame_raw_fn fn = g_hook_metrics_new_frame.thumb_addr
-            ? (metrics_new_frame_raw_fn)g_hook_metrics_new_frame.thumb_addr
-            : (metrics_new_frame_raw_fn)g_hook_metrics_new_frame.addr;
-        fn(min_frame_time_bits);
-        kuKernelCpuUnrestrictedMemcpy((void *)g_hook_metrics_new_frame.addr,
-                                      g_hook_metrics_new_frame.patch_instr,
-                                      sizeof(g_hook_metrics_new_frame.patch_instr));
-        kuKernelFlushCaches((void *)g_hook_metrics_new_frame.addr,
-                            sizeof(g_hook_metrics_new_frame.patch_instr));
+static int anim_safe_dt_is_clamped(float ft) {
+    /* The clamp stores the literal 0.1f; allow for nothing else but float noise. */
+    return float_bits_finite(ft) && ft >= 0.0999f && ft <= 0.1001f;
+}
+
+/* FRAME-DELTA SNAPPING (2026-12-12). OPT-IN: graphics.txt `anim_dt_snap = on`.
+ *
+ * The screen only changes on a refresh (vblank). At the default 30 fps cap every
+ * frame stays up for exactly two of them, 33.4 ms, or three when a frame is late.
+ * The engine instead takes each frame's delta from the moment its own loop wakes
+ * up, and that moment moves with thread scheduling. A steady 30 fps can therefore
+ * carry deltas of, say, 31, 36, 32 and 35 ms: every frame is on screen for the
+ * same time but moves a different distance, which looks like uneven motion at a
+ * frame rate that is steady.
+ *
+ * With snapping on, an ordinary frame whose delta is within a quarter of a refresh
+ * of a whole number of refreshes is set to exactly that many. The difference is
+ * carried into the next frame, so over any run of frames no time is gained or
+ * lost and the voice track stays in step. A delta far from the refresh grid, hitch
+ * and load frames, and any frame whose two clocks disagree (a pause, a time scale,
+ * a fixed step) are left alone, and the carry is dropped.
+ *
+ * Off by default because it has not run on a device. The logging build prints an
+ * `ANIMDT:` line every 512 ordinary frames with how far the engine's own deltas
+ * sit from the refresh grid, whether snapping is on or off, so one log answers
+ * whether there is jitter here to remove. Needs anim_dt_repair (the NewFrame hook),
+ * vsync and a whole-refresh cap: 60, 30, 20 or 15. */
+#define ANIM_SNAP_TOLERANCE 0.25f   /* fraction of one refresh */
+
+static float g_anim_refresh_s = 0.0f;   /* one refresh in seconds; 0 = unknown */
+static int   g_anim_snap_on = 0;
+static float g_anim_snap_carry = 0.0f;
+
+static void anim_snap_init(void) {
+    float hz = 0.0f;
+    if (sceDisplayGetRefreshRate(&hz) < 0 || !(hz > 50.0f && hz < 70.0f)) {
+        hz = 59.94006f;
     }
+    g_anim_refresh_s = 1.0f / hz;
 
-    /* Runs AFTER the real NewFrame has written mFrameTime/mActualFrameTime and
-     * BEFORE the rest of the loop consumes them -- the only point where the 0.1s
-     * clamp can still be repaired for the frame it applies to. On frames the
-     * engine timed correctly this is a no-op (see metrics_force_animation_dt). */
+    const McsmCfg *c = mcsm_cfg();
+    const int whole_cap = c->fps_cap == 15 || c->fps_cap == 20 || c->fps_cap == 30 || c->fps_cap == 60;
+    g_anim_snap_on = c->anim_dt_snap && c->vsync && whole_cap;
+    if (c->anim_dt_snap && !g_anim_snap_on) {
+        l_warn("ANIM: anim_dt_snap ignored: needs vsync on and fps_cap 60, 30, 20 or 15 "
+               "(vsync=%d fps_cap=%d)", c->vsync, c->fps_cap);
+    }
+    l_info("ANIM: refresh %.3f Hz, frame-delta snapping %s", hz,
+           g_anim_snap_on ? "ON (anim_dt_snap)" : "off");
+}
+
+#ifdef DEBUG_SOLOADER
+/* How far the engine's own deltas sit from the refresh grid, before any change. */
+static void anim_snap_stats(float ft) {
+    static uint32_t n = 0, on_grid = 0, near_grid = 0, off_grid = 0;
+    static uint32_t dev_sum_us = 0, dev_max_us = 0;
+    const float v = g_anim_refresh_s;
+    const int k = (int)(ft / v + 0.5f);
+    float dev = ft - (float)k * v;
+    if (dev < 0.0f) dev = -dev;
+    const uint32_t dev_us = (uint32_t)(dev * 1000000.0f);
+    n++;
+    if (k >= 1 && dev_us < 1000u) {
+        on_grid++;
+    } else if (k >= 1 && dev <= ANIM_SNAP_TOLERANCE * v) {
+        near_grid++;
+    } else {
+        off_grid++;
+    }
+    dev_sum_us += dev_us;
+    if (dev_us > dev_max_us) dev_max_us = dev_us;
+    if (n == 512u) {
+        l_info("ANIMDT: last %u frames: within 1ms of the refresh grid=%u, within %.1fms=%u, "
+               "off grid=%u, mean offset=%uus, max=%uus, snapping %s",
+               n, on_grid, ANIM_SNAP_TOLERANCE * v * 1000.0f, near_grid, off_grid,
+               dev_sum_us / n, dev_max_us, g_anim_snap_on ? "on" : "off");
+        n = on_grid = near_grid = off_grid = dev_sum_us = dev_max_us = 0;
+    }
+}
+#endif
+
+/* An ordinary frame: the engine did not clamp it. Returns 1 with *out set when its
+ * delta should change. Both clocks are equal on such a frame and stay equal. */
+static int anim_snap_frame(float ft, float aft, float *out) {
+    const float v = g_anim_refresh_s;
+    if (v <= 0.0f) {
+        return 0;
+    }
+    const float skew = ft - aft;
+    if (skew > 0.00005f || skew < -0.00005f || ft < 0.5f * v || ft > ANIM_ENGINE_CLAMP_SECONDS) {
+        g_anim_snap_carry = 0.0f;   /* the engine chose this delta itself: leave it */
+        return 0;
+    }
+#ifdef DEBUG_SOLOADER
+    anim_snap_stats(ft);
+#endif
+    if (!g_anim_snap_on) {
+        return 0;
+    }
+    const float want = ft + g_anim_snap_carry;
+    const int k = (int)(want / v + 0.5f);
+    const float grid = (float)k * v;
+    const float err = want - grid;
+    const float tol = ANIM_SNAP_TOLERANCE * v;
+    if (k >= 1 && err <= tol && err >= -tol) {
+        g_anim_snap_carry = err;
+        *out = grid;
+    } else {
+        g_anim_snap_carry = 0.0f;   /* off the grid: pay back what was carried */
+        *out = want;
+    }
+    return *out != ft;
+}
+
+/* Only adjust normal gameplay. Never override pause, fixed-step work, a
+ * resume rebase, or a deliberate time scale. Reuse the PC permanent trampoline. */
+__attribute__((optimize("no-fast-math")))
+static int adjust_animation_delta(void) {
+    const MetricsDiagState *m=&g_metrics_diag;
+    if (!g_boot_scene_active || !m->initialized || !m->frame_time ||
+        !m->actual_frame_time || !m->total_time || !mcsm_cfg()->anim_dt_repair ||
+        mcsm_animation_clock_repaired() || (m->scale && *m->scale!=1.0f) ||
+        (m->fixed_time_step && *m->fixed_time_step>0.0f) ||
+        (m->reset && *m->reset)) {
+        g_anim_snap_carry=0;
+        return 0;
+    }
+    const float ft=*m->frame_time, actual=*m->actual_frame_time;
+    float next=ft;
+    if(!float_bits_finite(ft) || !float_bits_finite(actual) || ft<=0 || actual<=0) {
+        g_anim_snap_carry=0;
+        return 0;
+    }
+    if(actual>ANIM_LOAD_SECONDS) {
+        g_anim_snap_carry=0;
+        if(!anim_safe_dt_is_clamped(ft))return 0;
+        *m->actual_frame_time=ft;
+        return 1;
+    }
+    if(actual>ANIM_ENGINE_CLAMP_SECONDS+0.0005f && anim_safe_dt_is_clamped(ft)) {
+        g_anim_snap_carry=0;
+        next=actual<ANIM_HITCH_MAX_SECONDS ? actual : ANIM_HITCH_MAX_SECONDS;
+    } else if(anim_snap_frame(ft,actual,&next)) {
+        *m->actual_frame_time=next;
+    } else return 0;
+    *m->frame_time=next;
+    if(*m->total_time>=ft)*m->total_time+=next-ft;
+    return 1;
+}
+
+static void hook_metrics_new_frame(uint32_t min_frame_time_bits) {
+    mcsm_animation_clock_begin_frame();
+    MCSM_DIAG_COUNTER(count);
+    typedef void (*metrics_new_frame_raw_fn)(uint32_t);
+    ((metrics_new_frame_raw_fn)g_metrics_new_frame_tramp)(min_frame_time_bits);
+
+    const int adjusted=adjust_animation_delta();
     const float engine_ft = g_metrics_diag.frame_time ? *g_metrics_diag.frame_time : 0.0f;
     const float engine_aft = g_metrics_diag.actual_frame_time ? *g_metrics_diag.actual_frame_time : 0.0f;
-    const float fixed_dt = animation_governor_update(engine_ft, engine_aft, "newframe", count);
-    metrics_force_animation_dt(fixed_dt, "newframe", count);
+    const float scale = g_metrics_diag.scale ? *g_metrics_diag.scale : 1.0f;
+    mcsm_animation_clock_observe(engine_ft, engine_aft);
+    mcsm_perf_timing(engine_ft, engine_aft, scale, adjusted || mcsm_animation_clock_repaired());
 
     metrics_diag_tick(count, "newframe");
 }
@@ -2680,14 +2839,15 @@ static void hook_metrics_new_frame(uint32_t min_frame_time_bits) {
 static void hook_gameengine_loop(void) {
     static uint32_t count = 0;
 
+    /* Before native frame work/locks: do not force the engine active while the
+     * OS is suspending. The render owner can finish its current submission. */
+    extern void mcsm_lifecycle_wait_foreground(void);
+    mcsm_lifecycle_wait_foreground();
+
     count++;
-    if ((count & 0x0fU) == 1U) {
-        force_animation_runtime_flags("loop");
-    }
 
     force_application_active("loop-pre");
     force_native_render_dimensions("loop-pre");
-    metrics_diag_tick(count, "pre");
     /* DIP PROFILER: time the actual engine sim work (excludes our frame pace).
      * If the sim loop itself spikes (>22ms) the bottleneck is engine-side
      * logic/animation, not rendering. Keep this to severe spikes only; logging
@@ -2702,52 +2862,61 @@ static void hook_gameengine_loop(void) {
     if (measure_sim < 0) measure_sim = mcsm_cfg()->clock_adaptive ? 1 : 0;
 #endif
     const uint64_t sim_t0 = measure_sim ? sceKernelGetSystemTimeWide() : 0;
+#ifdef DEBUG_SOLOADER
+    extern unsigned mcsm_perf_total[PERF_COUNT][4];
+    unsigned io_before[2][4], swaps_before = mcsm_perf_total[PERF_SWAP][0];
+    memcpy(io_before[0], mcsm_perf_total[PERF_ASSET_READ], sizeof(io_before[0]));
+    memcpy(io_before[1], mcsm_perf_total[PERF_DECOMPRESS], sizeof(io_before[1]));
+#endif
+    const uint64_t perf_sim=mcsm_perf_begin(PERF_SIM);
+    mcsm_property_watch_frame();
+    mcsm_load_wait_frame();
     SO_CONTINUE_VOID(g_hook_gameengine_loop);
+    mcsm_perf_end(PERF_SIM,perf_sim,0);
     const uint32_t sim_us = measure_sim
                           ? (uint32_t)(sceKernelGetSystemTimeWide() - sim_t0)
                           : 0u;
     /* Feed the pure sim-work cost to the adaptive ARM-clock governor (battery):
      * downclock when scenes are light, jump to the ceiling the moment they aren't. */
     mcsm_clock_governor_tick(sim_us);
-    /* DIAG: log gameplay CPU-sim cost on dips (>20ms), throttled. Compare against
+    /* DIAG: GameEngine::Loop includes render submission, so >20ms is NORMAL at this
+     * port's 30 Hz target.  r167 wrote 1,092 DIP-SIM lines in 12 minutes and the
+     * synchronous diagnostic I/O became part of the stutter it was measuring.  Keep
+     * every true hard stall and sample only materially late ordinary frames. Compare
      * DIP-RENDER dt for the same frames: sim≈dt => CPU-bound; sim<<dt => GPU/VRAM-bound. */
 #ifdef DEBUG_SOLOADER
     { const uint32_t sim_ms = sim_us / 1000U;
       static unsigned s_simc = 0;
-      if (sim_ms > 20U && (s_simc++ & 0xFU) == 0U) l_info("DIP-SIM frame=%u work=%ums", count, sim_ms); }
+      if (sim_ms >= 250U || (sim_ms > 40U && (s_simc++ & 0x3FU) == 0U))
+          l_info("DIP-SIM frame=%u work=%ums", count, sim_ms);
+      if (sim_ms >= 700U) {
+          const unsigned *a = mcsm_perf_total[PERF_ASSET_READ], *d = mcsm_perf_total[PERF_DECOMPRESS];
+          l_info("LOADCOST: %u ms: %u reads %u KB, reading during %u ms (sum %u); %u unpacked to %u KB, unpacking during %u ms (sum %u); %u pictures",
+                 sim_ms, a[0] - io_before[0][0], (a[2] - io_before[0][2]) >> 10, (a[3] - io_before[0][3]) / 1000u, (a[1] - io_before[0][1]) / 1000u,
+                 d[0] - io_before[1][0], (d[2] - io_before[1][2]) >> 10, (d[3] - io_before[1][3]) / 1000u, (d[1] - io_before[1][1]) / 1000u,
+                 mcsm_perf_total[PERF_SWAP][0] - swaps_before);
+      } }
 #endif
     force_application_active("loop-post");
-    force_native_render_dimensions("loop-post");
-    metrics_diag_tick(count, "post");
-    /* Only when the repair is explicitly enabled. With anim_dt_repair = 0 the
-     * loader must not write the engine's timing state from here either -- leaving
-     * this call unguarded would have kept rewriting mFrameTime every frame while
-     * the log claimed NewFrame was left native. */
-    if (mcsm_cfg()->anim_dt_repair) {
-        metrics_force_animation_dt(
-            animation_governor_current_or_repair(
-                g_metrics_diag.frame_time ? *g_metrics_diag.frame_time : 0.0f,
-                g_metrics_diag.actual_frame_time ? *g_metrics_diag.actual_frame_time : 0.0f),
-            "loop-post",
-            count);
-    }
     /* The render presenter is the only frame-rate gate. Sleeping the simulation
      * here as well stacked two independent caps; a small vblank miss at 30 FPS
      * became a 3-vblank/20 FPS frame and starved animation preparation. */
 }
 
+#ifdef DEBUG_SOLOADER
 static void hook_gameengine_render(void) {
-    force_native_render_dimensions("render-enter");
     const uint64_t r_t0 = MCSM_PHASE_T0();
+    const uint64_t perf_render=mcsm_perf_begin(PERF_RENDER);
     SO_CONTINUE_VOID(g_hook_gameengine_render);
+    mcsm_perf_end(PERF_RENDER,perf_render,0);
     MCSM_PHASE_ADD(g_render_us, g_render_n, r_t0);
-    force_native_render_dimensions("render-exit");
 }
+
+#endif
 
 static int hook_renderdevice_begin_frame(void) {
     force_native_render_dimensions("begin-frame-pre");
     int ret = SO_CONTINUE(int, g_hook_render_begin_frame);
-    force_native_render_dimensions("begin-frame-post");
     return ret;
 }
 
@@ -2897,27 +3066,13 @@ __attribute__((naked)) static int hook_sdl_wait_event_timeout_real(void *event, 
 }
 
 static int hook_renderframe_execute(void *self, void *other_frame) {
-    int ret;
-    if (g_renderframe_execute_tramp) {
-        ret = ((int (*)(void *, void *))g_renderframe_execute_tramp)(self, other_frame);
-    } else {
-        ret = SO_CONTINUE(int, g_hook_renderframe_execute, self, other_frame);
-    }
+    int ret = ((int (*)(void *, void *))g_renderframe_execute_tramp)(self, other_frame);
     /* Bootstrap needs forced presents to escape the historical black-screen
      * path. After the first real scene render, leave the frame pairing exactly
      * as the engine requested; replacing the paired overlay frame with NULL
      * produced live RenderScene calls but unstable color-only output. */
     int forced = (!ret && !g_boot_scene_active) ? 1 : ret;
     return forced;
-}
-
-static void hook_gamerender_render_frame(void) {
-    force_native_render_dimensions("game-render-frame");
-    if (g_gamerender_render_frame_tramp) {
-        ((void (*)(void))g_gamerender_render_frame_tramp)();
-    } else {
-        SO_CONTINUE_VOID(g_hook_gamerender_render_frame);
-    }
 }
 
 static void hook_gamerender_render_scene(void *scene_ctx, const void *params) {
@@ -2927,81 +3082,7 @@ static void hook_gamerender_render_scene(void *scene_ctx, const void *params) {
         launch_state_mark_scene_active();
     }
     force_native_render_dimensions("game-render-scene");
-    if (g_gamerender_render_scene_tramp) {
-        ((void (*)(void *, const void *))g_gamerender_render_scene_tramp)(scene_ctx, params);
-    } else {
-        SO_CONTINUE_VOID(g_hook_gamerender_render_scene, scene_ctx, params);
-    }
-}
-
-static int playback_dt_is_usable(float value) {
-    return float_bits_finite(value) && value > 0.0001f && value < 1.0f;
-}
-
-static void hook_playback_controller_update(uint32_t frame_time_bits,
-                                            uint32_t actual_frame_time_bits) {
-    /* Explicit animation-rate control: on non-Nth frames, accumulate
-     * this frame's dt and SKIP the whole update (controllers don't advance); on the
-     * Nth frame, run the update with the accumulated dt so wall-clock speed stays
-     * correct. It is never applied during boot. There is deliberately no hidden
-     * engage/release governor: `anim_rate = 2|3` means exactly what the user chose,
-     * while the default `1` leaves every animation update intact. */
-    {
-        const int rate = mcsm_anim_rate();
-        static uint32_t phase = 0;
-        static float acc_ft = 0.0f, acc_aft = 0.0f;
-        if (rate > 1 && g_boot_scene_active) {
-            acc_ft  += float_from_bits(frame_time_bits);
-            acc_aft += float_from_bits(actual_frame_time_bits);
-            if ((++phase % (uint32_t)rate) != 0u) {
-                return;   /* skip: hook stays armed, controllers hold this frame */
-            }
-            frame_time_bits        = float_bits(acc_ft);
-            actual_frame_time_bits = float_bits(acc_aft);
-            acc_ft = 0.0f; acc_aft = 0.0f;
-        } else {
-            phase = 0;
-            acc_ft = 0.0f;
-            acc_aft = 0.0f;
-        }
-    }
-
-    MCSM_DIAG_COUNTER(count);
-
-    uint32_t out_frame_bits = frame_time_bits;
-    uint32_t out_actual_bits = actual_frame_time_bits;
-
-    /* Do not rewrite either channel. Shipped engine code selects between the
-     * safe frame delta and actual wall-clock delta per controller. Keeping that
-     * distinction is what lets facial/audio controllers catch up after a hitch
-     * without flinging ordinary body animation forward. The optional anim_rate
-     * block above has already accumulated the original pair when explicitly used. */
-
-    /* libGameEngine was built softfp, so these float arguments arrive in r0/r1.
-     * Keep both hook entry and original call in integer registers and only
-     * reinterpret the bits locally for validation. */
-    typedef void (*playback_update_raw_fn)(uint32_t, uint32_t);
-    const uint64_t t0_pbc = MCSM_PHASE_T0();
-    if (g_playback_controller_update_tramp) {
-        ((playback_update_raw_fn)g_playback_controller_update_tramp)(out_frame_bits,
-                                                                     out_actual_bits);
-    } else {
-        kuKernelCpuUnrestrictedMemcpy((void *)g_hook_playback_controller_update.addr,
-                                      g_hook_playback_controller_update.orig_instr,
-                                      sizeof(g_hook_playback_controller_update.orig_instr));
-        kuKernelFlushCaches((void *)g_hook_playback_controller_update.addr,
-                            sizeof(g_hook_playback_controller_update.orig_instr));
-        playback_update_raw_fn fn = g_hook_playback_controller_update.thumb_addr
-            ? (playback_update_raw_fn)g_hook_playback_controller_update.thumb_addr
-            : (playback_update_raw_fn)g_hook_playback_controller_update.addr;
-        fn(out_frame_bits, out_actual_bits);
-        kuKernelCpuUnrestrictedMemcpy((void *)g_hook_playback_controller_update.addr,
-                                      g_hook_playback_controller_update.patch_instr,
-                                      sizeof(g_hook_playback_controller_update.patch_instr));
-        kuKernelFlushCaches((void *)g_hook_playback_controller_update.addr,
-                            sizeof(g_hook_playback_controller_update.patch_instr));
-    }
-    MCSM_PHASE_ADD(g_pbc_us, g_pbc_n, t0_pbc);
+    ((void (*)(void *, const void *))g_gamerender_render_scene_tramp)(scene_ctx, params);
 }
 
 __attribute__((unused))
@@ -3233,22 +3314,132 @@ static allocate_gl_buffer_fn resolve_allocate_gl_buffer(void) {
  *            bare sceClibMemcpy/sceDmacMemcpy with NO allocation, because
  *            BUFFERS_SPEEDHACK is on) whenever the size has not changed.
  *
- * THREADING: SKINPROBE reports a single, unchanging tid (0x400103D5) for every lock
- * in a session, so this path is single-threaded in practice. Rather than assume it,
- * the tables record the owning thread and any call from a different one falls back
- * to the original malloc/glBufferData path, which is always correct. */
-#define VB_SLOTS 1024u
-typedef struct { void *key; void *cpu; uint32_t cap; } VbCpuSlot;
+ * CPU staging now uses pinned leases, independent of calling thread. GPU size
+ * and spare metadata use one recursive transaction guard. No call-count based
+ * ownership transfer remains. */
+/* r167 reached 91,620 evictions in a 12-minute run.  Eviction is not only a malloc:
+ * it discards the persistent staging buffer just as hard loads introduce thousands of
+ * transient character meshes.  4096 slots cost only 80 KiB across both tables and
+ * keep the hot resident set intact through those loads. */
+#define VB_SLOTS 4096u
+/* ★ mirror_* records that this staging buffer already holds, byte for byte, what
+ * we last uploaded into GL name mirror_name. While that holds, vb_cpu_refresh's
+ * read-back is pure waste: it copies the VBO over a copy of itself. The device
+ * log of 2026-11-01 made that the measurable cost — the slow windows ran 60-105
+ * locks a frame at 135-225 KB, so the read-back alone moved ~200 KB per frame
+ * out of GPU-visible memory for nothing.
+ *
+ * The record is SELF-VALIDATING rather than invalidated by callbacks, because
+ * every path that can make it stale also changes something it stores: storage
+ * rotation and full respecification both move vbo->ptr, a resize changes
+ * vbo->size, a recycled GL name arrives with a different allocation, and a slot
+ * handed to another engine object is caught by the key compare that found it.
+ * mirror_frame bounds the one case none of those catch — a fresh allocation
+ * landing on a freed pointer at the same size — to a few frames, which a buffer
+ * locked every frame always satisfies and a stale slot never does. */
+typedef struct {
+    void *key; void *cpu; uint32_t cap, touched; int locked;
+    void *mirror_ptr; uint32_t mirror_name, mirror_bytes, mirror_frame;
+} VbCpuSlot;
+static uint32_t g_vb_touch_serial;
 static VbCpuSlot g_vb_cpu[VB_SLOTS];
-typedef struct { unsigned int name; uint32_t size; } VbSizeSlot;
+/* A bounded set of native VBO names owns retired allocations. Queue handoffs
+ * are synchronized in vitagl_gc.c. Reusing retired storage avoids serializing
+ * the CPU with the GPU for each animation frame. */
+/* churn counts consecutive frames in which this buffer's bytes differed from
+ * what the GPU already held. Skinned vertex data differs every single frame, so
+ * the full compare below can never pay off for it and is a second whole-buffer
+ * read of GPU-visible memory on top of the upload. Static geometry — index
+ * buffers above all — is the case the compare exists for, and it keeps churn at
+ * zero and so keeps comparing. See the probe in upload_cpu_buffer_measured_body. */
+#define VB_CHURN_LIMIT 8u
+typedef struct { unsigned int name; uint32_t size, churn; unsigned int spare[5]; } VbSizeSlot;
 static VbSizeSlot g_vb_size[VB_SLOTS];
-static SceUID g_vb_owner_tid = -1;
-#ifdef DEBUG_SOLOADER
-static uint32_t g_vb_foreign = 0;
-#endif
-/* Consecutive locks by a thread that is NOT the current table owner. Reset to 0 the
- * moment the owner locks again, so this only climbs while the owner is truly idle. */
-static uint32_t g_vb_steal_run = 0;
+static uint32_t g_vb_spare_bytes;        /* spares for bodies up to VB_SMALL_MAX */
+static uint32_t g_vb_large_bytes;        /* the few bigger ones, e.g. the Wither Storm */
+#define VB_SMALL_MAX 131072u
+#define VB_LARGE_MAX (1024u * 1024u)
+static uint32_t *vb_spare_pool(uint32_t size) { return size > VB_SMALL_MAX ? &g_vb_large_bytes : &g_vb_spare_bytes; }
+static void vb_drop_spares(VbSizeSlot *slot) {
+    for (unsigned i=0;i<5;i++) if (slot->spare[i]) {
+        glDeleteBuffers(1,&slot->spare[i]);slot->spare[i]=0;
+        uint32_t *pool=vb_spare_pool(slot->size);
+        if(*pool>=slot->size)*pool-=slot->size;
+    }
+    mcsm_perf_buffer_pool(g_vb_spare_bytes+g_vb_large_bytes);
+}
+/* CPU metadata is held only for an eight-slot lookup and lease changes.
+ * Allocation and skinning run outside it. A locked lease cannot be replaced,
+ * grown, or freed by another caller, even if its thread is suspended. */
+static atomic_flag g_vb_cpu_guard = ATOMIC_FLAG_INIT;
+/* Bound retained staging, not mesh size. Larger or over-budget requests still
+ * receive a private full-size allocation, released at the same native unlock. */
+#define VB_CPU_BUDGET (8u * 1024u * 1024u)
+#define VB_CPU_MAX_RETAINED VB_LARGE_MAX
+static uint32_t g_vb_cpu_bytes;
+static void vb_cpu_enter(void) {
+    while (atomic_flag_test_and_set_explicit(&g_vb_cpu_guard, memory_order_acquire))
+        sceKernelDelayThread(1);
+}
+static void vb_cpu_leave(void) {
+    atomic_flag_clear_explicit(&g_vb_cpu_guard, memory_order_release);
+}
+
+size_t mcsm_reclaim_idle_staging(void) {
+    _Static_assert(VB_SLOTS % 32u == 0, "whole staging recovery batches");
+    size_t released = 0;
+    /* Called only after a libc allocation failed. Detach in small batches;
+     * never invoke an allocator, logger, GL or kernel wait under this guard.
+     * An in-progress acquire pins its slot BEFORE allocating, so its old
+     * pointer and reserved growth remain protected even on allocation failure.
+     * An unlocked slot owns no published engine pointer. Its next lock obtains
+     * new staging and refreshes the live bytes through vb_cpu_refresh. */
+    for (unsigned first = 0; first < VB_SLOTS; first += 32u) {
+        void *retired[32];
+        unsigned count = 0;
+        if (atomic_flag_test_and_set_explicit(&g_vb_cpu_guard, memory_order_acquire))
+            break; /* another owner, possibly the caller: never wait or recurse */
+        for (unsigned i = first; i < first + 32u; ++i) {
+            VbCpuSlot *slot = &g_vb_cpu[i];
+            if (slot->locked || !slot->cpu) continue;
+            retired[count++] = slot->cpu;
+            released += slot->cap;
+            g_vb_cpu_bytes -= slot->cap;
+            *slot = (VbCpuSlot){0};
+        }
+        vb_cpu_leave();
+        for (unsigned i = 0; i < count; ++i) {
+            free_soloader(retired[i]);
+            mcsm_perf_buffer_event(PERF_VB_CPU_RECLAIMED);
+        }
+    }
+    released += mcsm_kept_release();
+    return released;
+}
+
+/* GL retirement can re-enter forget through glDeleteBuffers. Serialize this
+ * cache with a recursive owner; recursion is only accessed by that owner.
+ * Never hold the CPU metadata guard while entering GL or waiting for the GPU. */
+static atomic_int g_vb_gl_owner;
+static unsigned g_vb_gl_depth;
+static void vb_gl_enter(void) {
+    const int me = sceKernelGetThreadId();
+    if (atomic_load_explicit(&g_vb_gl_owner, memory_order_relaxed) == me) {
+        ++g_vb_gl_depth;
+        return;
+    }
+    int empty = 0;
+    while (!atomic_compare_exchange_weak_explicit(&g_vb_gl_owner, &empty, me,
+                                                  memory_order_acquire, memory_order_relaxed)) {
+        empty = 0;
+        sceKernelDelayThread(1);
+    }
+    g_vb_gl_depth = 1;
+}
+static void vb_gl_leave(void) {
+    if (--g_vb_gl_depth == 0)
+        atomic_store_explicit(&g_vb_gl_owner, 0, memory_order_release);
+}
 
 /* ★ REWRITTEN AFTER THE DEVICE PROVED THE FIRST VERSION INERT (2026-07-30).
  *
@@ -3263,7 +3454,7 @@ static uint32_t g_vb_steal_run = 0;
  * (freeing its buffer) instead of walking the table and eventually failing. That
  * makes the tables self-renewing and O(1) worst case, so a hit rate below 100%
  * costs one realloc rather than disabling the feature. Slots raised to 1024. */
-#define VB_PROBE 4u
+#define VB_PROBE 8u
 
 /* ☠ SCAN THE WHOLE WINDOW FOR A MATCH BEFORE INSERTING. Both tables used to insert
  * at the FIRST FREE slot the moment they saw one, without checking whether the key
@@ -3289,16 +3480,23 @@ static VbCpuSlot *vb_cpu_slot(void *key) {
     VbCpuSlot *freeslot = NULL, *victim = NULL;
     for (uint32_t i = 0; i < VB_PROBE; ++i) {
         VbCpuSlot *s = &g_vb_cpu[(h + i) & (VB_SLOTS - 1u)];
-        if (s->key == key) return s;
+        if (s->key == key) {
+            if (s->locked) return NULL;
+            s->touched = ++g_vb_touch_serial; return s;
+        }
         if (!s->key) { if (!freeslot) freeslot = s; }
-        else if (!victim) victim = s;
+        else if (!s->locked && (!victim ||
+                 (uint32_t)(g_vb_touch_serial - s->touched) >
+                 (uint32_t)(g_vb_touch_serial - victim->touched))) victim = s;
     }
-    if (freeslot) { freeslot->key = key; freeslot->cpu = NULL; freeslot->cap = 0; return freeslot; }
-    /* Evict. Freeing here is safe: the slot is not the live lock (that one matched
-     * above), and unlock only frees a pointer the table does not own. */
-    if (victim->cpu) { free_soloader(victim->cpu); MCSM_VB_DIAG(g_vb_evict++); }
-    victim->key = key; victim->cpu = NULL; victim->cap = 0;
-    return victim;
+    VbCpuSlot *slot = freeslot ? freeslot : victim;
+    if (!slot) return NULL; /* every candidate is still locked: use private staging */
+    if (!freeslot) MCSM_VB_DIAG(g_vb_evict++);
+    /* Keep the allocation when a streamed object replaces an old key. The next
+     * lock only grows it if necessary, avoiding long-session malloc/free churn. */
+    slot->key = key;
+    slot->touched = ++g_vb_touch_serial;
+    return slot;
 }
 /* ☠ MUST be called when a GL buffer name is deleted. The size table is keyed on the
  * GL NAME and its entries used to live for the whole process, but GL RECYCLES deleted
@@ -3312,6 +3510,7 @@ static VbCpuSlot *vb_cpu_slot(void *key) {
  * name, so a deleted GL buffer says nothing about it.) */
 void mcsm_vb_forget_gl_buffer(unsigned int name) {
     if (!name) return;
+    vb_gl_enter();
     uint32_t h = name; h ^= h >> 16; h *= 0x7feb352du; h ^= h >> 15;
     /* Clears EVERY match in the window, not just the first. vb_size_slot can no
      * longer create a duplicate, but this is the guard that stands between a
@@ -3319,8 +3518,9 @@ void mcsm_vb_forget_gl_buffer(unsigned int name) {
      * the insert path staying correct. */
     for (uint32_t i = 0; i < VB_PROBE; ++i) {   /* mirror vb_size_slot's hash+probe */
         VbSizeSlot *s = &g_vb_size[(h + i) & (VB_SLOTS - 1u)];
-        if (s->name == name) { s->name = 0; s->size = 0; }
+        if (s->name == name) { vb_drop_spares(s);s->name = 0; s->size = 0; }
     }
+    vb_gl_leave();
 }
 
 /* PURE lookup: never inserts, never evicts, never frees. Unlock needs to answer
@@ -3351,103 +3551,410 @@ static VbSizeSlot *vb_size_slot(unsigned int name) {
         if (!s->name) { if (!freeslot) freeslot = s; }
         else if (!victim) victim = s;
     }
-    if (freeslot) { freeslot->name = name; freeslot->size = 0; return freeslot; }
-    victim->name = name; victim->size = 0;   /* forces one full respecify, then hits */
+    if (freeslot) { freeslot->name = name; freeslot->size = 0; freeslot->churn = 0; return freeslot; }
+    vb_drop_spares(victim);
+    victim->name = name; victim->size = 0; victim->churn = 0;   /* forces one full respecify, then hits */
     return victim;
 }
-/* Are we the thread that owns the staging tables?
- *
- * ☠ "FIRST CALLER CLAIMS THEM" WAS WRONG, AND IT COST 256 MALLOCS PER FRAME.
- * Device evidence (r82, heavy scene): SKINPROBE reported malloc/f=256 and reuse=0 --
- * i.e. the reuse path this gate protects NEVER ran -- alongside 16204 warnings, all
- * identical: `lock from foreign tid 0x400103D5 (owner 0x400101F5)`. Exactly ONE
- * foreign tid in the whole session. The first PlatformLock of a run happens on an
- * init-time thread, which claimed the tables permanently; every REAL lock then came
- * from the render thread and was rejected, falling through to a raw malloc/free pair
- * per skinned mesh per frame.
- *
- * Fix: ownership is now TRANSFERABLE. A thread that is consistently doing the locking
- * takes the tables over from an owner that has gone quiet. The counter resets whenever
- * the incumbent owner locks, so a genuinely contended pattern (two threads alternating)
- * never reaches the threshold and both keep using the safe malloc path -- the tables
- * are still only ever touched by one thread at a time, which is what makes them safe
- * without a lock. Only a persistently absent owner is displaced. */
-#define VB_STEAL_AFTER 64u   /* consecutive foreign locks before ownership moves */
-
-/* ☠ CALL vb_thread_claim() EXACTLY ONCE PER LOCK. It is the side-effecting half --
- * it counts foreign locks and can transfer ownership -- so calling it again later in
- * the same lock/unlock cycle inflates both the counter and the steal rate. It used to
- * be called three times per vertex buffer (lock, upload, unlock), which made
- * VB_STEAL_AFTER mean 21 locks rather than 64, tripled the reported `foreign=` count,
- * and, worse, let ownership move BETWEEN a lock and its unlock: the unlocking thread
- * would then see itself as a non-owner, conclude the staging buffer was its own
- * malloc, and free a pointer the table still holds -- a dangling table entry handed
- * straight to the next lock of that buffer.
- * Everywhere else asks vb_thread_is_owner(), or (at unlock) does not ask at all and
- * uses vb_cpu_find() to answer the only question that actually matters: is this
- * pointer ours to free? */
-/* ☠ THIS DOES THE SYSCALL, AND IT HAS TO. A cached "am I the owner" flag was tried
- * on 2026-07-31 to save ~525 sceKernelGetThreadId() calls a frame, and it was WRONG
- * in two ways that only a release review caught:
- *   - vb_thread_claim() runs inside PlatformLock's `if (!ptr)` branch, so a re-lock
- *     (ptr already set) never refreshes the flag -- the upload then consumed a verdict
- *     from an EARLIER lock cycle;
- *   - the T3IndexBuffer path never calls vb_thread_claim() at all, yet its unlock goes
- *     through upload_cpu_buffer() and read the flag anyway -- so index uploads used
- *     whatever the last VERTEX lock happened to leave behind.
- * The flag gates use of g_vb_size, which drives the no-allocation glBufferSubData
- * path. A wrongly-affirmative answer from a foreign thread is precisely the race this
- * gate exists to prevent, and that path is memory-unsafe when the bookkeeping is
- * wrong. A kernel round-trip per upload is the price of the guarantee.
- *
- * The saving that DID survive is the third call site: unlock no longer asks "am I the
- * owner" at all, because vb_cpu_find() answers the only question it actually has --
- * is this pointer ours to free -- which is a property of the pointer, not the caller. */
-static int vb_thread_is_owner(void) {
-    return g_vb_owner_tid == sceKernelGetThreadId();
+/* Reserve under the metadata guard, then allocate while the slot is pinned.
+ * Hits require no thread-ID syscall. A collision with eight live leases uses
+ * private staging and leaves every existing engine pointer valid. */
+static void *vb_cpu_acquire(void *key, size_t bytes) {
+    if (bytes > VB_CPU_MAX_RETAINED) return malloc_soloader(bytes);
+    vb_cpu_enter();
+    VbCpuSlot *slot = vb_cpu_slot(key);
+    uint32_t extra = slot && bytes > slot->cap ? (uint32_t)bytes - slot->cap : 0;
+    if (!slot || extra > VB_CPU_BUDGET - g_vb_cpu_bytes) {
+        vb_cpu_leave();
+        return malloc_soloader(bytes);
+    }
+    slot->locked = 1;
+    void *ptr = slot->cpu;
+    const uint32_t old_cap = slot->cap;
+    uint32_t cap = old_cap;
+    g_vb_cpu_bytes += extra; /* reserve before releasing metadata */
+    vb_cpu_leave();
+    if (!extra && !(cap > 65536u && bytes <= cap / 4u)) {
+        MCSM_VB_DIAG(g_vb_reuse++);
+        return ptr;
+    }
+    if (cap > 65536u && bytes <= cap / 4u) {
+        void *smaller = realloc_soloader(ptr, bytes);
+        if (smaller) { ptr = smaller; cap = (uint32_t)bytes; }
+    }
+    if (cap < bytes) {
+        void *grown = ptr ? realloc_soloader(ptr, bytes) : malloc_soloader(bytes);
+        if (!grown) {
+            vb_cpu_enter();
+            g_vb_cpu_bytes -= extra + old_cap - cap;
+            slot->cpu = ptr; slot->cap = cap; slot->locked = 0;
+            vb_cpu_leave();
+            return NULL;
+        }
+        ptr = grown; cap = (uint32_t)bytes;
+        MCSM_VB_DIAG(g_vb_mallocs++);
+    } else {
+        MCSM_VB_DIAG(g_vb_reuse++);
+    }
+    vb_cpu_enter();
+    g_vb_cpu_bytes -= extra + old_cap - cap;
+    slot->cpu = ptr; slot->cap = cap;
+    vb_cpu_leave();
+    return ptr;
+}
+static void vb_cpu_release(void *key, void *ptr) {
+    if (!ptr) return;
+    vb_cpu_enter();
+    VbCpuSlot *slot = vb_cpu_find(key);
+    const int cached = slot && slot->cpu == ptr;
+    if (cached) slot->locked = 0;
+    vb_cpu_leave();
+    if (!cached) free_soloader(ptr);
 }
 
-static int vb_thread_claim(void) {
-    SceUID me = sceKernelGetThreadId();
-    if (g_vb_owner_tid == -1) { g_vb_owner_tid = me; return 1; }
-    if (g_vb_owner_tid == me) { g_vb_steal_run = 0; return 1; }
+/* The installed vitaGL archive is built with BUFFERS_SPEEDHACK.  Its
+ * glNamedBufferSubData is a bare memcpy into the existing GPU-visible allocation and
+ * deliberately ignores vbo::last_frame.  That is fast only while the GPU is caught
+ * up; under a hard load the CPU overwrites skinned vertices that an older queued draw
+ * is still consuming, which presents as detached/exploded character models.
+ *
+ * Buffer names in this vitaGL build are vbo pointers (confirmed from the exact r167
+ * archive); last_frame is the u32 at +12 and vgl_framecount is a public global in the
+ * same archive.  Synchronise once before the first recent in-place upload of a frame.
+ * The 30 Hz presenter normally gives the GPU enough time, so this fence is usually an
+ * already-satisfied check; when the GPU really is behind it waits instead of corrupting
+ * geometry.  A buffer drawn again after that fence (last_frame == current frame) gets
+ * another fence before a same-frame rewrite.
+ *
+ * After the fence, mark this buffer unused exactly as vitaGL's own safe update/unmap
+ * paths do.  This is valid because every command that referenced the old contents has
+ * completed, and the next draw writes the current frame back into last_frame. */
+typedef struct VglVboPrefix {
+    void    *ptr;
+    uint32_t size;
+    uint32_t flags_or_alloc;
+    uint32_t last_frame;
+} VglVboPrefix;
+_Static_assert(sizeof(VglVboPrefix)==16,"pinned vitaGL buffer prefix");
+typedef struct { VglVboPrefix storage; uint32_t mapped_and_padding; } VglOwnedVbo;
+_Static_assert(sizeof(VglOwnedVbo)==20,"pinned glGenBuffers allocation size");
 
-#ifdef DEBUG_SOLOADER
-    g_vb_foreign++;
-#endif
-    if (++g_vb_steal_run >= VB_STEAL_AFTER) {
-        /* The incumbent has not locked once in VB_STEAL_AFTER consecutive locks.
-         * Take the tables and LEAVE THE EXISTING ENTRIES ALONE.
-         *
-         * ☠ An earlier version freed every cached buffer here "so the new owner
-         * cannot hand out a stale one". That was a use-after-free waiting to happen:
-         * these pointers are given to the engine by writing them into the
-         * T3VertexBuffer at u32[0xd0/4], and by design the slot RETAINS the pointer
-         * across unlock (unlock only clears the engine's copy). If the previous owner
-         * were between its PlatformLock and PlatformUnlock at the moment of transfer,
-         * its live staging buffer would be freed underneath it and the engine would
-         * skin vertices into freed memory. vb_thread_ok() is deliberately lock-free,
-         * so nothing orders those two threads.
-         * Keeping the entries is safe AND correct: slots are keyed on the buffer's
-         * own `self` pointer so the new owner can only reach an entry by presenting
-         * the same object, and the existing `slot->cap < bytes` growth check already
-         * handles an entry sized for different traffic. */
-        l_info("VBOPT: staging tables move 0x%08X -> 0x%08X after %u consecutive "
-               "foreign locks (was costing a malloc per lock)",
-               (unsigned)g_vb_owner_tid, (unsigned)me, VB_STEAL_AFTER);
-        g_vb_owner_tid = me;
-        g_vb_steal_run = 0;
+/* Full frame-list updates can upload their existing immutable source directly.
+ * A later CPU lock (including a partial write) still needs the latest bytes.
+ * Refresh staging on every new CPU lock, whether cached or private. A recycled
+ * object/name or evicted cache entry cannot make old CPU bytes appear current.
+ * No CPU metadata guard is held here. The caller owns the live engine resource;
+ * the GL guard protects loader storage rotation. GPU use is read-only, so
+ * reading this storage needs no GPU fence.
+ * Missing/different-size storage is the original first-allocation case: the
+ * caller still receives writable staging, without reading outside a VBO.
+ * Copy only the overlap if a buffer grew; untouched new bytes remain native.
+ * The source is copied synchronously and never retained beyond this call. */
+/* Trust a mirror only while every field it stored still describes this buffer,
+ * and only for a few frames (see the VbCpuSlot comment). Read under the CPU
+ * metadata guard, like every other slot field. */
+#define VB_MIRROR_MAX_AGE 4u
+extern uint32_t vgl_framecount;
+static int vb_mirror_current(void *key, const void *vbo_ptr, uint32_t name, size_t bytes) {
+    vb_cpu_enter();
+    const VbCpuSlot *slot = vb_cpu_find(key);
+    const int fresh = slot && slot->mirror_name == name &&
+                      slot->mirror_ptr == vbo_ptr &&
+                      slot->mirror_bytes == (uint32_t)bytes &&
+                      (uint32_t)(vgl_framecount - slot->mirror_frame) <= VB_MIRROR_MAX_AGE;
+    vb_cpu_leave();
+    return fresh;
+}
+
+/* Record staging as a faithful mirror of what now sits in the VBO. Called only
+ * after a successful full-buffer upload, and reading vbo->ptr AFTER it, because
+ * a respecify or a storage rotation moves that pointer. */
+static void vb_mirror_publish(void *key, void *cpu, uint32_t name, size_t bytes) {
+    if (!name || !cpu || !bytes || bytes > UINT32_MAX) return;
+    const void *vbo_ptr = ((const VglVboPrefix *)(uintptr_t)name)->ptr;
+    vb_cpu_enter();
+    VbCpuSlot *slot = vb_cpu_find(key);
+    /* Only the slot that still owns this staging buffer may claim it. A private
+     * over-budget allocation (cpu != slot->cpu) is freed at unlock and must not
+     * leave a record behind. */
+    if (slot && slot->cpu == cpu) {
+        slot->mirror_ptr = (void *)vbo_ptr;
+        slot->mirror_name = name;
+        slot->mirror_bytes = (uint32_t)bytes;
+        slot->mirror_frame = vgl_framecount;
+    }
+    vb_cpu_leave();
+}
+
+static void vb_cpu_refresh(void *key, void *ptr, size_t bytes) {
+    if (!ptr || !bytes) return;
+    const uint32_t name = ((const uint32_t *)key)[0x20 / 4];
+    if (!name) return;
+    vb_gl_enter();
+    const VglVboPrefix *vbo = (const VglVboPrefix *)(uintptr_t)name;
+    const size_t available = vbo->size < bytes ? vbo->size : bytes;
+    if (vbo->ptr && available && !vb_mirror_current(key, vbo->ptr, name, bytes)) {
+        memcpy(ptr, vbo->ptr, available);
+        mcsm_perf_buffer_event(PERF_VB_CPU_REFRESH);
+    } else if (vbo->ptr && available) {
+        mcsm_perf_buffer_event(PERF_VB_MIRROR_HIT);
+    }
+    vb_gl_leave();
+}
+
+extern uint32_t vgl_framecount;
+#define VGL_BUFFER_FRAME_PURGE_FREQ 4u
+#define VGL_BUFFER_NOT_USED UINT32_MAX
+static uint32_t g_vb_last_gpu_sync_frame = UINT32_MAX;
+static int g_vb_gpu_sync_valid;
+static uint32_t g_vb_completed_before;
+static int g_vb_completion_valid;
+
+/* A completed fence also retires storage from earlier frames. Do not treat
+ * same-frame storage as safe: a draw may have used it after that fence. */
+static int vb_storage_idle(const VglVboPrefix *vbo, uint32_t frame) {
+    const uint32_t last = vbo->last_frame;
+    if (last == VGL_BUFFER_NOT_USED) return 1;
+    const uint32_t age = frame - last;
+    if (age > VGL_BUFFER_FRAME_PURGE_FREQ) return 1;
+    if (g_vb_completion_valid && age > frame - g_vb_completed_before) {
+        mcsm_perf_buffer_event(PERF_VB_GPU_COMPLETED);
         return 1;
     }
-#ifdef DEBUG_SOLOADER
-    if ((g_vb_foreign & 0xFFu) == 0u)
-        l_warn("VBOPT: lock from foreign tid 0x%08X (owner 0x%08X) — using the "
-               "malloc path for it (#%u)", (unsigned)me, (unsigned)g_vb_owner_tid, g_vb_foreign);
-#endif
+    const uint32_t sync_age = frame - g_vb_last_gpu_sync_frame;
+    return g_vb_gpu_sync_valid && sync_age <= VGL_BUFFER_FRAME_PURGE_FREQ && age > sync_age;
+}
+
+#define VB_SPARE_BUDGET (6u * 1024u * 1024u)
+/* A crowd writes 2 MB of vertices per frame and needs three sets of them. With
+ * 6 MB for all, every camera cut to another group ended in whole-GPU waits of
+ * about 100 ms per frame while 60 MB of graphics memory lay idle (r347 on a
+ * Vita, EnderCon). So the pool may grow while that much stays free, and goes
+ * back to 6 MB when something else needs the memory. */
+#define VB_SPARE_WIDE (20u * 1024u * 1024u)
+#define VB_SPARE_RESERVE (12u * 1024u * 1024u)
+/* Bodies above 128 KB used to be refused here, and the Wither Storm (724 KB)
+ * then stopped the CPU until the GPU had finished everything, every frame. They
+ * get their own budget so they cannot push out the ordinary characters, and
+ * only while the graphics memory keeps a reserve. */
+#define VB_LARGE_BUDGET (12u * 1024u * 1024u)
+#define VB_LARGE_RESERVE (4u * 1024u * 1024u)
+#define VB_LARGE_SPARES 3u
+/* Private rings can hoard idle storage while another mesh falls back to a
+ * whole-GPU fence. Borrow only exact-sized, confirmed-idle surplus and leave
+ * the donor at least one idle spare. Live buffers are never candidates.
+ * Bound work to 32 slots/request, 256 slots and eight transfers/frame; no
+ * allocation, deletion, waiting or pool growth. All ownership changes occur
+ * under the existing GL transaction guard. */
+static GLuint vb_borrow_idle_spare(const VbSizeSlot *request, uint32_t frame) {
+    static uint32_t cursor, scan_frame;
+    static unsigned examined, transferred;
+    if (scan_frame != frame) {
+        scan_frame = frame; examined = 0; transferred = 0;
+    }
+    if (examined >= 256u || transferred >= 8u) return 0;
+    mcsm_perf_buffer_event(PERF_VB_SURPLUS_SCAN);
+    for (unsigned n = 0; n < 32u && examined < 256u; ++n, ++examined) {
+        VbSizeSlot *donor = &g_vb_size[cursor++ & (VB_SLOTS - 1u)];
+        if (donor == request || donor->size != request->size) continue;
+        unsigned idle = 0;
+        for (unsigned i = 0; i < 5u; ++i) {
+            GLuint name = donor->spare[i];
+            if (!name) continue;
+            const VglVboPrefix *vbo = (const VglVboPrefix *)(uintptr_t)name;
+            if (!vbo->ptr || vbo->size != request->size || !vb_storage_idle(vbo, frame)) continue;
+            if (++idle < 2u) continue; /* reserve one idle allocation for donor */
+            donor->spare[i] = 0;
+            ++examined; ++transferred;
+            mcsm_perf_buffer_event(PERF_VB_SURPLUS_SHARED);
+            return name;
+        }
+    }
     return 0;
 }
 
-static int upload_cpu_buffer(unsigned int buffer,
+/* r219 filled the pool with private per-buffer spares, then denied 263170
+ * rotations. Old scene buffers could retain cold spares indefinitely. On
+ * pressure, inspect at most 256 table slots and release at most 16 allocations
+ * per frame. Only storage unused for over 12 frames is eligible (a mesh on screen
+ * comes back to each spare within six; waiting 60 left the last shot's spares in
+ * the way after a camera cut, at one whole-GPU wait of ~100 ms per frame); native delete
+ * frees it immediately because its four-frame retirement window has passed.
+ * Keep live VBOs, recent spares and the requesting buffer untouched. No fence,
+ * heap walk, deferred-free accumulation or unbounded per-upload scan. */
+static GLuint vb_reclaim_cold_spares(const VbSizeSlot *request, uint32_t frame) {
+    static uint32_t cursor, scanned_frame;
+    static int scanned;
+    if (scanned && scanned_frame == frame) return 0;
+    scanned = 1; scanned_frame = frame;
+    unsigned freed = 0, bytes = 0;
+    for (unsigned n = 0; n < 256u && freed < 16u && bytes < 262144u; ++n) {
+        VbSizeSlot *slot = &g_vb_size[cursor++ & (VB_SLOTS - 1u)];
+        if (slot == request || !slot->size) continue;
+        for (unsigned i = 0; i < 5u && freed < 16u && bytes < 262144u; ++i) {
+            GLuint name = slot->spare[i];
+            if (!name) continue;
+            const VglVboPrefix *vbo = (const VglVboPrefix *)(uintptr_t)name;
+            if (vbo->last_frame == VGL_BUFFER_NOT_USED || frame - vbo->last_frame <= 12u) continue;
+            slot->spare[i] = 0; /* remove ownership before native deletion */
+            /* Transfer a compatible cold allocation directly to the requesting
+             * mesh. The native VBO remains singly owned, the pool byte total
+             * stays unchanged, and the caller swaps storage before uploading.
+             * This rebalances the existing budget without an alloc/free pair. */
+            if (slot->size == request->size && vbo->size == request->size && vbo->ptr) {
+                if (freed) mcsm_perf_buffer_pool(g_vb_spare_bytes+g_vb_large_bytes);
+                mcsm_perf_buffer_event(PERF_VB_SPARE_SHARED);
+                return name;
+            }
+            *vb_spare_pool(slot->size) -= slot->size;
+            bytes += slot->size; ++freed;
+            glDeleteBuffers(1, &name);
+            mcsm_perf_buffer_event(PERF_VB_COLD_RECLAIMED);
+        }
+    }
+    if (freed) mcsm_perf_buffer_pool(g_vb_spare_bytes+g_vb_large_bytes);
+    return 0;
+}
+
+/* The pinned vgl_memalign makes one mspace allocation attempt. Unlike
+ * gpu_alloc_mapped_aligned, it does not invoke collector recovery or sleep for
+ * one second on failure. Match GL_STREAM_DRAW's RAM-first allocation order,
+ * with VRAM as the second attempt; never walk vglMemFree on the upload path. */
+extern void *vgl_memalign(size_t alignment,size_t size,vglMemType type);
+extern void vgl_free(void *ptr);
+extern int mcsm_gpu_memory_free(vglMemType type,size_t *bytes);
+static uint32_t g_vb_spare_failed_frame;
+static int g_vb_spare_backoff;
+
+static uint32_t vb_spare_budget(uint32_t frame) {
+    static uint32_t budget=VB_SPARE_BUDGET,looked;static int known;
+#ifdef DEBUG_SOLOADER
+    static int narrow=-1;
+    if(narrow<0){SceIoStat st;narrow=sceIoGetstat("ux0:data/mcsm/tune/spares_6",&st)>=0;l_info("VBSPARES: up to %u KB",narrow?VB_SPARE_BUDGET/1024u:VB_SPARE_WIDE/1024u);}
+    if(narrow)return VB_SPARE_BUDGET;
+#endif
+    if(known && frame-looked<30u)return budget; /* the count goes through the whole heap */
+    known=1;looked=frame;
+    size_t ram=0,vram=0;
+    const int ok=mcsm_gpu_memory_free(VGL_MEM_RAM,&ram) && mcsm_gpu_memory_free(VGL_MEM_VRAM,&vram);
+    budget=ok && ram>=VB_SPARE_RESERVE && vram>=VB_SPARE_RESERVE/2u?VB_SPARE_WIDE:VB_SPARE_BUDGET;
+    return budget;
+}
+static int vb_rotate_storage(VbSizeSlot *slot,VglVboPrefix *live) {
+    const uint32_t frame=vgl_framecount;
+    if(vb_storage_idle(live,frame))return 1;
+    if(!slot->size || slot->size>VB_LARGE_MAX) {
+        mcsm_perf_buffer_event(PERF_VB_SIZE_DENIED);return 0;
+    }
+    const int large=slot->size>VB_SMALL_MAX;
+    const uint32_t budget=large?VB_LARGE_BUDGET:vb_spare_budget(frame);
+    uint32_t *const pool=vb_spare_pool(slot->size);
+    if(!large && *pool>budget) { /* memory got short: give back what no mesh on screen uses */
+        static const VbSizeSlot nobody;
+        (void)vb_reclaim_cold_spares(&nobody,frame);
+    }
+    int empty=-1;
+    for(unsigned i=0;i<(large?VB_LARGE_SPARES:5u);i++) {
+        if(!slot->spare[i]){if(empty<0)empty=(int)i;continue;}
+        VglVboPrefix *spare=(VglVboPrefix *)(uintptr_t)slot->spare[i];
+        if(spare->ptr && spare->size==live->size &&
+           vb_storage_idle(spare,frame)) {
+            VglVboPrefix old=*live;*live=*spare;*spare=old;
+            live->last_frame=VGL_BUFFER_NOT_USED;
+            mcsm_perf_buffer_event(PERF_VB_ROTATED);return 1;
+        }
+    }
+    if(empty<0){mcsm_perf_buffer_event(PERF_VB_BUSY);return 0;}
+    if(*pool+slot->size>budget) {
+        GLuint donated=vb_borrow_idle_spare(slot,frame);
+        if (!donated) donated=vb_reclaim_cold_spares(slot,frame);
+        if (donated) {
+            VglVboPrefix *spare=(VglVboPrefix *)(uintptr_t)donated;
+            slot->spare[empty]=donated;
+            VglVboPrefix old=*live;*live=*spare;*spare=old;
+            live->last_frame=VGL_BUFFER_NOT_USED;
+            mcsm_perf_buffer_event(PERF_VB_ROTATED);return 1;
+        }
+    }
+    if(*pool+slot->size>budget) {
+        mcsm_perf_buffer_event(PERF_VB_BUDGET_DENIED);return 0;
+    }
+    if(g_vb_spare_backoff && frame-g_vb_spare_failed_frame<30u) {
+        mcsm_perf_buffer_event(PERF_VB_BACKOFF);return 0;
+    }
+    void *storage=NULL;
+    /* The Episode 4 recap fills VRAM and RAM completely and leaves only the
+     * third pool, so large bodies may go there as well. */
+    static const vglMemType places[3]={VGL_MEM_RAM,VGL_MEM_VRAM,VGL_MEM_SLOW};
+    for(unsigned i=0;i<(large?3u:2u) && !storage;i++) {
+        size_t left=0;
+        const uint32_t keep=places[i]==VGL_MEM_SLOW?VB_LARGE_RESERVE/2u:VB_LARGE_RESERVE;
+        if(large && (!mcsm_gpu_memory_free(places[i],&left) || left<slot->size+keep))continue;
+        storage=vgl_memalign(16,slot->size,places[i]);
+    }
+    if(!storage) {
+        g_vb_spare_failed_frame=frame;g_vb_spare_backoff=1;
+        mcsm_perf_buffer_event(PERF_VB_ALLOC_FAILED);return 0;
+    }
+    /* Use the shared guarded constructor so spares participate in the same
+     * name/reference lifetime. Optional failure must preserve the caller's GL
+     * error and leave the existing live storage untouched. */
+    extern GLenum vgl_error;
+    const GLenum saved_error=vgl_error;GLuint name=0;
+    glGenBuffers(1,&name);vgl_error=saved_error;
+    if(!name) {
+        vgl_free(storage);g_vb_spare_failed_frame=frame;g_vb_spare_backoff=1;
+        mcsm_perf_buffer_event(PERF_VB_ALLOC_FAILED);return 0;
+    }
+    /* Exactly the state glNamedBufferData(..., GL_STREAM_DRAW) installs in the
+     * pinned archive, but allocation failure must not enter its sleep/retry path.
+     * The mapped flag outside this prefix is explicitly initialized to false.
+     * Each allocation has one owning native VBO and is deleted through vitaGL. */
+    VglVboPrefix *spare=(VglVboPrefix *)(uintptr_t)name;
+    spare->ptr=storage;spare->size=slot->size;
+    spare->flags_or_alloc=1;spare->last_frame=VGL_BUFFER_NOT_USED;
+    slot->spare[empty]=name;*pool+=slot->size;g_vb_spare_backoff=0;
+    VglVboPrefix old=*live;*live=*spare;*spare=old;
+    live->last_frame=VGL_BUFFER_NOT_USED;
+    mcsm_perf_buffer_pool(g_vb_spare_bytes+g_vb_large_bytes);
+    mcsm_perf_buffer_event(PERF_VB_ALLOCATED);
+    mcsm_perf_buffer_event(PERF_VB_ROTATED);return 1;
+}
+
+static void vb_make_inplace_upload_safe(unsigned int buffer) {
+    if (!buffer) return;
+
+    VglVboPrefix *const vbo = (VglVboPrefix *)(uintptr_t)buffer;
+    const uint32_t frame = vgl_framecount;
+    const uint32_t last = vbo->last_frame;
+    if (vb_storage_idle(vbo, frame)) {
+        vbo->last_frame = VGL_BUFFER_NOT_USED;
+        return;
+    }
+
+    const uint32_t age = frame - last; /* unsigned wrap is intentional */
+    if (age <= VGL_BUFFER_FRAME_PURGE_FREQ) {
+        if (g_vb_last_gpu_sync_frame != frame || last == frame) {
+            const uint64_t perf_fence=mcsm_perf_begin(PERF_VB_FENCE);
+            glFinish_soloader();
+            mcsm_perf_end(PERF_VB_FENCE,perf_fence,0);
+            g_vb_last_gpu_sync_frame = frame;
+            g_vb_gpu_sync_valid = 1;
+            MCSM_VB_DIAG(g_vb_gpu_syncs++);
+#ifdef DEBUG_SOLOADER
+            if (g_vb_gpu_syncs <= 16u || (g_vb_gpu_syncs & 0x1ffu) == 0u) {
+                l_info("VBSAFE: GPU fence #%u before in-place buffer update "
+                       "(vgl_frame=%u buffer_last=%u age=%u size=%u spares=%uKB large=%uKB)",
+                       g_vb_gpu_syncs, frame, last, age, (unsigned)vbo->size,
+                       g_vb_spare_bytes / 1024u, g_vb_large_bytes / 1024u);
+            }
+#endif
+        }
+        vbo->last_frame = VGL_BUFFER_NOT_USED;
+    }
+}
+
+static int upload_cpu_buffer_measured_body(unsigned int buffer,
                              unsigned int target,
                              size_t size,
                              const void *data,
@@ -3457,11 +3964,13 @@ static int upload_cpu_buffer(unsigned int buffer,
         return 0;
     }
 
-    if (!data || size == 0) {
+    if (size == 0) {
         return 1;
     }
 
-    if (size > UINT32_MAX) {
+    if (!buffer || !data) return 0;
+
+    if (size > INT32_MAX) {
         l_error("Patch: %s upload too large (%u bytes).", label, (unsigned)size);
         return 0;
     }
@@ -3510,16 +4019,42 @@ static int upload_cpu_buffer(unsigned int buffer,
      * targets (glGenBuffers hands out one namespace), so vertex and index buffers
      * cannot collide in vb_size_slot. The size-change and first-sight paths are
      * unchanged: anything new or resized still goes through the full allocation. */
-    VbSizeSlot *ss = ((target == GL_ARRAY_BUFFER || target == GL_ELEMENT_ARRAY_BUFFER)
-                      && vb_thread_is_owner()) ? vb_size_slot(buffer) : NULL;
-    if (ss && ss->size == (uint32_t)size && size > 0) {
-        glBindBuffer(target, buffer);
-        glBufferSubData(target, 0, (GLsizeiptr)size, data);
+    VbSizeSlot *ss = (target == GL_ARRAY_BUFFER || target == GL_ELEMENT_ARRAY_BUFFER)
+                      ? vb_size_slot(buffer) : NULL;
+    if (ss && ss->size == (uint32_t)size && size > 0 &&
+        ((VglVboPrefix *)(uintptr_t)buffer)->ptr &&
+        ((VglVboPrefix *)(uintptr_t)buffer)->size == (uint32_t)size) {
+        /* Static and unchanged character submeshes are submitted again in crowds.
+         * Compare actual CPU-visible VBO bytes while the GPU only reads them;
+         * exact matches need no upload or fence. Animated changes still synchronize.
+         * Size and pointer follow the pinned vitaGL ABI above. */
+        VglVboPrefix *vbo = (VglVboPrefix *)(uintptr_t)buffer;
+        /* Probe while this buffer has ever been seen unchanged, and once every
+         * 64 frames regardless so geometry that settles can rejoin the fast
+         * path. A buffer that has differed VB_CHURN_LIMIT frames running is
+         * animated; comparing it again only reads the whole VBO back to learn
+         * what the previous frames already established. */
+        const int probe = ss->churn < VB_CHURN_LIMIT || (vgl_framecount & 63u) == 0u;
+        if (probe && mcsm_bytes_equal(vbo->ptr, data, size)) {
+            ss->churn = 0;
+            if (target == GL_ELEMENT_ARRAY_BUFFER) MCSM_VB_DIAG(g_vb_index_unchanged++);
+            else MCSM_VB_DIAG(g_vb_vertex_unchanged++);
+            return 1;
+        }
+        if (probe) { if (ss->churn < VB_CHURN_LIMIT) ss->churn++; }
+        else mcsm_perf_buffer_event(PERF_VB_COMPARE_SKIPPED);
+        g_vb_completion_valid = mcsm_gpu_completed_before(vgl_framecount, &g_vb_completed_before);
+        if(target!=GL_ARRAY_BUFFER || !mcsm_cfg()->vb_ring || !vb_rotate_storage(ss,vbo))
+            vb_make_inplace_upload_safe(buffer);
+        /* Pinned named entry has the identical memcpy/DMA path, without a
+         * target switch or temporary binding. Both unlocks still unbind. */
+        glNamedBufferSubData(buffer, 0, (GLsizeiptr)size, data);
         MCSM_VB_DIAG(g_vb_subdata++);
         return 1;
     }
 
     MCSM_VB_DIAG(g_vb_respec++);
+    if(ss)vb_drop_spares(ss);
 #ifdef DEBUG_SOLOADER
     GLenum pre_err = patch_drain_gl_errors();
 #else
@@ -3556,6 +4091,65 @@ static int upload_cpu_buffer(unsigned int buffer,
     return ret && err == GL_NO_ERROR;
 }
 
+static int upload_cpu_buffer(unsigned int buffer,
+                             unsigned int target,
+                             size_t size,
+                             const void *data,
+                             const char *label) {
+    vb_gl_enter();
+#ifdef DEBUG_SOLOADER
+    const uint64_t start=mcsm_perf_begin(PERF_UPLOAD);
+    int ret=upload_cpu_buffer_measured_body(buffer,target,size,data,label);
+    mcsm_perf_end(PERF_UPLOAD,start,ret?size:0);
+#else
+    /* Count attempted uploads and successful bytes, including foreign callers.
+     * Two concurrent-safe counters replace per-mesh clocks and scope tracking. */
+    int ret=upload_cpu_buffer_measured_body(buffer,target,size,data,label);
+    mcsm_perf_uploads(1,ret?size:0);
+#endif
+    vb_gl_leave();
+    return ret;
+}
+
+/* The frame list already owns fully prepared vertices through its synchronous
+ * _ProcessEntry call. A full, unlocked dynamic update can upload those bytes
+ * without another lock/staging allocation/memcpy/unlock round trip. Retain the
+ * original path for partial updates, CPU/async resources and existing locks.
+ * PlatformLock refreshes staging from current VBO storage if later needed; the
+ * direct path does not touch CPU shadow metadata or acquire its guard. Never
+ * publish the borrowed frame-list pointer as a persistent buffer/cache value. */
+static int (*frame_vertex_original)(void *, uint32_t *);
+static void (*frame_buffer_release)(void *, void *);
+static int hook_frame_vertex_entry(void *list, uint32_t *entry) {
+    uint32_t *vb = (uint32_t *)(uintptr_t)entry[2];
+    if (!vb || entry[4] != 1 || vb[0xd4/4] != 1 ||
+        vb[0xc0/4] != entry[7] || vb[0xc4/4] != entry[8] ||
+        (vb[0xdc/4] & 1u) || vb[0xe0/4] || vb[0xd0/4]) {
+        mcsm_perf_buffer_event(PERF_VB_ENTRY_FALLBACK);
+        return frame_vertex_original(list, entry);
+    }
+    const uint32_t count = entry[7], stride = entry[8];
+    const uint64_t extent = (uint64_t)count * stride;
+    if (!count || !stride || !entry[5] || !vb[0x20/4] ||
+        extent > INT32_MAX) {
+        mcsm_perf_buffer_event(PERF_VB_ENTRY_FAILED);
+        return 0;
+    }
+    const int ok = upload_cpu_buffer(vb[0x20/4], GL_ARRAY_BUFFER,
+        (size_t)extent, (const void *)(uintptr_t)entry[5], "FrameVertexBuffer");
+    glBindBuffer(GL_ARRAY_BUFFER, 0); /* same postcondition as PlatformUnlock */
+    if (!ok) {
+        /* BeginFrame takes its existing failure path before unlinking this
+         * entry. Its source remains owned; a failed upload is not success. */
+        mcsm_perf_buffer_event(PERF_VB_ENTRY_FAILED);
+        return 0;
+    }
+    frame_buffer_release(list, entry + 5);
+    mcsm_perf_buffer_event(PERF_VB_DIRECT);
+    return 1;
+}
+
+
 static int hook_vertexbuffer_platform_lock(void *self, int read_only) {
     (void)read_only;
     if (!self) {
@@ -3591,39 +4185,22 @@ static int hook_vertexbuffer_platform_lock(void *self, int read_only) {
 
     if (!ptr) {
         uint32_t stride = u32[0xc4 / 4];
+        if (stride && elem_count > INT32_MAX / stride) {
+            l_error("Patch: T3VertexBuffer::PlatformLock size overflow (%u x %u).",
+                    (unsigned)elem_count, (unsigned)stride);
+            return 0;
+        }
         size_t bytes = (size_t)elem_count * (size_t)stride;
         if (bytes == 0) {
             return 0;
         }
 
-        /* REUSE the staging buffer across frames instead of malloc/free per lock.
-         * Device data: 263 of these per frame at an average of 902 bytes, so the
-         * allocator traffic -- not the copy -- was the cost. Grow-only; the slot
-         * keeps the pointer after unlock clears [self+0xd0], so the engine never
-         * sees a pointer it might free with the wrong allocator. */
-        VbCpuSlot *slot = vb_thread_claim() ? vb_cpu_slot(self) : NULL;
-        if (slot) {
-            if (slot->cap < bytes) {
-                void *grown = slot->cpu ? realloc_soloader(slot->cpu, bytes)
-                                        : malloc_soloader(bytes);
-                if (!grown) {
-                    l_error("Patch: T3VertexBuffer::PlatformLock staging grow to %u FAILED.", (unsigned)bytes);
-                    return 0;
-                }
-                slot->cpu = grown; slot->cap = (uint32_t)bytes;
-                MCSM_VB_DIAG(g_vb_mallocs++); /* counts only real allocations now */
-            } else {
-                MCSM_VB_DIAG(g_vb_reuse++);
-            }
-            ptr = slot->cpu;
-        } else {
-            ptr = malloc_soloader(bytes);
-            if (!ptr) {
-                l_error("Patch: T3VertexBuffer::PlatformLock fallback malloc failed (%u bytes).", (unsigned)bytes);
-                return 0;
-            }
-            MCSM_VB_DIAG(g_vb_mallocs++);
+        ptr = vb_cpu_acquire(self, bytes);
+        if (!ptr) {
+            l_error("Patch: T3VertexBuffer::PlatformLock staging allocation failed (%u bytes).", (unsigned)bytes);
+            return 0;
         }
+        vb_cpu_refresh(self, ptr, bytes);
         u32[0xd0 / 4] = (uint32_t)(uintptr_t)ptr;
         /* Throttled: this fired 7420x/run (the #1 log-spam line) — synchronous
          * file writes that pile up during the already-slow scene loads. */
@@ -3661,6 +4238,12 @@ static int hook_indexbuffer_platform_lock(void *self, int read_only) {
     void *ptr = (void *)(uintptr_t)u32[0x3c / 4];
     if (!ptr) {
         uint32_t stride = u32[0x30 / 4];
+        if (stride && count > INT32_MAX / stride) {
+            u32[0x24 / 4] = 0;
+            l_error("Patch: T3IndexBuffer::PlatformLock size overflow (%u x %u).",
+                    (unsigned)count, (unsigned)stride);
+            return 0;
+        }
         size_t bytes = (size_t)count * (size_t)stride;
         if (bytes == 0) {
             bytes = 2 * 1024;
@@ -3699,23 +4282,18 @@ static int hook_vertexbuffer_platform_unlock(void *self) {
 
     void *ptr = (void *)(uintptr_t)u32[0xd0 / 4];
     const size_t bytes = (size_t)u32[0xc0 / 4] * (size_t)u32[0xc4 / 4];
-    /* upload_cpu_buffer binds for glBufferSubData; the engine allocator binds for
-     * glBufferData. Binding here as well duplicated the same driver call on every
-     * upload (~525/frame in the measured scene). */
+    /* Named subdata needs no temporary binding; the engine allocator binds for
+     * glBufferData. The public unlock still restores the zero binding. */
     const int ok = upload_cpu_buffer(u32[0x20 / 4], GL_ARRAY_BUFFER, bytes, ptr, "T3VertexBuffer");
+    /* Staging now matches the VBO byte for byte, whether we copied it there or
+     * found the two already equal. Record that before the lease is released, so
+     * the next lock of this mesh skips the read-back. */
+    if (ok) vb_mirror_publish(self, ptr, u32[0x20 / 4], bytes);
 
-    /* Only free when the allocation is NOT owned by the reuse table. Asked as a plain
-     * table lookup rather than "am I the owner thread?": ownership can move between a
-     * lock and its unlock, and a thread that had just lost it would otherwise free the
-     * table's live staging buffer and leave the entry dangling. Whether the pointer is
-     * ours to free is a property of the pointer, not of the caller. */
-    if (ptr) {
-        VbCpuSlot *slot = vb_cpu_find(self);
-        if (!slot || slot->cpu != ptr) free_soloader(ptr);
-    }
-
+    /* Clear the engine's borrowed pointer before making its lease reusable. */
     u32[0xd0 / 4] = 0;
     u32[0xe0 / 4] = 0;
+    vb_cpu_release(self, ptr);
     glBindBuffer(GL_ARRAY_BUFFER, 0);
     return ok ? 1 : 0;
 }
@@ -3760,6 +4338,85 @@ static int hook_indexbuffer_platform_unlock(void *self) {
     return ok ? 1 : 0;
 }
 
+/* Full native entry/lock/release/failure-continuation fingerprints. Install
+ * only with this loader's non-mapped staging hooks active. The fallback copies
+ * exactly two position-independent ARM prologue words; it never unhooks live
+ * code, and the frame-list source is released only by its original owner. */
+static int frame_words_match(uintptr_t p, const uint32_t *words, unsigned count) {
+    if (!so_text_range_valid(&so_mod_gameengine,p,(size_t)count*4u)) return 0;
+    for (unsigned i=0; i<count; ++i)
+        if (((const uint32_t *)p)[i] != words[i]) return 0;
+    return 1;
+}
+static __attribute__((noinline)) void patch_frame_vertex_entry(void) {
+    so_module *m = &so_mod_gameengine;
+    if (frame_vertex_original || mcsm_cfg()->map_buffers) return;
+    uintptr_t process = so_symbol(m, "_ZN21RenderFrameUpdateList13_ProcessEntryERNS_26ResourceEntry_VertexBufferE");
+    uintptr_t release = so_symbol(m, "_ZN21RenderFrameUpdateList14_ReleaseBufferERNS_10BufferDataE");
+    uintptr_t lock = so_symbol(m, "_ZN14T3VertexBuffer9LockAsyncEb");
+    uintptr_t begin = so_symbol(m, "_ZN21RenderFrameUpdateList10BeginFrameER22RenderUpdateListResult19RenderFrameWaitModej");
+    uintptr_t plock = so_symbol(m, "_ZN14T3VertexBuffer12PlatformLockEb");
+    uintptr_t punlock = so_symbol(m, "_ZN14T3VertexBuffer14PlatformUnlockEv");
+    static const uint32_t frame_entry_words[] = {
+        0xe92d4070,0xe24dd008,0xe5915008,0xe3550000,0x0a000034,0xe1a04001,
+        0xe59530c0,0xe591101c,0xe1a06000,0xe59520c4,0xe1530001,0xaa000013,
+        0xe3530000,0xda000006,0xe594000c,0xe3500000,0x0a000003,0xeb00cac6,
+        0xe594101c,0xe3a03000,0xe584300c,0xe594c014,0xe1a00005,0xe5942020,
+        0xe5943010,0xe58dc000,0xeb00af1f,0xe3500000,0x1a000016,0xe3a00000,
+        0xe28dd008,0xe8bd8070,0xe5940020,0xe1520000,0x1affffe8,0xe5940010,
+        0xe59520d4,0xe1500002,0x1affffe4,0xe1a00005,0xe3a01000,0xeb00adbc,
+        0xe3500000,0x0afffff0,0xe5943020,0xe594201c,0xe59500d0,0xe5941014,
+        0xe0020392,0xebe96b15,0xe1a00005,0xeb00adcc,0xe1a00006,0xe2841014,
+        0xebffffbc,0xe3a00001,0xe28dd008,0xe8bd8070,0xe3a00001,0xe28dd008,
+        0xe8bd8070,
+    };
+    static const uint32_t frame_lock_words[] = {
+        0xe59030dc,0xe2133001,0x1a000001,0xe1a00003,0xe12fff1e,0xe59030e0,
+        0xe92d4010,0xe1a04000,0xe2833001,0xe28000c8,0xe58430e0,0xebe97c0e,
+        0xe3a03001,0xe58400d0,0xe1a00003,0xe8bd8010,0xe92d4038,0xe1a05000,
+        0xe1a04001,0xebffffeb,0xe3500000,0x18bd8038,0xe1a00005,0xe1a01004,
+        0xe8bd4038,0xeae9d169,0xe92d4008,0xe59030dc,0xe2133001,0x1a000001,
+        0xe1a00003,0xe8bd8008,0xe59030e0,0xe1a02000,0xe3a01000,0xe28000c8,
+        0xe2433001,0xe58210d0,0xe58230e0,0xebe97bfb,0xe3a00001,0xe8bd8008,
+        0xe92d4010,0xe1a04000,0xebffffec,0xe3500000,0x18bd8010,0xe1a00004,
+        0xe8bd4010,0xeae9d188,
+    };
+    static const uint32_t frame_release_words[] = {
+        0xe5d13004,0xe92d4010,0xe3530000,0xe1a04001,0x0a000003,0xe3a03000,
+        0xe5910000,0xe5c13004,0xebea28da,0xe3a03000,0xe5843000,0xe8bd8010,
+    };
+    static const uint32_t frame_begin_words[] = {
+        0xe59b2010,0xe3520000,0x0a000012,0xe1a05003,0xe1a0000b,0xe59b1014,
+        0xebfffe68,0xe3500000,0x0afffef1,0xe59b2014,0xe5923004,0xe3530000,
+        0xe58b3014,0x058b3018,0x15835000,0xe59b3010,0xe5825000,0xe2433001,
+        0xe5825004,0xe3530000,0xe58b3010,0x1affffed,
+    };
+    if (!process || !release || !lock || !begin || !plock || !punlock ||
+        process-m->text_base != 0xadbc2cu || release-m->text_base != 0xadbbfcu ||
+        lock-m->text_base != 0xb07388u || begin-m->text_base != 0xadbe08u ||
+        plock-m->text_base != 0x57b998u || punlock-m->text_base != 0x57ba74u ||
+        !frame_words_match(process, frame_entry_words, sizeof(frame_entry_words)/4) ||
+        !frame_words_match(lock, frame_lock_words, sizeof(frame_lock_words)/4) ||
+        !frame_words_match(release, frame_release_words, sizeof(frame_release_words)/4) ||
+        !frame_words_match(begin+0x464u, frame_begin_words, sizeof(frame_begin_words)/4) ||
+        !frame_words_match(plock, (const uint32_t[]){0xe51ff004,(uintptr_t)hook_vertexbuffer_platform_lock}, 2) ||
+        !frame_words_match(punlock, (const uint32_t[]){0xe51ff004,(uintptr_t)hook_vertexbuffer_platform_unlock}, 2)) {
+        _log_print(LT_WARN, "FRAMEVERTEX: native/staging layout mismatch; original queued copies retained");
+        return;
+    }
+    const uint32_t resume[] = {0xe92d4070,0xe24dd008,0xe51ff004,(uint32_t)(process+8)};
+    const uintptr_t original = so_alloc_arena(m, 0, process, sizeof(resume));
+    if (!original) { _log_print(LT_WARN, "FRAMEVERTEX: no arena; original queued copies retained"); return; }
+    kuKernelCpuUnrestrictedMemcpy((void *)original, resume, sizeof(resume));
+    kuKernelFlushCaches((void *)original, sizeof(resume));
+    frame_buffer_release = (void (*)(void *, void *))release;
+    frame_vertex_original = (int (*)(void *, uint32_t *))original;
+    const uint32_t jump[] = {0xe51ff004,(uintptr_t)hook_frame_vertex_entry};
+    kuKernelCpuUnrestrictedMemcpy((void *)process, jump, sizeof(jump));
+    kuKernelFlushCaches((void *)process, sizeof(jump));
+    _log_print(LT_INFO, "FRAMEVERTEX: full queued dynamic vertices upload directly; lazy CPU shadows; native partial/async/locked paths retained");
+}
+
 /* ---- map_buffers = 1: PRE-ALLOCATING LOCK HOOKS (2026-08-06) --------------
  *
  * This is the missing half the `map_buffers` comment at the bottom of this file
@@ -3787,60 +4444,51 @@ static int hook_indexbuffer_platform_unlock(void *self) {
  * the installed vitaGL, and has not been run on hardware. `map_buffers = 1` in
  * settings/graphics.txt selects it. Verify with the SKINPROBE line: respec/f and
  * KB/f should fall to ~0. Promote to default only after a device run. */
-#define VB_ALLOC_NAME_CAP 8192
-static uint32_t g_vb_alloc_size[VB_ALLOC_NAME_CAP];
-
-static void vb_ensure_gl_storage(uint32_t name, GLenum target, size_t bytes) {
-    if (!name || !bytes) {
-        return;
+static int vb_ensure_gl_storage(uint32_t name, GLenum target, uint64_t bytes) {
+    if (!name || !bytes || bytes > INT32_MAX) return 0;
+    /* Native names are VBO pointers, never small array indices. Consult current
+     * storage so deletion/recreation cannot leave remembered allocation sizes.
+     * The pinned map entry has no GPU-use check: reuse MUST keep the fence. */
+    VglVboPrefix *vbo = (VglVboPrefix *)(uintptr_t)name;
+    if (vbo->ptr && vbo->size == (uint32_t)bytes) {
+        vb_make_inplace_upload_safe(name);
+        return 1;
     }
-    /* Names beyond the table are rare; respecify them every lock rather than
-     * risk mapping unallocated storage. Correctness first, then the fast path. */
-    if (name < VB_ALLOC_NAME_CAP && g_vb_alloc_size[name] == (uint32_t)bytes) {
-        return;
-    }
+    (void)patch_drain_gl_errors();
     glBindBuffer(target, name);
     glBufferData(target, (GLsizeiptr)bytes, NULL, GL_DYNAMIC_DRAW);
     const GLenum err = glGetError();
-    if (err == GL_NO_ERROR) {
-        if (name < VB_ALLOC_NAME_CAP) {
-            g_vb_alloc_size[name] = (uint32_t)bytes;
-        }
-    } else {
-        if (name < VB_ALLOC_NAME_CAP) {
-            g_vb_alloc_size[name] = 0;
-        }
-        l_warn("MAPBUF: glBufferData(name=%u, %u bytes) failed err=0x%04X",
-               (unsigned)name, (unsigned)bytes, (unsigned)err);
-    }
     glBindBuffer(target, 0);
+    if (err == GL_NO_ERROR && vbo->ptr && vbo->size == (uint32_t)bytes) return 1;
+    l_warn("MAPBUF: glBufferData(name=%u, %u bytes) failed err=0x%04X storage=%p",
+           (unsigned)name, (unsigned)bytes, (unsigned)err, vbo->ptr);
+    return 0; /* Never enter native mapping with missing or undersized storage. */
 }
 
 static so_hook g_hook_vb_prealloc_lock;
 static so_hook g_hook_ib_prealloc_lock;
 
 static int hook_vertexbuffer_prealloc_lock(void *self, int write) {
-    if (self) {
-        const uint32_t *u32 = (const uint32_t *)self;
-        /* Only the FIRST lock allocates: a nested lock already has a live mapped
-         * pointer at +0xd0 and the engine just bumps the count at +0xe0. */
-        if (u32[0xe0 / 4] == 0 && u32[0xd0 / 4] == 0) {
-            vb_ensure_gl_storage(u32[0x20 / 4], GL_ARRAY_BUFFER,
-                                 (size_t)u32[0xc0 / 4] * (size_t)u32[0xc4 / 4]);
-        }
-    }
+    if (!self) return 0;
+    const uint32_t *u32 = (const uint32_t *)self;
+    /* Native maps every first non-mode-2 lock, even if +0xd0 is nonzero.
+     * Nested locks and mode 2 must preserve their existing mapped pointer. */
+    if (u32[0xc0 / 4] && u32[0xd4 / 4] != 2 && u32[0xe0 / 4] == 0 &&
+        !vb_ensure_gl_storage(u32[0x20 / 4], GL_ARRAY_BUFFER,
+                            (uint64_t)u32[0xc0 / 4] * u32[0xc4 / 4])) return 0;
     return SO_CONTINUE(int, g_hook_vb_prealloc_lock, self, write);
 }
 
 static int hook_indexbuffer_prealloc_lock(void *self, int write) {
-    if (self) {
-        const uint32_t *u32 = (const uint32_t *)self;
-        if (u32[0x24 / 4] == 0 && u32[0x3c / 4] == 0) {
-            vb_ensure_gl_storage(u32[0x20 / 4], GL_ELEMENT_ARRAY_BUFFER,
-                                 (size_t)u32[0x2c / 4] * (size_t)u32[0x30 / 4]);
-        }
-    }
-    return SO_CONTINUE(int, g_hook_ib_prealloc_lock, self, write);
+    if (!self) return 0;
+    uint32_t *u32 = (uint32_t *)self;
+    if (u32[0x2c / 4] && u32[0x24 / 4] == 0 &&
+        !vb_ensure_gl_storage(u32[0x20 / 4], GL_ELEMENT_ARRAY_BUFFER,
+                            (uint64_t)u32[0x2c / 4] * u32[0x30 / 4])) return 0;
+    const int ok = SO_CONTINUE(int, g_hook_ib_prealloc_lock, self, write);
+    /* Native increments before mapping. A failed map must allow a fresh retry. */
+    if (!ok && !u32[0x3c / 4] && u32[0x24 / 4] == 1) u32[0x24 / 4] = 0;
+    return ok;
 }
 
 static void patch_vertexbuffer_prealloc_lock(void) {
@@ -3900,48 +4548,67 @@ static void enable_validated_hot_trampoline(const char *label,
                                             uintptr_t *trampoline) {
     *trampoline = mcsm_build_tramp(hook);
     if (!*trampoline) {
-        /* Correctness fallback: the handler remains installed and uses the original
-         * SO_CONTINUE path if the exact runtime binary fails relocation validation. */
-        l_warn("TRAMP: %s using guarded SO_CONTINUE fallback", label);
+        /* Never swap live instructions on a render/worker hot path. */
+        so_hook_restore(hook);
+        l_warn("TRAMP: %s left native; permanent continuation unavailable", label);
     }
 }
 
-static void patch_engine_diag_hooks(void) {
+/* Only explicit Custom profiles may batch controller updates. Preserve both
+ * softfp channels. Do not accumulate across load, pause or suspend boundaries.
+ * No runtime patch/unpatch fallback if the validated continuation is absent. */
+static so_hook g_playback;
+static unsigned playback_rate;
+static uintptr_t playback_tramp;
+__attribute__((optimize("no-fast-math")))
+static void hook_playback_controller_update(uint32_t frame_bits, uint32_t actual_bits) {
+    static float accumulated_frame, accumulated_actual;
+    static unsigned phase;
+    float ft=float_from_bits(frame_bits), actual=float_from_bits(actual_bits);
+    if(g_boot_scene_active && !mcsm_animation_clock_repaired() &&
+       ft>0 && actual>0 && ft<=0.1f && actual<=0.1f) {
+        accumulated_frame+=ft;
+        accumulated_actual+=actual;
+        if(++phase<playback_rate)return;
+        frame_bits=float_bits(accumulated_frame);
+        actual_bits=float_bits(accumulated_actual);
+    }
+    phase=0;
+    accumulated_frame=accumulated_actual=0;
+    ((void(*)(uint32_t,uint32_t))playback_tramp)(frame_bits,actual_bits);
+}
+
+static void patch_engine_compatibility_hooks(void) {
     init_metrics_diag();
+    anim_snap_init();
     init_render_gate_diag();
     force_native_render_dimensions("patch");
-    force_animation_runtime_flags("patch");
     patch_chore_full_update_path();
+    patch_openuserprefs_concrete_location();
+    patch_truthful_fps_query();
     patch_resource_default_location();
-    patch_saveprefs_path();
+    patch_native_prefs_save_location();
+    patch_event_page_location();
+    if (!g_prefs_native_save_ready) patch_saveprefs_path();
 
-    /* ★ OFF BY DEFAULT — THE ENGINE OWNS ITS ANIMATION CLOCKS.
-     *
-     * With anim_dt_repair = 0 (the default) Metrics::NewFrame is left completely
-     * native: no hook, no trampoline, and no loader code writes mFrameTime,
-     * mActualFrameTime or mTotalTime anywhere. That is the least-interference
-     * configuration, and it is the one animation should be judged on.
-     *
-     * The engine's 0.1s frame-delta clamp is real (disassembled at 0xc71e38, and
-     * visible in device logs as engine=0.100000/2.585000 after a load), but
-     * repairing it means writing the engine's own timing state from a hook on
-     * every frame, and that has never been shown to make animation better on
-     * hardware. `anim_dt_repair = on` in graphics.txt turns it back on without a
-     * rebuild if a measurement ever justifies it. */
-    if (!mcsm_cfg()->anim_dt_repair) {
-        l_info("ANIM: Metrics::NewFrame left NATIVE (anim_dt_repair=off) — the engine "
-               "owns mFrameTime/mActualFrameTime/mTotalTime; the loader writes none of them");
-    } else if (hook_symbol_checked(&so_mod_gameengine,
-                                   "_ZN7Metrics8NewFrameEf",
-                                   "Metrics::NewFrame",
-                                   (uintptr_t)&hook_metrics_new_frame,
-                                   &g_hook_metrics_new_frame)) {
+    /* Observe both engine clocks once per NewFrame and preserve native pause,
+     * fixed-step and long-load behavior. No wall-clock governor runs afterward. */
+    if (hook_symbol_checked(&so_mod_gameengine,
+                                    "_ZN7Metrics8NewFrameEf",
+                                    "Metrics::NewFrame",
+                                    (uintptr_t)&hook_metrics_new_frame,
+                                    &g_hook_metrics_new_frame)) {
         g_metrics_new_frame_tramp =
             mcsm_build_metrics_new_frame_tramp(&g_hook_metrics_new_frame);
         if (!g_metrics_new_frame_tramp) {
-            l_warn("TRAMP: Metrics::NewFrame using guarded SO_CONTINUE fallback");
+            kuKernelCpuUnrestrictedMemcpy((void *)g_hook_metrics_new_frame.addr,
+                                          g_hook_metrics_new_frame.orig_instr,
+                                          sizeof(g_hook_metrics_new_frame.orig_instr));
+            kuKernelFlushCaches((void *)g_hook_metrics_new_frame.addr,
+                                sizeof(g_hook_metrics_new_frame.orig_instr));
+            l_warn("TRAMP: Metrics::NewFrame left native; permanent continuation unavailable");
         }
-        l_info("ANIM: frame-delta repair ENABLED (anim_dt_repair=on)");
+        _log_print(LT_INFO, "ANIM: frame timing initialized; full controller cadence");
     }
 
     g_renderframe_push_view_addr =
@@ -3959,48 +4626,46 @@ static void patch_engine_diag_hooks(void) {
                               (uintptr_t)&hook_gameengine_start,
                               &g_hook_gameengine_start);
 
-    (void)hook_symbol_checked(&so_mod_gameengine,
+    if (hook_symbol_checked(&so_mod_gameengine,
                               "GameEngine_Loop",
                               "GameEngine_Loop",
                               (uintptr_t)&hook_gameengine_loop,
-                              &g_hook_gameengine_loop);
+                              &g_hook_gameengine_loop)) {
+        enable_validated_hot_trampoline("GameEngine_Loop", &g_hook_gameengine_loop,
+                                        &g_hook_gameengine_loop.continuation);
+    }
 
-    (void)hook_symbol_checked(&so_mod_gameengine,
+#ifdef DEBUG_SOLOADER
+    if (hook_symbol_checked(&so_mod_gameengine,
                               "_ZN10GameEngine6RenderEv",
                               "GameEngine::Render",
                               (uintptr_t)&hook_gameengine_render,
-                              &g_hook_gameengine_render);
+                              &g_hook_gameengine_render)) {
+        enable_validated_hot_trampoline("GameEngine::Render", &g_hook_gameengine_render,
+                                        &g_hook_gameengine_render.continuation);
+    }
+#endif
 
-    (void)hook_symbol_checked(&so_mod_gameengine,
+    if (hook_symbol_checked(&so_mod_gameengine,
                               "_ZN12RenderDevice10BeginFrameEv",
                               "RenderDevice::BeginFrame",
                               (uintptr_t)&hook_renderdevice_begin_frame,
-                              &g_hook_render_begin_frame);
+                              &g_hook_render_begin_frame)) {
+        enable_validated_hot_trampoline("RenderDevice::BeginFrame", &g_hook_render_begin_frame,
+                                        &g_hook_render_begin_frame.continuation);
+    }
 
-    /* Rate 1 is the correctness/default path and needs no hook at all. Advanced
-     * rates 2/3 still work by accumulating the engine's original two deltas. */
-    if (mcsm_anim_rate() > 1 &&
-        hook_symbol_checked(&so_mod_gameengine,
-                            "_ZN18PlaybackController25UpdatePlaybackControllersEff",
-                            "PlaybackController::UpdatePlaybackControllers (explicit reduced rate)",
-                            (uintptr_t)&hook_playback_controller_update,
-                            &g_hook_playback_controller_update)) {
+    playback_rate=(unsigned)mcsm_cfg()->anim_rate;
+    if(playback_rate>1 && hook_symbol_checked(&so_mod_gameengine,
+        "_ZN18PlaybackController25UpdatePlaybackControllersEff",
+        "PlaybackController::UpdatePlaybackControllers",
+        (uintptr_t)&hook_playback_controller_update,&g_playback)) {
         enable_validated_hot_trampoline("PlaybackController::UpdatePlaybackControllers",
-                                        &g_hook_playback_controller_update,
-                                        &g_playback_controller_update_tramp);
-    } else if (mcsm_anim_rate() == 1) {
-        l_info("ANIM: playback controllers left native at full rate");
+                                        &g_playback,&playback_tramp);
     }
 
-    if (hook_symbol_checked(&so_mod_gameengine,
-                            "_ZN10GameRender11RenderFrameEv",
-                            "GameRender::RenderFrame",
-                            (uintptr_t)&hook_gamerender_render_frame,
-                            &g_hook_gamerender_render_frame)) {
-        enable_validated_hot_trampoline("GameRender::RenderFrame",
-                                        &g_hook_gamerender_render_frame,
-                                        &g_gamerender_render_frame_tramp);
-    }
+    /* RenderFrame's old wrapper only repeated the same dimension repair at
+     * BeginFrame and RenderScene. Leave this native entry unhooked. */
 
     if (hook_symbol_checked(&so_mod_gameengine,
                             "_ZN10GameRender11RenderSceneER18RenderSceneContextRK16RenderParameters",
@@ -4219,6 +4884,9 @@ BOOT_LUA_TRACER(hook_lua_rset_loadingcall, "luaResourceSetLoadingCall", g_hook_l
 static int lua_push_forced_bool(void *L, int value, const char *label);
 static int lua_push_forced_string(void *L, const char *value, const char *label);
 static int lua_push_forced_integer(void *L, int value, const char *label);
+static int lua_is_optional_account_splash_lookup(void *L);
+static void boot_dlc_prepare(void *L);
+static void boot_dlc_end(void *L);
 
 // Login/connect/cloud-sync bypass (2026-06-21). The Telltale authentication
 // server (services.telltalegames.com) is permanently offline.  Every one of
@@ -4248,9 +4916,65 @@ static int lua_push_forced_integer(void *L, int value, const char *label);
         return lua_push_forced_bool(L, 1, label) >= 0 ? 1 : 0;         \
     }
 
-LOGIN_BYPASS(hook_lua_show_password_box, "luaShowPasswordBox", g_hook_lua_show_password_box)
-LOGIN_BYPASS(hook_lua_is_password_box_finished, "luaIsPasswordBoxFinished", g_hook_lua_is_password_box_finished)
-LOGIN_BYPASS(hook_lua_get_password_box_results, "luaGetPasswordBoxResults", g_hook_lua_get_password_box_results)
+/* With the "Online Extras" mod these are real, see utils/online_account.c. */
+static so_hook g_hook_lua_show_password_box,g_hook_lua_is_password_box_finished,g_hook_lua_get_password_box_results;
+static char *account_kept;   /* what the loader's menu script asked for */
+static int hook_lua_show_password_box(void *L) {
+    if (mcsm_account_available()) {
+        const char *(*text)(void *, int, size_t *) = (void *)so_symbol(&so_mod_gameengine, "lua_tolstring");
+        const char *first = text ? text(L, 1, NULL) : NULL;
+        if (first && !strcmp(first, "mcsm keep")) {
+            const char *second = text(L, 2, NULL);
+            mcsm_account_keep(second ? second : "");
+        } else if (first && !strcmp(first, "mcsm kept")) {
+            free(account_kept);
+            account_kept = mcsm_account_kept();
+        } else if (first && !strcmp(first, "mcsm answer")) {
+            free(account_kept);
+            account_kept = strdup(mcsm_account_answer());
+        } else if (first && !strcmp(first, "mcsm info")) {
+            free(account_kept);
+            account_kept = strdup(mcsm_account_info());
+        } else if (first && !strcmp(first, "mcsm set")) {
+            const char *second = text(L, 2, NULL);
+            mcsm_account_set(second ? second : "");
+        } else if (first && !strcmp(first, "mcsm due")) {
+            const char *second = text(L, 2, NULL);
+            free(account_kept);
+            account_kept = strdup(mcsm_account_choices_due(second ? second : ""));
+        } else if (first && !strcmp(first, "mcsm sent")) {
+            const char *second = text(L, 2, NULL);
+            mcsm_account_choices_queued(second ? second : "");
+        } else if (first && !strcmp(first, "mcsm left")) {
+            free(account_kept);
+            account_kept = strdup(mcsm_account_choices_state());
+        } else if (first && !strcmp(first, "mcsm cloud")) {
+            const char *second = text(L, 2, NULL);
+            free(account_kept);
+            account_kept = strdup(mcsm_cloud_command(second ? second : ""));
+        } else mcsm_account_box_open();
+    }
+    return lua_push_forced_bool(L, 1, "luaShowPasswordBox") >= 0 ? 1 : 0;
+}
+static int hook_lua_is_password_box_finished(void *L) {
+    const int done = !mcsm_account_available() || mcsm_account_box_finished();
+    return lua_push_forced_bool(L, done, "luaIsPasswordBoxFinished") >= 0 ? 1 : 0;
+}
+static int lua_push_two_strings(void *L, const char *first, const char *second);
+static int hook_lua_get_password_box_results(void *L) {
+    const char *address, *code;
+    if (account_kept) {
+        const int one = lua_push_forced_string(L, account_kept, "luaGetPasswordBoxResults");
+        memset(account_kept, 0, strlen(account_kept));
+        free(account_kept);
+        account_kept = NULL;
+        return one > 0 ? 1 : 0;
+    }
+    const int count = mcsm_account_available() && mcsm_account_box_result(&address, &code) ?
+                      lua_push_two_strings(L, address, code) : 0;
+    mcsm_account_box_clear();
+    return count;   /* no values means cancelled */
+}
 /* GetCredential returns a fake NON-EMPTY credential (2026-07-23). The LOGIN_BYPASS
  * version returned bool true, which the menu read as "no stored credential" -> the
  * "sign up for full access" MyTelltale banner. A non-empty string reads as a valid
@@ -4264,13 +4988,50 @@ static int hook_lua_network_get_credential(void *L) {
     launch_state_mark_progress();
     if (++count <= 8U) l_info("FIX: luaNetworkAPIGetCredential -> stored credential (signed-in) count=%u", count);
 #endif
-    int ret = lua_push_forced_string(L, "mcsm_local_ttg_cred", "NetworkAPIGetCredential");
-    return ret >= 0 ? ret : SO_CONTINUE(int, g_hook_lua_network_get_credential, L);
+    /* While the game starts the answer stays the same with and without the mod:
+     * startup never waits for a server. The menu asks for the real one later. */
+    int ret = mcsm_account_available() && launch_state_local_content_ready() ? -1 :
+              lua_push_forced_string(L, "mcsm_local_ttg_cred", "NetworkAPIGetCredential");
+    if (ret < 0) ret = SO_CONTINUE(int, g_hook_lua_network_get_credential, L);
+#ifdef DEBUG_SOLOADER
+    int (*type)(void *, int) = (void *)so_symbol(&so_mod_gameengine, "lua_type");
+    if (count <= 8U && type) l_info("ONLINE: stored sign-in: %d values, type %d", ret, ret > 0 ? type(L, -ret) : -1);
+#endif
+    return ret;
 }
 LOGIN_BYPASS(hook_lua_session_log_process, "luaSessionLogProcess", g_hook_lua_session_log_process)
-LOGIN_BYPASS(hook_lua_cloud_sync_userdata, "luaNetworkAPICloudSyncUserData", g_hook_lua_cloud_sync_userdata)
-LOGIN_BYPASS(hook_lua_upload_cached, "luaUploadCachedObjectToServer", g_hook_lua_upload_cached)
-LOGIN_BYPASS(hook_lua_upload_pending, "luaUploadPendingObjectsToServer", g_hook_lua_upload_pending)
+/* Only Save 1, only from the loader's menu script, see utils/online_cloud.c. */
+static so_hook g_hook_lua_cloud_sync_userdata;
+static int hook_lua_cloud_sync_userdata(void *L) {
+    const char *(*text)(void *, int, size_t *) = (void *)so_symbol(&so_mod_gameengine, "lua_tolstring");
+    const char *place = text ? text(L, 1, NULL) : NULL;
+    if (place && !strcmp(place, "cloud_save_slot_location") && mcsm_cloud_ready() && mcsm_account_signed_in())
+    {
+        const int ret = SO_CONTINUE(int, g_hook_lua_cloud_sync_userdata, L);
+#ifdef DEBUG_SOLOADER
+        int (*truth)(void *, int) = (void *)so_symbol(&so_mod_gameengine, "lua_toboolean");
+        l_info("CLOUD: comparison %s", ret > 0 && truth && truth(L, -1) ? "started" : "could not start");
+#endif
+        return ret;
+    }
+    LOGIN_BYPASS_DIAG("luaNetworkAPICloudSyncUserData");
+    return lua_push_forced_bool(L, 1, "luaNetworkAPICloudSyncUserData") >= 0 ? 1 : 0;
+}
+/* The choice lists of the saves, once signed in. They are only read. */
+#define CHOICE_UPLOAD(fn_name, label, hook_var)                         \
+    static so_hook hook_var;                                            \
+    static int fn_name(void *L) {                                       \
+        if (mcsm_account_signed_in()) {                                 \
+            const char *(*text)(void *, int, size_t *) = (void *)so_symbol(&so_mod_gameengine, "lua_tolstring"); \
+            l_info("ONLINE: %s(%s)", label, text && text(L, 1, NULL) ? text(L, 1, NULL) : ""); \
+            return SO_CONTINUE(int, hook_var, L);                       \
+        }                                                               \
+        LOGIN_BYPASS_DIAG(label);                                       \
+        return lua_push_forced_bool(L, 1, label) >= 0 ? 1 : 0;         \
+    }
+CHOICE_UPLOAD(hook_lua_upload_cached, "luaUploadCachedObjectToServer", g_hook_lua_upload_cached)
+CHOICE_UPLOAD(hook_lua_upload_pending, "luaUploadPendingObjectsToServer", g_hook_lua_upload_pending)
+static so_hook g_hook_http_fetch,g_hook_http_push,g_hook_http_pull;
 
 /* Chore/scene-name tracers (2026-06-21). bootTitle stalls AFTER setting the
  * "Checking For DLC" text but BEFORE ConnectedContentManager_Update (its
@@ -4394,6 +5155,54 @@ static int hook_lua_choreplay(void *L) {
  * boundaries, from "logical:<User>/" to "logical:<Temp>/", should make the
  * entire save system transparently piggyback on the location we know works,
  * with no other code needing to change. */
+/* Save-slot identity must never be guessed as slot 1.  The shipped scripts carry the
+ * active slot in resource names (saveslotN.bundle / _saveslotN_id.estore), but scanning slot files is not selecting them. Remember only explicit selection
+ * events and valid EventLogCreate identities so missing names can be repaired without
+ * merging every slot's choices into slot 1. */
+static atomic_uint g_active_save_slot = ATOMIC_VAR_INIT(0);
+
+static unsigned save_slot_from_string(const char *s) {
+    if (!s) return 0;
+    const char *p=strrchr(s,'/');p=p?p+1:s;
+    if(*p=='_')++p;
+    static const char needle[]="saveslot";
+    for(unsigned i=0;i<sizeof(needle)-1u;++i) {
+        char c=p[i];if(!c)return 0;
+        if(c>='A' && c<='Z')c=(char)(c-'A'+'a');
+        if(c!=needle[i])return 0;
+    }
+    const char *d=p+sizeof(needle)-1u;
+    if(*d<'0' || *d>'9')return 0;
+    unsigned slot=0;
+    while(*d>='0' && *d<='9') {
+        if(slot>999u)return 0;
+        slot=slot*10u+(unsigned)(*d++-'0');
+    }
+    if(slot && (!*d || *d=='_' || *d=='.'))return slot;
+    return 0;
+}
+
+static void remember_active_save_slot(const char *s, const char *why) {
+    const unsigned slot = save_slot_from_string(s);
+    if (!slot) return;
+    const unsigned old = atomic_exchange_explicit(&g_active_save_slot, slot,
+                                                   memory_order_relaxed);
+    if (old != slot) {
+        l_info("SAVEFIX: active save slot -> %u from %s ('%s')", slot,
+               why ? why : "resource", s);
+    }
+}
+
+/* SaveLoad_SetSlot emits this after assigning mPrefs["Saved Game Bundle"].
+ * This explicit selection event is authoritative; inspecting/copying a file is not. */
+static so_hook g_hook_lua_create_event_log_event;
+static int hook_lua_create_event_log_event(void *L) {
+    const char *event = trace_arg_str(L, 1);
+    if (event && strcmp(event, "Save File Select") == 0)
+        remember_active_save_slot(trace_arg_str(L, 2), "Save File Select");
+    return SO_CONTINUE(int, g_hook_lua_create_event_log_event, L);
+}
+
 static int redirect_logical_user_to_temp(void *L, int idx) {
     typedef int (*LuaTypeFn2)(void *L, int idx);
     typedef const char *(*LuaToLStringFn2)(void *L, int idx, size_t *len);
@@ -4417,6 +5226,7 @@ static int redirect_logical_user_to_temp(void *L, int idx) {
     if (!s) {
         return 0;
     }
+    /* ResourceExists and slot-list enumeration do not select a save slot. */
     /* ★ BOTH SPELLINGS. The game writes the SAME location two ways, and this
      * matched only one of them until 2026-07-31:
      *
@@ -4453,8 +5263,7 @@ static int redirect_logical_user_to_temp(void *L, int idx) {
          * save-system's own naming convention (saveslot* / _saveslot*) so
          * we don't touch unrelated bare-named resources elsewhere in the
          * game. */
-        if (strncmp(s, "saveslot", 8) == 0 || strncmp(s, "saveSlot", 8) == 0 ||
-            strncmp(s, "_saveslot", 9) == 0 || strncmp(s, "_saveSlot", 9) == 0 ||
+        if (save_slot_from_string(s) != 0 ||
             /* CROWD-CHOICE FIX (2026-07-17): the stats WRITE goes to
              * logical:<User>/choice.prop -> redirected to <Temp>, but ChoiceStats.lua
              * READS via bare ResourceExists('choice.prop')/PropertyGet, which was NOT
@@ -4487,6 +5296,10 @@ static int redirect_logical_user_to_temp(void *L, int idx) {
         return 0;
     }
     char newpath[256];
+    if (strlen(suffix) >= sizeof(newpath) - sizeof("logical:<Temp>/") + 1u) {
+        l_warn("SAVEFIX: oversized save resource rejected without truncating its identity");
+        return 0;
+    }
     sceClibSnprintf(newpath, sizeof(newpath), "logical:<Temp>/%s", suffix);
 #ifdef DEBUG_SOLOADER
     static uint32_t redirect_count = 0;
@@ -4656,7 +5469,15 @@ static int hook_lua_query_event_log(void *L) {
  * (=1) yet PARSED under the bare name (NULL location) -> empty stats screen after
  * a chapter. Redirect the bare read for PropertyExists too (whitelist-scoped to
  * choice.prop/choicestats.prop/saveslot*, so other keys are untouched). */
-REDIRECT_ARG1_HOOK(hook_lua_property_exists, g_hook_lua_property_exists)
+static so_hook g_hook_lua_property_exists;
+static int hook_lua_property_exists(void *L) {
+    if (lua_is_optional_account_splash_lookup(L)) {
+        int ret = lua_push_forced_bool(L, 1, "optional account splash");
+        if (ret >= 0) return ret;
+    }
+    redirect_logical_user_to_temp(L, 1);
+    return SO_CONTINUE(int, g_hook_lua_property_exists, L);
+}
 
 /* 2026-07-03 CHOICES FIX. Decompiled EventLog.lua: player choices are
  * recorded into an EVENT LOG (.estore) whose backing resource is created &
@@ -4718,11 +5539,109 @@ REDIRECT_ARG1_HOOK(hook_lua_property_clearkeys,  g_hook_lua_property_clearkeys)
  * the underflow. Refusing that single case turns "wipe the log" back into the
  * correct answer for a missing anchor, which is "there is nothing after it to
  * delete". Nothing else about the function changes. */
-static volatile int g_eventlog_truncate_active = 0;
+/* ★★★ 2026-08-17 — PER-THREAD, BUT **NOT** _Thread_local. THIS WAS SILENTLY DEAD.
+ *
+ * The guard describes ONE CALL CHAIN, not a global mode: luaDeleteAllEventsAfterEvent
+ * calls EventStorage::DeleteEvents synchronously on its own thread, so the arm/disarm
+ * pair and the call it protects are always the same thread. A process-global counter got
+ * both directions wrong under concurrency, so per-thread state is right.
+ *
+ * ☠ BUT `_Thread_local` DOES NOT RELIABLY PROVIDE IT ON THIS TOOLCHAIN, AND THAT MADE
+ * THE WHOLE GUARD A NO-OP. arm-vita-eabi has no native TLS, so `_Thread_local int x`
+ * compiles to __emutls_get_address, which is:
+ *
+ *     arr = pthread_getspecific(emutls_key);
+ *     if (arr == NULL) { arr = calloc(...); pthread_setspecific(emutls_key, arr); }
+ *
+ * On a thread that pte does not retain -- and the loader and several Sony libraries
+ * create threads with sceKernelCreateThread, which it does not -- pthread_getspecific
+ * returns NULL on EVERY call, so every access allocates a FRESH zeroed slot. The `++`
+ * in the arm therefore wrote to one allocation and the read inside
+ * hook_eventstorage_delete_events read a different, zero one. The guard would have
+ * reported nothing, refused nothing, and let the full-log wipe through exactly as if it
+ * had never been written -- while looking correct in review. (It also leaks per call.)
+ *
+ * So key on the Vita thread id directly. That is exact regardless of which API created
+ * the thread, allocates nothing, and cannot silently degrade. A slot is live while its
+ * depth is non-zero and frees itself when the depth returns to 0, so the table needs no
+ * lifecycle of its own. This path runs a handful of times a session (save and load), so
+ * the tiny spinlock is free. */
+#define EVENTLOG_GUARD_SLOTS 16
+static struct { SceUID tid; int depth; } g_eventlog_guard[EVENTLOG_GUARD_SLOTS];
+static atomic_flag g_eventlog_guard_lock = ATOMIC_FLAG_INIT;
+static int g_eventlog_guard_full_warned = 0;
+
+static void eventlog_guard_lock(void) {
+    while (atomic_flag_test_and_set_explicit(&g_eventlog_guard_lock, memory_order_acquire)) {
+        sceKernelDelayThread(50);
+    }
+}
+
+static void eventlog_guard_unlock(void) {
+    atomic_flag_clear_explicit(&g_eventlog_guard_lock, memory_order_release);
+}
+
+/* delta +1 arms for the calling thread, -1 disarms. Returns 1 if the arm succeeded (so
+ * the caller knows whether to pair a disarm), or for delta -1 always 1. */
+static int eventlog_guard_adjust(int delta) {
+    const SceUID tid = sceKernelGetThreadId();
+    int ok = 0;
+    int full = 0;
+
+    eventlog_guard_lock();
+    int slot = -1;
+    for (int i = 0; i < EVENTLOG_GUARD_SLOTS; ++i) {
+        if (g_eventlog_guard[i].depth > 0 && g_eventlog_guard[i].tid == tid) {
+            slot = i;
+            break;
+        }
+    }
+    if (slot < 0 && delta > 0) {
+        for (int i = 0; i < EVENTLOG_GUARD_SLOTS; ++i) {
+            if (g_eventlog_guard[i].depth == 0) {
+                slot = i;
+                g_eventlog_guard[i].tid = tid;
+                break;
+            }
+        }
+        if (slot < 0) {
+            full = !g_eventlog_guard_full_warned;
+            g_eventlog_guard_full_warned = 1;
+        }
+    }
+    if (slot >= 0) {
+        g_eventlog_guard[slot].depth += delta;
+        if (g_eventlog_guard[slot].depth < 0) {
+            g_eventlog_guard[slot].depth = 0;
+        }
+        ok = 1;
+    }
+    eventlog_guard_unlock();
+
+    if (full) {
+        l_warn("EVENTLOG: guard table full at %d concurrent threads — a full-log wipe "
+               "could not be guarded on this thread", EVENTLOG_GUARD_SLOTS);
+    }
+    return ok;
+}
+
+static int eventlog_guard_active(void) {
+    const SceUID tid = sceKernelGetThreadId();
+    int active = 0;
+    eventlog_guard_lock();
+    for (int i = 0; i < EVENTLOG_GUARD_SLOTS; ++i) {
+        if (g_eventlog_guard[i].depth > 0 && g_eventlog_guard[i].tid == tid) {
+            active = 1;
+            break;
+        }
+    }
+    eventlog_guard_unlock();
+    return active;
+}
 
 static so_hook g_hook_eventstorage_delete_events;
 static void hook_eventstorage_delete_events(void *self, uint32_t from, uint32_t to) {
-    if (g_eventlog_truncate_active && from == 0u && to == 0xFFFFFFFFu) {
+    if (from == 0u && to == 0xFFFFFFFFu && eventlog_guard_active()) {
         l_warn("EVENTLOG: ★ REFUSED a full event-log wipe. "
                "DeleteAllEventsAfterEvent could not find its anchor event, and the "
                "engine's 'delete after index -1' underflowed to 'delete events "
@@ -4757,13 +5676,16 @@ static int hook_lua_delete_all_events_after(void *L) {
      * the shipped scripts pass, and arming the guard is the safe default -- the only
      * call it can block is the underflow. */
     const int argc = g_lua_gettop_fast ? g_lua_gettop_fast(L) : 3;
-    const int arm = (argc <= 3);
-    if (arm) {
-        g_eventlog_truncate_active++;
+    const int armed = (argc <= 3) && eventlog_guard_adjust(+1);
+    if (argc <= 3 && !armed) {
+        /* Preserve choices if concurrent calls exhaust the protection table.
+         * Running unguarded could turn a missing anchor into delete-all. */
+        l_warn("EVENTLOG: deletion deferred because this thread could not be guarded");
+        return 0;
     }
     int ret = SO_CONTINUE(int, g_hook_lua_delete_all_events_after, L);
-    if (arm) {
-        g_eventlog_truncate_active--;
+    if (armed) {
+        eventlog_guard_adjust(-1);
     }
     return ret;
 }
@@ -4783,22 +5705,28 @@ static int hook_lua_delete_all_events_after(void *L) {
  * why fixing the preference load is most of fixing choices.
  *
  * This is the belt to that braces: a name that did not survive the preference lookup
- * is repaired from the save slot, which is knowable without prefs -- slot 1 is what
- * every path in this port uses, and the file it names is on the card. A degenerate
- * name is REFUSED rather than bound, because binding it creates a second event log
- * that silently competes with the real one. */
+ * is repaired from the slot carried by the surrounding save/resource calls. Older
+ * builds hard-coded slot 1 here, which merged other slots' choices into save one and
+ * is the direct reason choices appeared to load only there. A degenerate name is never
+ * bound to a guessed slot, because that creates a second event log that silently
+ * competes with the real one. */
 static int event_log_name_is_degenerate(const char *s) {
-    if (!s || !*s) return 1;
-    /* The real form is "<slot>_id" — anything shorter than that never carried a slot. */
-    if (strcmp(s, "_id") == 0) return 1;
-    if (!strstr(s, "saveslot") && !strstr(s, "saveSlot")) return 1;
-    return 0;
+    return save_slot_from_string(s) == 0;
 }
 
 static so_hook g_hook_lua_event_log_create;
 static int hook_lua_event_log_create(void *L) {
     const char *name = trace_arg_str(L, 1);
     const char *res  = trace_arg_str(L, 3);
+    char name_before[256];
+    char res_before[256];
+    if ((name && strlen(name)>=sizeof(name_before)) ||
+        (res && strlen(res)>=sizeof(res_before))) {
+        l_warn("EVENTLOG: oversized identity retained without guessing a truncated save slot");
+        return SO_CONTINUE(int, g_hook_lua_event_log_create, L);
+    }
+    sceClibSnprintf(name_before, sizeof(name_before), "%s", name ? name : "");
+    sceClibSnprintf(res_before, sizeof(res_before), "%s", res ? res : "");
 #ifdef DEBUG_SOLOADER
     static uint32_t count = 0;
     if (++count <= 24U) {
@@ -4807,29 +5735,61 @@ static int hook_lua_event_log_create(void *L) {
     }
 #endif
 
-    if (event_log_name_is_degenerate(name) || event_log_name_is_degenerate(res)) {
-        /* Repair both arguments to the slot the rest of this port already uses, so
-         * the choices land in the log the save actually references. */
+    const unsigned name_slot = save_slot_from_string(name_before);
+    const unsigned res_slot  = save_slot_from_string(res_before);
+    const unsigned active_slot =
+        atomic_load_explicit(&g_active_save_slot, memory_order_relaxed);
+    unsigned slot = 0;
+    if (name_slot && res_slot && name_slot != res_slot) {
+        /* Neither half of a mismatched pair is automatically authoritative. Use the
+         * surrounding resource flow only when it corroborates one of them; otherwise
+         * leave the call untouched instead of silently moving choices to name_slot. */
+        if (active_slot == name_slot || active_slot == res_slot) slot = active_slot;
+    } else {
+        slot = name_slot ? name_slot : (res_slot ? res_slot : active_slot);
+    }
+
+    if (event_log_name_is_degenerate(name_before) ||
+        event_log_name_is_degenerate(res_before) ||
+        (name_slot && res_slot && name_slot != res_slot)) {
+        /* Repair from the slot actually observed in this call or in the immediately
+         * preceding save-resource flow.  Never invent slot 1: that merged choices from
+         * every other slot into save one and made the correct logs appear empty. */
         typedef const char *(*LuaPushStringFn3)(void *, const char *);
         typedef void (*LuaReplaceFn3)(void *, int);
         LuaPushStringFn3 pushs = (LuaPushStringFn3)so_symbol(&so_mod_gameengine, "lua_pushstring");
         LuaReplaceFn3    repl  = (LuaReplaceFn3)so_symbol(&so_mod_gameengine, "lua_replace");
-        if (pushs && repl) {
-            pushs(L, "_saveslot1_id");            repl(L, 1);
-            pushs(L, "logical:<Temp>/_saveslot1_id.estore"); repl(L, 3);
+        if (slot && pushs && repl) {
+            char fixed_name[64];
+            char fixed_res[128];
+            sceClibSnprintf(fixed_name, sizeof(fixed_name), "_saveslot%u_id", slot);
+            sceClibSnprintf(fixed_res, sizeof(fixed_res),
+                            "logical:<Temp>/_saveslot%u_id.estore", slot);
+            pushs(L, fixed_name); repl(L, 1);
+            pushs(L, fixed_res);  repl(L, 3);
+            if (!active_slot)
+                atomic_store_explicit(&g_active_save_slot, slot, memory_order_relaxed);
             l_warn("EVENTLOG: ★ EventLogCreate was given a name the preference lookup "
-                   "did not survive (name='%s' resource='%s') — rebuilt as "
-                   "'_saveslot1_id' / 'logical:<Temp>/_saveslot1_id.estore'. Choices "
-                   "made this session would otherwise have gone into a log the save "
-                   "does not reference.",
-                   name ? name : "(nil)", res ? res : "(nil)");
+                   "did not survive or a mismatched pair (name='%s' resource='%s') — "
+                   "rebuilt for the ACTIVE slot %u as '%s' / '%s'. Choices now stay "
+                   "isolated per save slot.", name_before, res_before, slot,
+                   fixed_name, fixed_res);
+        } else if (!slot) {
+            l_warn("EVENTLOG: EventLogCreate is degenerate or mismatched "
+                   "(name='%s' resource='%s', active=%u) and no slot is safely "
+                   "authoritative. Refusing to guess slot 1 or prefer either half; "
+                   "the original call is left untouched so another slot's choices "
+                   "cannot be silently merged.", name_before, res_before, active_slot);
         } else {
             l_warn("EVENTLOG: EventLogCreate name is degenerate (name='%s') and "
                    "lua_pushstring/lua_replace are unavailable — choices this session "
                    "will not be recorded against the save",
-                   name ? name : "(nil)");
+                   name_before);
         }
     } else {
+        /* A preview/copy can create another slot's log without selecting it.
+         * Only seed an unknown selection here; explicit Save File Select wins. */
+        if (!active_slot) remember_active_save_slot(name_before, "EventLogCreate");
         redirect_logical_user_to_temp(L, 3); /* the backing-resource path arg */
     }
 
@@ -4934,34 +5894,128 @@ static int hook_lua_set_download_completed_cb(void *L) {
  *
  * Only prefs.prop. choice.prop deliberately excluded: it EXISTS (114665 bytes of
  * shipped crowd data) and creating over it would destroy that. */
-static void prefs_create_resource_once(void *L) {
+/* An MSV5 property set with no properties in it serialises to 64 bytes on this title
+ * (device-measured). Anything at or below this is "empty, nothing to lose"; anything
+ * above it is a real preference set that must never be created over. Deliberately
+ * inclusive of 64 itself, because a 64-byte file IS the empty set. */
+#define MCSM_PREFS_EMPTY_MAX_BYTES 64LL
+
+static int prefs_create_resource_once(void *L) {
+    if (g_prefs_native_save_ready) return 1;
     static int done = 0;
-    if (done || !L || !mcsm_cfg()->prefs_create) return;
-    done = 1;
+    if (done) return 1;
+    if (!L || !mcsm_cfg()->prefs_create) return 0;
+
+    /* ★★★ 2026-08-18 — NEVER CREATE OVER A PREFERENCE FILE THAT HAS CONTENT.
+     * THIS FUNCTION WAS DESTROYING THE SETTINGS IT EXISTS TO PERSIST.
+     *
+     * luaCreate() makes a NEW, EMPTY resource. Pointed at a name that already has a
+     * populated property set behind it, it does not "register" that set -- it replaces
+     * it. The device log shows the whole mechanism in four consecutive lines:
+     *
+     *     SAVEIO open fd=17 flags=0x601 ux0:data/mcsm/Temp/prefs.prop   (O_WRONLY|CREAT|TRUNC)
+     *     PREFSCREATE: created 'logical:<Temp>/prefs.prop'
+     *     SAVEIO pwrite fd=17 count=64 -> 64
+     *
+     * 64 bytes is an MSV5 header with no properties in it. Every boot truncated the
+     * player's preferences and wrote an empty set over them -- and then every later
+     * SavePrefs read that empty file, found it identical to the empty set in memory,
+     * and correctly wrote nothing. In the same log SavePrefs ran four times while the
+     * write count stayed at 2 and the read count climbed 4 -> 5 -> 6. That is the
+     * complete "settings never persist" mechanism, and it was self-inflicted.
+     *
+     * The registration is still worth doing on a FIRST-EVER launch, where there is no
+     * file and nothing to lose -- that is the case it was written for. So the rule is
+     * simply: create only when there is no content to destroy. An existing preference
+     * set is proof that the resource is already reachable, which makes the creation
+     * both unnecessary and harmful.
+     *
+     * Checked with file_size() on the canonical path, which is where
+     * canonicalize_prefs_path() sends every prefs.prop open, so this sees exactly the
+     * bytes the engine would. */
+    {
+        const long long existing = file_size(DATA_PATH "Temp/prefs.prop");
+        if (existing > MCSM_PREFS_EMPTY_MAX_BYTES) {
+            done = 1;   /* nothing to do, ever again this session */
+            l_info("PREFSCREATE: SKIPPED — Temp/prefs.prop already holds %lld bytes of "
+                   "preferences. luaCreate() would replace that set with an empty one "
+                   "and truncate the file to a bare 64-byte header, which is exactly how "
+                   "settings were being lost on every boot. The file existing at all "
+                   "means the resource is already reachable.", existing);
+            return 1;
+        }
+    }
+
+    /* ★ BOUND THE RETRIES, AND RESOLVE THE SYMBOLS EXACTLY ONCE.
+     *
+     * The caller (prefs_reload_once) is driven from hook_lua_load, which runs for EVERY
+     * resource load -- thousands of times during a scene load. It returns without
+     * latching whenever this function returns 0, so any permanent failure here turned
+     * every subsequent luaLoad into five so_symbol() calls, each a linear scan of
+     * libGameEngine.so's dynamic symbol table (a 17MB module), during exactly the phase
+     * that is already I/O bound. A missing symbol is not a transient condition: five
+     * attempts is generous, and after that we say so once and stop. */
+    enum { PREFSCREATE_MAX_ATTEMPTS = 5 };
+    static int attempts = 0;
+    if (attempts >= PREFSCREATE_MAX_ATTEMPTS) return 0;
 
     typedef int  (*LuaGetTopFn)(void *);
     typedef void (*LuaSetTopFn)(void *, int);
     typedef const char *(*LuaPushStringFn)(void *, const char *);
+    typedef void *(*LuaNewThreadFn)(void *);
     typedef int  (*LuaCFn)(void *);
 
-    LuaGetTopFn     gettop = (LuaGetTopFn)so_symbol(&so_mod_gameengine, "lua_gettop");
-    LuaSetTopFn     settop = (LuaSetTopFn)so_symbol(&so_mod_gameengine, "lua_settop");
-    LuaPushStringFn pushs  = (LuaPushStringFn)so_symbol(&so_mod_gameengine, "lua_pushstring");
-    LuaCFn          create = (LuaCFn)so_symbol(&so_mod_gameengine, "_Z9luaCreateP9lua_State");
-    if (!gettop || !settop || !pushs || !create) {
-        l_warn("PREFSCREATE: lua_gettop/settop/pushstring/luaCreate not all resolved "
-               "— cannot register prefs.prop; settings will not persist");
-        return;
+    static LuaGetTopFn     gettop;
+    static LuaSetTopFn     settop;
+    static LuaPushStringFn pushs;
+    static LuaNewThreadFn  newthread;
+    static LuaCFn          create;
+    if (!gettop)    gettop    = (LuaGetTopFn)so_symbol(&so_mod_gameengine, "lua_gettop");
+    if (!settop)    settop    = (LuaSetTopFn)so_symbol(&so_mod_gameengine, "lua_settop");
+    if (!pushs)     pushs     = (LuaPushStringFn)so_symbol(&so_mod_gameengine, "lua_pushstring");
+    if (!newthread) newthread = (LuaNewThreadFn)so_symbol(&so_mod_gameengine, "lua_newthread");
+    if (!create)    create    = (LuaCFn)so_symbol(&so_mod_gameengine, "_Z9luaCreateP9lua_State");
+    if (!gettop || !settop || !pushs || !newthread || !create) {
+        if (++attempts >= PREFSCREATE_MAX_ATTEMPTS) {
+            l_warn("PREFSCREATE: lua_gettop/settop/pushstring/newthread/luaCreate not all "
+                   "resolved after %d attempts — giving up. prefs.prop cannot be "
+                   "registered, so the engine-side preference read stays broken; the "
+                   "prefs.prop path canonicalisation in reimpl/io.c is what covers this.",
+                   attempts);
+        }
+        return 0;
     }
 
+    /* Never run luaCreate on the caller's stack.  luaCreate clears its lua_State,
+     * which was harmless from luaSavePrefs (no arguments) but catastrophic from the
+     * luaLoad fallback: it deleted the resource-name argument immediately before the
+     * original Load() ran.  That could turn the first chapter/resource load into an
+     * unresolvable poll.  A temporary coroutine shares the same global/resource
+     * system while owning an independent empty stack. */
     const int before = gettop(L);
-    settop(L, 0);
-    pushs(L, "logical:<Temp>/prefs.prop");
-    (void)create(L);
-    settop(L, 0);
-    l_info("PREFSCREATE: created 'logical:<Temp>/prefs.prop' (stack was %d, cleared "
-           "— luaSavePrefs reads no arguments). If settings now persist, this was the "
+    void *scratch = newthread(L); /* thread object remains rooted on L during the call */
+    if (!scratch) {
+        settop(L, before);
+        /* Charge the same budget the symbol-resolution failure does. hook_lua_save_prefs
+         * calls this on every SavePrefs with no bound of its own, so an exempt failure
+         * mode would retry forever instead of reporting once and stopping. */
+        if (++attempts >= PREFSCREATE_MAX_ATTEMPTS) {
+            l_warn("PREFSCREATE: lua_newthread failed %d times — giving up on "
+                   "registering prefs.prop this session", attempts);
+        } else {
+            l_warn("PREFSCREATE: lua_newthread failed — will retry on the next safe trigger");
+        }
+        return 0;
+    }
+    pushs(scratch, "logical:<Temp>/prefs.prop");
+    (void)create(scratch);
+    settop(scratch, 0);
+    settop(L, before);            /* pop the thread and preserve every caller argument */
+    done = 1;
+    l_info("PREFSCREATE: created 'logical:<Temp>/prefs.prop' on an isolated Lua stack "
+           "(caller stack preserved at %d). If settings now persist, this was the "
            "missing registration LocateResource needed.", before);
+    return 1;
 }
 
 /* ★★ 2026-08-11 — THE PREFERENCE LOAD RUNS BEFORE THE RESOURCE IT NEEDS EXISTS.
@@ -4996,6 +6050,7 @@ static void prefs_create_resource_once(void *L) {
  * If any of those is not satisfied it does nothing at all, which is today's
  * behaviour. */
 static void prefs_reload_once(void *L) {
+    if (g_prefs_native_save_ready) return; /* native boot load precedes cached Lua handles */
     static int done = 0;
     if (done) return;
 
@@ -5021,23 +6076,47 @@ static void prefs_reload_once(void *L) {
         return;
     }
 
-    done = 1;
-
     /* Make the resource exist before asking for it again. This is the same one-shot
      * registration the first SavePrefs used to perform; doing it here simply moves it
      * ahead of the read instead of behind it. */
-    prefs_create_resource_once(L);
+    if (!prefs_create_resource_once(L)) {
+        /* Symbol/Lua setup may still be settling; a later trigger retries. That retry
+         * is bounded inside prefs_create_resource_once (five attempts, then it latches
+         * and returns 0 forever), so this cannot become a per-luaLoad symbol-scan
+         * storm -- but latch here too once it has given up, so the two file_size()
+         * memory-card stats above stop as well. */
+        static int stat_attempts = 0;
+        if (++stat_attempts >= 5) {
+            done = 1;
+            l_warn("PREFSLOAD: the preference resource could not be registered — not "
+                   "retrying the reload on every resource load");
+        }
+        return;
+    }
 
     typedef int (*OpenUserPrefsFn)(void *self);
     OpenUserPrefsFn open_prefs = (OpenUserPrefsFn)so_symbol(&so_mod_gameengine,
         "_ZN10GameEngine13OpenUserPrefsEv");
     if (!open_prefs) {
+        /* ★ LATCH. A missing symbol is permanent, and this function is driven from
+         * hook_lua_load -- every resource load, thousands per scene. Returning without
+         * latching re-ran a linear scan of libGameEngine.so's dynamic symbol table (a
+         * 17MB module) plus the two file_size() memory-card stats above, per luaLoad,
+         * during the phase that is already I/O bound. That is the same symbol-scan storm
+         * the retry budget above exists to prevent, left in the one branch that could
+         * not recover from it anyway. */
+        done = 1;
         l_warn("PREFSLOAD: GameEngine::OpenUserPrefs not resolved — cannot re-read "
                "preferences; settings will not persist");
         return;
     }
 
+    done = 1;
     const int rc = open_prefs(g_game_engine_self);
+    /* The reload is the ONE moment the engine is supposed to read the file. If the
+     * report still says read=0 immediately after this call, the resource lookup failed
+     * and every other layer is irrelevant -- that is the whole diagnosis in one line. */
+    mcsm_prefs_io_report("after the OpenUserPrefs reload");
     l_info("PREFSLOAD: ★ re-ran GameEngine::OpenUserPrefs after registering the "
            "resource (rc=%d, Temp/prefs.prop=%lld bytes, root=%lld). The boot-time "
            "load ran before luaCreate could make prefs.prop locatable, which is why "
@@ -5058,16 +6137,25 @@ static int hook_lua_save_prefs(void *L) {
     count++;
     l_info("SAVETRACE: SavePrefs ENTER #%u", count);
 #endif
-    prefs_create_resource_once(L);
-    /* Stamp both copies BEFORE the save so the mirror can tell which one the engine
-     * wrote instead of assuming. Assuming is what froze the preferences at their
-     * first-ever contents — see the PREFSYNC comment block in init.c. */
-    mcsm_prefs_snapshot_before_save();
+    (void)prefs_create_resource_once(L);
     int ret = SO_CONTINUE(int, g_hook_lua_save_prefs, L);
+    mcsm_boot_settings_flush();
 #ifdef DEBUG_SOLOADER
     l_info("SAVETRACE: SavePrefs RETURN #%u", count);
 #endif
-    mcsm_sync_prefs_after_save();
+    /* Do not mirror here: the engine's descriptor is still open and stat() can see
+     * stale size/mtime. close_soloader performs the durable, direction-aware mirror
+     * immediately after fsync+close, when the written bytes are actually visible. */
+    {
+        /* Report on the first few saves only. The interesting information is whether a
+         * READ ever happened, which is established early; repeating it every save would
+         * bury it. */
+        static unsigned reports = 0;
+        if (reports < 3u) {
+            reports++;
+            mcsm_prefs_io_report("after SavePrefs");
+        }
+    }
     return ret;
 }
 
@@ -5161,6 +6249,7 @@ static int hook_lua_resource_is_loaded(void *L) {
 }
 #endif /* DEBUG_SOLOADER */
 
+#ifdef DEBUG_SOLOADER
 /* ScenePreload runs through the engine's own scheduler; the loader does not
  * drive it.
  *
@@ -5200,6 +6289,8 @@ static int hook_lua_scene_preload(void *L) {
 #endif
     return ret;
 }
+
+#endif
 
 #ifdef DEBUG_SOLOADER
 static so_hook g_hook_lua_advance_preload;
@@ -5288,6 +6379,11 @@ static int lua_push_forced_string(void *L, const char *value, const char *label)
     g_lua_pushstring_fast(L, value);
     return 1;
 }
+static int lua_push_two_strings(void *L, const char *first, const char *second) {
+    if (lua_push_forced_string(L, first, "luaGetPasswordBoxResults") < 0) return 0;
+    g_lua_pushstring_fast(L, second);
+    return 2;
+}
 
 static int hook_forced_lua_bool(void *L,
                                 int value,
@@ -5318,61 +6414,32 @@ static so_hook g_hook_lua_is_episode_available;
 static so_hook g_hook_lua_is_episode_purchased;
 static so_hook g_hook_lua_is_episode_downloaded;
 static so_hook g_hook_lua_is_episode_unlicensed;
-static so_hook g_hook_lua_get_demo_mode;
 static so_hook g_hook_lua_get_demo_timeout;
 static so_hook g_hook_lua_platform_get_trial_timeout;
 static so_hook g_hook_lua_platform_can_user_make_purchases;
 static so_hook g_hook_lua_platform_is_user_space_available;
 static so_hook g_hook_lua_is_storage_selected;
-static so_hook g_hook_lua_save_load_has_available_space;
-static so_hook g_hook_lua_platform_get_free_disk_space;
-static so_hook g_hook_lua_storage_device_error_on_removal;
-static so_hook g_hook_lua_is_save_game_corrupt;
-static so_hook g_hook_lua_file_is_last_error_corrupt_save_file;
 static so_hook g_hook_gameengine_get_trial_version;
 static so_hook g_hook_gameengine_get_trial_version_secure;
-static so_hook g_hook_ttplatform_is_trial_version;
-static so_hook g_hook_ttplatform_is_user_space_available;
 static so_hook g_hook_platform_android_is_user_space_available;
 
 static int hook_lua_platform_is_connected_to_internet(void *L) {
     static uint32_t count = 0;
-    /* CROWD-CHOICE STATS (2026-07-22): the end-of-episode "% of players" screen
-     * checks THIS right before reading the (locally-served) choice.prop and shows
-     * "offline" when it's false. Every real call happens in-game (device logs: all
-     * at frame ~3000+, none during the boot DLC verification), so report connected
-     * ONCE A SCENE IS LIVE and stay false during pure boot. Online once a scene is
-     * live (menu included) so the crowd-choice stats work; the upsell banner is
-     * killed separately by forcing the season purchased (IsEpisodePurchased=1).
-     *
-     * ★ CONFIRMED FROM THE SHIPPED LUA (2026-07-31), not inferred. Two different
-     * gates read this, and they disagree about whether it is required:
-     *   menu_endepisode.lua: connected = MenuUtils_PlatformIsConnectedToInternet()
-     *       and not IsPlatformWiiU(); if false -> popupSplash_statsOffline_body.
-     *       No local fallback -- so the end-of-episode stats genuinely need this.
-     *   menu_main.lua: the Stats entry also accepts ResourceExists('choice.prop'),
-     *       i.e. the game's OWN offline path, which is why the pre-baked crowd file
-     *       matters (init.c mirror_crowd_choice_data).
-     * Nothing about SAVING choices depends on this flag; that path was broken by an
-     * unredirected "logical://<User>/" spelling and is fixed in
-     * redirect_logical_user_to_temp(). Every server call this flag can reach
-     * (SessionLogProcess, Upload*ToServer, CloudSyncUserData) is already bypassed to
-     * an immediate local success, so "online" costs no network wait. */
-    int forced = launch_state_scene_active() ? 1 : 0;
+    /* bootTitle displays a real scene BEFORE ConnectedContentManager_Update.
+     * Using scene_active here accidentally enabled its remote-update branch.
+     * Stay offline through boot; ResetGame's menu/game handoff enables the
+     * existing local crowd-statistics screen without changing save behavior. */
+    int forced = launch_state_local_content_ready() ? 1 : 0;
     int ret = hook_forced_lua_bool(L, forced, "PlatformIsConnectedToInternet", &count);
     return ret >= 0 ? ret : SO_CONTINUE(int, g_hook_lua_platform_is_connected_to_internet, L);
 }
 
 static int hook_lua_platform_is_connected_to_license_server(void *L) {
     static uint32_t count = 0;
-    /* Tracks IsConnectedToInternet EXACTLY (both false at boot, both true once a
-     * scene is live). The documented DLC boot-loop is the "license-true +
-     * internet-false" IMPOSSIBLE state; keeping the two coupled means that combo
-     * never occurs. Reporting license-server connected in-game (alongside internet)
-     * makes the game consider full access VERIFIED, so the online menu stops
-     * showing the "sign up for full access" upsell banner. (2026-07-22)
-     * Gameplay-only (not the menu), coupled to the internet flag above. */
-    int forced = launch_state_scene_active() ? 1 : 0;
+    boot_dlc_prepare(L);
+    /* Match the internet flag throughout boot and later local stats. Reporting
+     * a reachable license server during the title screen starts remote updates. */
+    int forced = launch_state_local_content_ready() ? 1 : 0;
     int ret = hook_forced_lua_bool(L, forced, "PlatformIsConnectedToLicenseServer", &count);
     return ret >= 0 ? ret : SO_CONTINUE(int, g_hook_lua_platform_is_connected_to_license_server, L);
 }
@@ -5391,110 +6458,46 @@ static int hook_lua_begin_offers_enumeration(void *L) {
 
 static int hook_lua_offers_enumeration_ready(void *L) {
     static uint32_t count = 0;
+    boot_dlc_prepare(L);
     int ret = hook_forced_lua_bool(L, 1, "OffersEnumerationReady", &count);
     return ret >= 0 ? ret : SO_CONTINUE(int, g_hook_lua_offers_enumeration_ready, L);
 }
 
-/* EPISODE VISIBILITY via settings/game.txt
- * -----------------------------------------------------------------------------
- * The engine asks luaIsEpisodeAvailable/Downloaded once per episode. We answer
- * per chapter so ONLY the chapters you want appear in Episode Select -- and you
- * change which ones show WITHOUT ever rebuilding again: just edit a text file on
- * the Vita:
- *
- *     chapter1 = on
- *     chapter2 = auto
- *     chapter3 = off
- *
- * Resolution order for a given chapter N:
- *   1. Chapter 1 is ALWAYS available (never break the base game / a CH1 test).
- *   2. If game.txt lists N as on/off -> obey it exactly.
- *   3. Otherwise fall back to "is its data archive actually on disk?"
- *      (assets/MCSM_android_Minecraft10N_data.ttarch2).
- *   4. If we cannot identify the episode at all -> available (old safe default).
- * game.txt is read once and cached; `auto` uses on-disk detection. */
-static int mcsm_file_present(const char *path) {
-    FILE *f = fopen(path, "rb");
-    if (f) { fclose(f); return 1; }
-    return 0;
-}
-static signed char s_ch_override[9];        /* [1..8]: 1=show, 0=hide, -1=auto */
-static int         s_ch_settings_loaded = 0;
-static void mcsm_load_chapter_settings(void) {
-    const McsmGame *g = mcsm_game();
-    s_ch_override[0] = -1;
-    for (int i = 0; i < 8; i++) s_ch_override[i + 1] = (signed char)g->chapters[i];
-    s_ch_settings_loaded = 1;
-}
-/* Which chapter (1..8) is this availability query about, or 0 if we can't tell.
- * Handles both a string set-name ("...Minecraft10N...") and a numeric index. */
+/* Episode queries accept native float Lua numbers or resource-set names. */
 static int mcsm_episode_chapter(void *L) {
     typedef int         (*LuaTypeFn3)(void *, int);
     typedef const char *(*LuaToLStrFn3)(void *, int, size_t *);
-    typedef double      (*LuaToNumFn3)(void *, int);
+    typedef float       (*LuaToNumFn3)(void *, int, int *);
     static LuaTypeFn3 s_type; static LuaToLStrFn3 s_tolstr; static LuaToNumFn3 s_tonum;
     if (!s_type)   s_type   = (LuaTypeFn3)so_symbol(&so_mod_gameengine, "lua_type");
     if (!s_tolstr) s_tolstr = (LuaToLStrFn3)so_symbol(&so_mod_gameengine, "lua_tolstring");
-    if (!s_tonum)  s_tonum  = (LuaToNumFn3)so_symbol(&so_mod_gameengine, "lua_tonumber");
+    if (!s_tonum)  s_tonum  = (LuaToNumFn3)so_symbol(&so_mod_gameengine, "lua_tonumberx");
     if (!s_type) return 0;
     int t = s_type(L, 1);
     if (t == 3 /*LUA_TNUMBER*/ && s_tonum) {
-        int nch = (int)(s_tonum(L, 1) + 0.5);
+        int isnum = 0;
+        float value = s_tonum(L, 1, &isnum);
+        if (!isnum || value < 1.0f || value > 108.0f) return 0;
+        int nch = (int)value;
+        if (value != (float)nch) return 0;
+        if (nch >= 101 && nch <= 108) nch -= 100;
         return (nch >= 1 && nch <= 8) ? nch : 0;
     }
     if (t == 4 /*LUA_TSTRING*/ && s_tolstr) {
         const char *s = s_tolstr(L, 1, NULL);
         if (!s) return 0;
+        if (s[0] >= '1' && s[0] <= '8' && !s[1]) return s[0] - '0';
         const char *m = s;
         while ((m = strstr(m, "10")) != NULL) {
             char c = m[2];
-            if (c >= '1' && c <= '8') return c - '0';
+            if (c >= '1' && c <= '8' && (m[3] < '0' || m[3] > '9')) return c - '0';
             m += 2;
         }
     }
     return 0;
 }
 static int mcsm_episode_available(void *L) {
-#ifdef DEBUG_SOLOADER
-    static signed char s_logged[9];                    /* log each decision once (diag) */
-#endif
-    int ch = mcsm_episode_chapter(L);
-    if (ch == 1) return 1;                              /* CH1 = base game, always available */
-    if (!s_ch_settings_loaded) mcsm_load_chapter_settings();
-    if (ch >= 2 && ch <= 8) {
-        int vis; const char *src;
-        if (s_ch_override[ch] == 1)      { vis = 1; src = "game.txt"; }
-        else if (s_ch_override[ch] == 0) { vis = 0; src = "game.txt"; }
-        else {                                         /* unlisted -> require its data on disk (memoized) */
-            /* The three IsEpisode* menu hooks call this on every refresh while
-             * Episode-Select is open; the chapter archives don't appear/disappear
-             * mid-session (copied in before boot), so probe each at most once
-             * instead of fopen'ing a large .ttarch2 path per query. */
-            static signed char s_present[9] = { -1, -1, -1, -1, -1, -1, -1, -1, -1 };
-            if (s_present[ch] < 0) {
-                char path[256];
-                snprintf(path, sizeof(path),
-                         DATA_PATH "assets/MCSM_android_Minecraft10%d_data.ttarch2", ch);
-                s_present[ch] = (signed char)(mcsm_file_present(path) ? 1 : 0);
-            }
-            vis = s_present[ch]; src = "data-present";
-        }
-#ifdef DEBUG_SOLOADER
-        if (!s_logged[ch]) { s_logged[ch] = 1;
-            l_info("EPVIS: ch=%d -> %s (%s)", ch, vis ? "SHOW" : "hide", src); }
-#else
-        (void)src;
-#endif
-        return vis;
-    }
-    /* ch <= 0: an episode we cannot map to chapter 1..8. This previously returned
-     * 1 (show), which presented chapters with no data behind them. Default to HIDE
-     * so nothing unrecognized leaks into Episode Select. CH1 is recognized above,
-     * so the base game is never affected. */
-#ifdef DEBUG_SOLOADER
-    if (!s_logged[0]) { s_logged[0] = 1; l_info("EPVIS: unidentified episode -> hide"); }
-#endif
-    return 0;
+    return mcsm_episode_shown(mcsm_episode_chapter(L));
 }
 
 static int hook_lua_is_episode_available(void *L) {
@@ -5531,41 +6534,10 @@ static int hook_lua_is_episode_unlicensed(void *L) {
     return ret >= 0 ? ret : SO_CONTINUE(int, g_hook_lua_is_episode_unlicensed, L);
 }
 
-/* LANGUAGE. The engine loads ALL language packs as "constant" resource sets, so
- * getLocale doesn't pick the text language — luaGetUserSystemLanguage supplies
- * the initial choice, and luaLangSetCurLanguage applies later menu/prefs choices.
- * Force BOTH boundaries from settings/game.txt so stale prefs cannot switch a
- * builder-selected language back to English. The
- * value may be a locale (ru_RU/fr_FR/...) or a bare game language name; both map
- * to the engine's names: English/Russian/French/German/Spanish/Chinese/Portuguese. */
+/* Keep the file-selected language through boot, then honor supported runtime
+ * changes. Engine language names and Android locales share the same selection. */
 static void mcsm_forced_language_name(char *out, int outsz) {
-    /* Resolve ONCE and cache (this hook fires repeatedly as UI/scripts set up
-     * localized text; language.txt never changes mid-session). Mirrors the
-     * already-cached locale twin GetLocale() in java.c — avoids a memory-card
-     * open (up to 2 fopen syscalls via mcsm_open_setting) on every call. */
-    static char s_name[32];
-    static int s_resolved = 0;
-    if (!s_resolved) {
-        s_resolved = 1;
-        s_name[0] = '\0';
-        {
-            char v[32] = "";
-            strncpy(v, mcsm_game()->language, sizeof(v) - 1);
-            if (v[0]) {
-                static const struct { const char *code; const char *name; } m[] = {
-                    { "en", "English" }, { "ru", "Russian" }, { "fr", "French" },
-                    { "de", "German" },  { "es", "Spanish" }, { "zh", "Chinese" },
-                    { "pt", "Portuguese" },
-                };
-                int matched = 0;
-                for (unsigned i = 0; i < sizeof(m) / sizeof(m[0]); i++) {
-                    if (strncmp(v, m[i].code, 2) == 0) { snprintf(s_name, sizeof(s_name), "%s", m[i].name); matched = 1; break; }
-                }
-                if (!matched) snprintf(s_name, sizeof(s_name), "%s", v);  /* exact name (e.g. "Russian") passes through */
-            }
-        }
-    }
-    snprintf(out, outsz, "%s", s_name);
+    snprintf(out,outsz,"%s",mcsm_language_name());
 }
 
 static so_hook g_hook_lua_get_user_system_language;
@@ -5596,40 +6568,54 @@ static int hook_lua_get_user_system_language(void *L) {
 typedef void (*LuaReplaceFn)(void *L, int idx);
 static LuaReplaceFn g_lua_replace_fast;
 static so_hook g_hook_lua_lang_set_cur_language;
+static const char *lua_arg_string_checked(void *L,int idx);
 
-static int hook_lua_lang_set_cur_language(void *L) {
-    char forced[32];
-    mcsm_forced_language_name(forced, sizeof(forced));
-    if (forced[0]) {
-        if (!g_lua_pushstring_fast) {
-            g_lua_pushstring_fast = (LuaPushStringFn)so_symbol(&so_mod_gameengine, "lua_pushstring");
-        }
-        if (!g_lua_replace_fast) {
-            g_lua_replace_fast = (LuaReplaceFn)so_symbol(&so_mod_gameengine, "lua_replace");
-        }
-        if (g_lua_pushstring_fast && g_lua_replace_fast) {
-            /* Replace arg1 in place. Do not add a second call or a second return:
-             * one language-set operation reaches the engine, with one identity. */
-            g_lua_pushstring_fast(L, forced);
-            g_lua_replace_fast(L, 1);
-#ifdef DEBUG_SOLOADER
-            static unsigned logged = 0;
-            if (logged++ < 8U) l_info("LANG: LangSetCurLanguage forced to \"%s\"", forced);
-#endif
-        }
+/* Replace arg1 in place. Do not add a second call or a second return: one
+ * language-set operation reaches the engine, with one identity. */
+static void lua_replace_language(void *L, const char *name) {
+    if (!g_lua_pushstring_fast) {
+        g_lua_pushstring_fast = (LuaPushStringFn)so_symbol(&so_mod_gameengine, "lua_pushstring");
     }
-    return SO_CONTINUE(int, g_hook_lua_lang_set_cur_language, L);
+    if (!g_lua_replace_fast) {
+        g_lua_replace_fast = (LuaReplaceFn)so_symbol(&so_mod_gameengine, "lua_replace");
+    }
+    if (!g_lua_pushstring_fast || !g_lua_replace_fast) return;
+    g_lua_pushstring_fast(L, name);
+    g_lua_replace_fast(L, 1);
+#ifdef DEBUG_SOLOADER
+    static unsigned logged = 0;
+    if (logged++ < 8U) l_info("LANG: LangSetCurLanguage forced to \"%s\"", name);
+#endif
 }
 
-static int hook_lua_get_demo_mode(void *L) {
-    static uint32_t count = 0;
-    int ret = hook_forced_lua_bool(L, 0, "GetDemoMode(full game)", &count);
-    return ret >= 0 ? ret : SO_CONTINUE(int, g_hook_lua_get_demo_mode, L);
+static int hook_lua_lang_set_cur_language(void *L) {
+    const char *requested=lua_arg_string_checked(L,1);
+    const int selected=mcsm_language_index(requested);
+    if(selected>=0 && launch_state_local_content_ready()) {
+        /* The engine looks for a resource set of exactly this name and takes
+         * English when there is none: "Simple Chinese" or "zh_CN" has to
+         * become "Chinese" first. */
+        const char *name=mcsm_language_name_at((unsigned)selected);
+        if(strcasecmp(requested,name))lua_replace_language(L,name);
+        /* Let the original setter see its one requested language. Commit the
+         * text setting after the native operation; a failed write can retry on SavePrefs. */
+        int ret=SO_CONTINUE(int,g_hook_lua_lang_set_cur_language,L);
+        if(!mcsm_game_language_save((unsigned)selected))l_warn("LANG: language changed, but preferences could not be saved");
+        return ret;
+    }
+    /* Only explicit unsupported languages fall back to English. A default
+     * request still follows Settings. Neither path writes a new preference. */
+    const int unsupported=selected<0 && requested && *requested &&
+        strcasecmp(requested,"auto") && strcasecmp(requested,"automatic") &&
+        strcasecmp(requested,"system") && strcasecmp(requested,"default");
+    const char *forced=unsupported ? "English" : mcsm_language_name();
+    if (forced && forced[0]) lua_replace_language(L, forced);
+    return SO_CONTINUE(int, g_hook_lua_lang_set_cur_language, L);
 }
 
 static int hook_lua_get_demo_timeout(void *L) {
     MCSM_DIAG_COUNTER(count);
-    if (count <= 12U || (count & 0x7fU) == 0U) {
+    if (MCSM_DIAG_LOG(count <= 12U || (count & 0x7fU) == 0U)) {
         l_info("FULLGAME: GetDemoTimeout -> 0 count=%u L=%p", count, L);
     }
     int ret = lua_push_forced_integer(L, 0, "GetDemoTimeout");
@@ -5653,7 +6639,7 @@ static so_hook g_hook_lua_platform_get_gpu_quality;
 static int hook_lua_platform_get_gpu_quality(void *L) {
     MCSM_DIAG_COUNTER(count);
     const int tier = mcsm_cfg()->gpu_tier;
-    if (count <= 8U) {
+    if (MCSM_DIAG_LOG(count <= 8U)) {
         l_info("GPUTIER: PlatformGetGPUQuality -> %s (cfg gpu_tier=%d)",
                tier >= 0 ? "forced" : "engine default", tier);
     }
@@ -5666,7 +6652,7 @@ static int hook_lua_platform_get_gpu_quality(void *L) {
 
 static int hook_lua_platform_get_trial_timeout(void *L) {
     MCSM_DIAG_COUNTER(count);
-    if (count <= 12U || (count & 0x7fU) == 0U) {
+    if (MCSM_DIAG_LOG(count <= 12U || (count & 0x7fU) == 0U)) {
         l_info("FULLGAME: PlatformGetTrialTimeout -> 0 count=%u L=%p", count, L);
     }
     int ret = lua_push_forced_integer(L, 0, "PlatformGetTrialTimeout");
@@ -5697,42 +6683,9 @@ static int hook_lua_is_storage_selected(void *L) {
     return ret >= 0 ? ret : SO_CONTINUE(int, g_hook_lua_is_storage_selected, L);
 }
 
-static int hook_lua_save_load_has_available_space(void *L) {
-    static uint32_t count = 0;
-    int ret = hook_forced_lua_bool(L, 1, "SaveLoadHasAvailableSpace", &count);
-    return ret >= 0 ? ret : SO_CONTINUE(int, g_hook_lua_save_load_has_available_space, L);
-}
-
-static int hook_lua_platform_get_free_disk_space(void *L) {
-    MCSM_DIAG_COUNTER(count);
-    if (count <= 12U || (count & 0x7fU) == 0U) {
-        l_info("SAVEFIX: PlatformGetFreeDiskSpace -> 536870912 count=%u L=%p", count, L);
-    }
-    int ret = lua_push_forced_integer(L, 536870912, "PlatformGetFreeDiskSpace");
-    return ret >= 0 ? ret : SO_CONTINUE(int, g_hook_lua_platform_get_free_disk_space, L);
-}
-
-static int hook_lua_storage_device_error_on_removal(void *L) {
-    static uint32_t count = 0;
-    int ret = hook_forced_lua_bool(L, 0, "StorageDeviceErrorOnRemoval", &count);
-    return ret >= 0 ? ret : SO_CONTINUE(int, g_hook_lua_storage_device_error_on_removal, L);
-}
-
-static int hook_lua_is_save_game_corrupt(void *L) {
-    static uint32_t count = 0;
-    int ret = hook_forced_lua_bool(L, 0, "IsSaveGameCorrupt", &count);
-    return ret >= 0 ? ret : SO_CONTINUE(int, g_hook_lua_is_save_game_corrupt, L);
-}
-
-static int hook_lua_file_is_last_error_corrupt_save_file(void *L) {
-    static uint32_t count = 0;
-    int ret = hook_forced_lua_bool(L, 0, "FileIsLastErrorCorruptSaveFile", &count);
-    return ret >= 0 ? ret : SO_CONTINUE(int, g_hook_lua_file_is_last_error_corrupt_save_file, L);
-}
-
 static int hook_gameengine_get_trial_version(void) {
     MCSM_DIAG_COUNTER(count);
-    if (count <= 12U || (count & 0x7fU) == 0U) {
+    if (MCSM_DIAG_LOG(count <= 12U || (count & 0x7fU) == 0U)) {
         l_info("FULLGAME: GameEngine::GetTrialVersion -> false (#%u)", count);
     }
     return 0;
@@ -5740,34 +6693,16 @@ static int hook_gameengine_get_trial_version(void) {
 
 static int hook_gameengine_get_trial_version_secure(void) {
     MCSM_DIAG_COUNTER(count);
-    if (count <= 12U || (count & 0x7fU) == 0U) {
+    if (MCSM_DIAG_LOG(count <= 12U || (count & 0x7fU) == 0U)) {
         l_info("FULLGAME: GameEngine::GetTrialVersionSecure -> false (#%u)", count);
     }
     return 0;
 }
 
-static int hook_ttplatform_is_trial_version(void *self) {
-    MCSM_DIAG_COUNTER(count);
-    (void)self;
-    if (count <= 12U || (count & 0x7fU) == 0U) {
-        l_info("FULLGAME: TTPlatform::IsTrialVersion -> false (#%u)", count);
-    }
-    return 0;
-}
-
-static int hook_ttplatform_is_user_space_available(void *self) {
-    MCSM_DIAG_COUNTER(count);
-    (void)self;
-    if (count <= 12U || (count & 0x7fU) == 0U) {
-        l_info("SAVEFIX: TTPlatform::IsUserSpaceAvailable -> true (#%u)", count);
-    }
-    return 1;
-}
-
 static int hook_platform_android_is_user_space_available(void *self) {
     MCSM_DIAG_COUNTER(count);
     (void)self;
-    if (count <= 12U || (count & 0x7fU) == 0U) {
+    if (MCSM_DIAG_LOG(count <= 12U || (count & 0x7fU) == 0U)) {
         l_info("SAVEFIX: Platform_Android::IsUserSpaceAvailable -> true (#%u)", count);
     }
     return 1;
@@ -5818,6 +6753,32 @@ static const char *lua_arg_string_checked(void *L, int idx) {
     return g_lua_tolstring_fast(L, idx, NULL);
 }
 
+/* SessionProperties_Get in the shipped Project Lua asks PropertyExists(props,
+ * key), then PropertyGet(props, key). Menu_Main_Start uses this one session key
+ * only to offer the optional Join / Sign In / Not Now splash after DLC checks.
+ * Treat it as already declined without manufacturing account credentials or
+ * changing user, ownership, episode or save properties. Both native property
+ * functions take the key at arg 2; preserve all other calls and argument types.
+ * A length check also keeps a different Lua string containing NUL from matching.
+ */
+static int lua_optional_account_splash_key_matches(const char *value, size_t length) {
+    static const char key[] = "Menu - Account Link First Splash";
+    return value && length == sizeof(key) - 1 &&
+           memcmp(value, key, sizeof(key) - 1) == 0;
+}
+
+static int lua_is_optional_account_splash_lookup(void *L) {
+    resolve_lua_str_api();
+    if (!g_lua_gettop_fast || !g_lua_type_fast || !g_lua_tolstring_fast ||
+        g_lua_gettop_fast(L) < 2 ||
+        g_lua_type_fast(L, 2) != LUA_TSTRING_TAG) {
+        return 0;
+    }
+    size_t length = 0;
+    const char *value = g_lua_tolstring_fast(L, 2, &length);
+    return lua_optional_account_splash_key_matches(value, length);
+}
+
 #ifdef DEBUG_SOLOADER
 static so_hook g_hook_lua_set_subproject;
 static int hook_lua_set_subproject(void *L) {
@@ -5844,15 +6805,20 @@ static int hook_lua_set_subproject(void *L) {
  * cache again. Hook the REAL funnel instead. */
 static so_hook g_hook_lua_reset_game;
 static int hook_lua_reset_game(void *L) {
-#ifdef DEBUG_SOLOADER
-    static uint32_t count = 0;
-    count++;
     resolve_lua_str_api();
     const char *name = NULL;
     if (g_lua_type_fast && g_lua_tolstring_fast &&
         g_lua_type_fast(L, 1) == LUA_TSTRING_TAG) {
         name = g_lua_tolstring_fast(L, 1, NULL);
     }
+    /* ui_boot has already rendered while Checking for DLC is displayed. Only
+     * the actual script handoff enables the later local crowd-statistics path. */
+    launch_state_note_script_reset(name);
+    boot_dlc_end(L);
+    mcsm_data_report_io();
+#ifdef DEBUG_SOLOADER
+    static uint32_t count = 0;
+    count++;
     l_info("TRACE: ResetGame -> '%s' (#%u)", name ? name : "(non-string)", count);
 #endif
     clear_character_select_license_window();
@@ -5979,23 +6945,9 @@ static int resource_set_name_is_xbox_ui(const char *name) {
          strcmp(name, "XboxOne") == 0);
 }
 
-/* Is chapter 2 meant to be shown? game.txt is authoritative (chapter2=on/off);
- * `auto` shows it only when its data archive is present. */
+/* Resource mounting and Episode Select use the same installation decision. */
 static int mcsm_ch2_forced_visible(void) {
-    if (!s_ch_settings_loaded) mcsm_load_chapter_settings();
-    if (s_ch_override[2] == 1) return 1;
-    if (s_ch_override[2] == 0) return 0;
-    /* Memoized: this is reached from the resource-set hooks, which fire hundreds of
-     * times during a load, and the probe is an fopen on a .ttarch2 path. Chapter
-     * archives are copied in before boot and never appear or vanish mid-session, so
-     * one probe is as good as hundreds -- the same reasoning (and the same fix) as
-     * the per-episode s_present memo in mcsm_episode_available(). */
-    static signed char s_ch2_present = -1;
-    if (s_ch2_present < 0) {
-        s_ch2_present = (signed char)(
-            mcsm_file_present(DATA_PATH "assets/MCSM_android_Minecraft102_data.ttarch2") ? 1 : 0);
-    }
-    return s_ch2_present;
+    return mcsm_episode_installed(2);
 }
 
 static int resource_set_name_is_episode2_local(const char *name) {
@@ -6105,6 +7057,54 @@ static int ch2_call_global_1str(void *L, const char *fn, const char *arg) {
     return rc;
 }
 
+#include "utils/boot_dlc_policy.h"
+#ifdef DEBUG_SOLOADER
+static uint64_t g_boot_dlc_started_ms;
+#endif
+/* A Lua-owned marker survives ordinary calls but cannot outlive its VM. Do not
+ * cache a raw lua_State pointer across ResetGame or infer that an old address
+ * means a newly constructed VM already has the wrappers. */
+__attribute__((used,noinline)) static void boot_dlc_prepare(void *L) {
+    if (launch_state_local_content_ready() || !ch2_resolve_call_api() ||
+        !g_lua_tolstring_fast) return;
+    int top = g_lua_gettop_fast(L);
+    g_lua_getglobal_fast(L, "__mcsm_boot_dlc_policy");
+    int installed = g_lua_toboolean_fast(L, -1);
+    g_lua_settop_fast(L, top);
+    if (!installed && !ch2_call_global_1str(L, "DoString", mcsm_boot_dlc_policy)) {
+        g_lua_getglobal_fast(L, "__mcsm_boot_dlc_policy");
+        installed = g_lua_toboolean_fast(L, -1);
+        g_lua_settop_fast(L, top);
+        if (installed) {
+#ifdef DEBUG_SOLOADER
+            g_boot_dlc_started_ms = launch_state_uptime_ms();
+            l_info("BOOTDLC: boot query cache active; optional account splash declined; uptime=%llu ms",
+                   (unsigned long long)g_boot_dlc_started_ms);
+#endif
+        }
+    }
+}
+__attribute__((used,noinline)) static void boot_dlc_end(void *L) {
+    if (!ch2_resolve_call_api()) return;
+    int top = g_lua_gettop_fast(L);
+#ifdef DEBUG_SOLOADER
+    if (g_boot_dlc_started_ms) {
+        uint64_t now = launch_state_uptime_ms();
+        g_lua_getglobal_fast(L, "__mcsm_boot_auth_offline");
+        int offline = g_lua_toboolean_fast(L, -1);
+        g_lua_settop_fast(L, top);
+        l_info("BOOTDLC: native menu handoff after %llu ms; uptime=%llu ms; credential_offline=%d",
+               (unsigned long long)(now - g_boot_dlc_started_ms),
+               (unsigned long long)now, offline);
+        g_boot_dlc_started_ms = 0;
+    }
+#endif
+    g_lua_getglobal_fast(L, "__mcsm_boot_dlc_end");
+    if (g_lua_type_fast(L, -1) == LUA_TFUNCTION_TAG)
+        (void)g_lua_pcallk_fast(L, 0, 0, 0, 0, NULL);
+    g_lua_settop_fast(L, top);
+}
+
 /* Ask the ENGINE (not our forced answer) whether a resource set exists.
  * Re-enters hook_lua_resource_set_exists; g_ch2_probe_active makes the hook
  * pass straight through to the original. Returns 1/0, or -1 on error. */
@@ -6168,10 +7168,23 @@ static void ch2_try_mount_episode2(void *L) {
         return;
     }
 
+    /* The episode folders are normally registered by now. The mount below then
+     * changes nothing, but reloads the sound bank and every file list: 2.3 s. */
+    int have = ch2_resource_set_exists_probe(L, "Minecraft102");
+    l_info("CH2: Episode 2 registered before mounting: %d", have);
+#ifdef DEBUG_SOLOADER
+    for (char e[] = "Minecraft103"; e[11] < '9'; ++e[11])
+        l_info("CH2: %s registered before mounting: %d", e, ch2_resource_set_exists_probe(L, e));
+#endif
+    if (have == 1) {
+        g_ch2_mounted_ok = 1;
+        return;
+    }
+
     /* 1) The Android path: mount every synced SyncFS content package
      * (reads Temp/IN_* manifests, registers Net/ archives). */
     int rc = ch2_call_global_noargs(L, "NetworkAPICloudMountAllContent");
-    int have = ch2_resource_set_exists_probe(L, "Minecraft102");
+    have = ch2_resource_set_exists_probe(L, "Minecraft102");
     l_info("CH2: NetworkAPICloudMountAllContent rc=%d -> Minecraft102 exists=%d", rc, have);
     if (have == 1) {
         g_ch2_mounted_ok = 1;
@@ -6250,6 +7263,12 @@ static int hook_lua_resource_location_get_symbols(void *L) {
     return SO_CONTINUE(int, g_hook_lua_resource_location_get_symbols, L);
 }
 
+/* "Minecraft102".."Minecraft108", the sets the menu takes for "installed". */
+static int resource_set_episode(const char *name) {
+    return name && !strncmp(name, "Minecraft10", 11) && name[11] >= '2' && name[11] <= '8' && !name[12]
+        ? name[11] - '0' : 0;
+}
+
 static so_hook g_hook_lua_resource_set_exists;
 static int hook_lua_resource_set_exists(void *L) {
 #ifdef DEBUG_SOLOADER
@@ -6262,6 +7281,16 @@ static int hook_lua_resource_set_exists(void *L) {
     }
 
     const char *name = resource_set_arg_name(L);
+
+    /* ★ The engine answers from the episode's descriptor script alone. With the
+     * script there but not the archives (a copy that stopped halfway, a deleted
+     * episode), the menu offered the episode: Restart deleted its saves first,
+     * and then the start ended on an empty screen. */
+    const int episode = resource_set_episode(name);
+    if (episode && !mcsm_episode_shown(episode)) {
+        const int ret = lua_push_forced_bool(L, 0, "ResourceSetExists");
+        if (ret >= 0) return ret;
+    }
 
     if (resource_set_name_is_vita_ui(name) ||
         resource_set_name_is_other_playstation_ui(name) ||
@@ -6357,6 +7386,41 @@ static int hook_lua_resource_set_enabled(void *L) {
     return SO_CONTINUE(int, g_hook_lua_resource_set_enabled, L);
 }
 
+/* The episode list offers to delete an installed episode on one press. Here its
+ * files were copied over by hand and cannot be downloaded again, so use the
+ * game's own console variant of that page, without uninstall. The menu always
+ * reads "Licensed" before it opens the page, and every new VM starts unmarked. */
+static void keep_installed_episodes(void *L) {
+    if (!ch2_resolve_call_api()) return;
+    const int top = g_lua_gettop_fast(L);
+    g_lua_getglobal_fast(L, "__mcsm_keep_episodes");
+    const int done = g_lua_toboolean_fast(L, -1);
+    g_lua_settop_fast(L, top);
+    if (!done)
+        (void)ch2_call_global_1str(L, "DoString",
+            "if rawget(_G,'Menu_Store_CanUninstall') then "
+            "Menu_Store_CanUninstall=function() return false end "
+            "__mcsm_keep_episodes=true end");
+}
+
+#include "utils/button_policy.h"
+/* The engine looks a handler up by name once and keeps it until its input map is
+ * switched on again, so the wrappers go in before that. The marker is a function in
+ * the VM itself: a new VM has none and gets its own. `shoulders = both` in game.txt
+ * already sends the trigger along with each press, and would act twice. */
+static so_hook g_hook_lua_input_mapper_activate;
+static int hook_lua_input_mapper_activate(void *L) {
+    if (mcsm_game()->shoulders != MCSM_SHOULDERS_BOTH && ch2_resolve_call_api()) {
+        const int top = g_lua_gettop_fast(L);
+        g_lua_getglobal_fast(L, "__mcsm_buttons");
+        const int ready = g_lua_type_fast(L, -1) == LUA_TFUNCTION_TAG;
+        g_lua_settop_fast(L, top);
+        if (ready) (void)ch2_call_global_noargs(L, "__mcsm_buttons");
+        else (void)ch2_call_global_1str(L, "DoString", mcsm_button_policy);
+    }
+    return SO_CONTINUE(int, g_hook_lua_input_mapper_activate, L);
+}
+
 static so_hook g_hook_lua_property_get;
 static int hook_lua_property_get(void *L) {
     /* CHOICES FIX (2026-07-20): redirect bare choice.prop/choicestats.prop reads to
@@ -6392,8 +7456,14 @@ static int hook_lua_property_get(void *L) {
             if (g_lua_type_fast(L, i) != LUA_TSTRING_TAG) {
                 continue;
             }
-            const char *s = g_lua_tolstring_fast(L, i, NULL);
+            size_t length = 0;
+            const char *s = g_lua_tolstring_fast(L, i, &length);
+            if (i == 2 && lua_optional_account_splash_key_matches(s, length)) {
+                int ret = lua_push_forced_bool(L, 1, "optional account splash");
+                if (ret >= 0) return ret;
+            }
             if (s && strcmp(s, "Licensed") == 0) {
+                keep_installed_episodes(L);
 #ifdef DEBUG_SOLOADER
                 static uint32_t count = 0;
                 count++;
@@ -6469,15 +7539,18 @@ static int hook_lua_property_get(void *L) {
  * derailed boot to a black loading screen.) */
 static so_hook g_hook_lua_platform_is_user_signed_in;
 static int hook_lua_platform_is_user_signed_in(void *L) {
+    /* The first question each menu asks, after its scripts are loaded. */
+    if (launch_state_local_content_ready() && ch2_resolve_call_api())
+        (void)ch2_call_global_1str(L, "DoString", mcsm_account_menu_script());
     MCSM_DIAG_COUNTER(count);
-    if (count <= 8U) l_info("FIX: luaPlatformIsUserSignedIn -> true (#%u)", count);
+    if (MCSM_DIAG_LOG(count <= 8U)) l_info("FIX: luaPlatformIsUserSignedIn -> true (#%u)", count);
     int ret = lua_push_forced_bool(L, 1, "PlatformIsUserSignedIn");
     return ret >= 0 ? ret : SO_CONTINUE(int, g_hook_lua_platform_is_user_signed_in, L);
 }
 static so_hook g_hook_lua_is_user_signed_in;
 static int hook_lua_is_user_signed_in(void *L) {
     MCSM_DIAG_COUNTER(count);
-    if (count <= 8U) l_info("FIX: luaIsUserSignedIn -> true (#%u)", count);
+    if (MCSM_DIAG_LOG(count <= 8U)) l_info("FIX: luaIsUserSignedIn -> true (#%u)", count);
     int ret = lua_push_forced_bool(L, 1, "IsUserSignedIn");
     return ret >= 0 ? ret : SO_CONTINUE(int, g_hook_lua_is_user_signed_in, L);
 }
@@ -6485,8 +7558,11 @@ static int hook_lua_is_user_signed_in(void *L) {
  * immediately instead of waiting for a sign-in UI that never completes. */
 static so_hook g_hook_lua_platform_request_sign_in;
 static int hook_lua_platform_request_sign_in(void *L) {
+    /* Early offer enumeration precedes the Lua DLC helpers. At PressStart
+     * these helpers exist, before the expensive connected-content refresh. */
+    boot_dlc_prepare(L);
     MCSM_DIAG_COUNTER(count);
-    if (count <= 8U) l_info("FIX: luaPlatformRequestSignIn -> true (#%u)", count);
+    if (MCSM_DIAG_LOG(count <= 8U)) l_info("FIX: luaPlatformRequestSignIn -> true (#%u)", count);
     int ret = lua_push_forced_bool(L, 1, "PlatformRequestSignIn");
     return ret >= 0 ? ret : SO_CONTINUE(int, g_hook_lua_platform_request_sign_in, L);
 }
@@ -6494,32 +7570,24 @@ static int hook_lua_platform_request_sign_in(void *L) {
 /* MyTelltale ACCOUNT (2026-07-23): when the game reports online (needed for the
  * crowd-choice stats), the menu shows a "sign up for full access" banner unless
  * it believes a MyTelltale account is registered. The auth server is dead, so
- * force the registration/online checks TRUE — the game then treats the local
+ * force the registration checks TRUE (online is already native TRUE) — the game then treats the local
  * offline user as a fully-registered account and drops the banner. Network I/O
  * that would use the account is already bypassed (GetCredential/SessionLog/
  * CloudSync return immediately), so nothing tries to actually reach the server. */
 static so_hook g_hook_lua_is_registered;
 static int hook_lua_is_registered(void *L) {
     MCSM_DIAG_COUNTER(count);
-    if (count <= 8U) l_info("FIX: luaIsRegistered -> true (#%u)", count);
+    if (MCSM_DIAG_LOG(count <= 8U)) l_info("FIX: luaIsRegistered -> true (#%u)", count);
     int ret = lua_push_forced_bool(L, 1, "IsRegistered");
     return ret >= 0 ? ret : SO_CONTINUE(int, g_hook_lua_is_registered, L);
 }
 static so_hook g_hook_lua_platform_is_registered;
 static int hook_lua_platform_is_registered(void *L) {
     MCSM_DIAG_COUNTER(count);
-    if (count <= 8U) l_info("FIX: luaPlatformIsRegistered -> true (#%u)", count);
+    if (MCSM_DIAG_LOG(count <= 8U)) l_info("FIX: luaPlatformIsRegistered -> true (#%u)", count);
     int ret = lua_push_forced_bool(L, 1, "PlatformIsRegistered");
     return ret >= 0 ? ret : SO_CONTINUE(int, g_hook_lua_platform_is_registered, L);
 }
-static so_hook g_hook_lua_is_user_online;
-static int hook_lua_is_user_online(void *L) {
-    MCSM_DIAG_COUNTER(count);
-    if (count <= 8U) l_info("FIX: luaIsUserOnline -> true (#%u)", count);
-    int ret = lua_push_forced_bool(L, 1, "IsUserOnline");
-    return ret >= 0 ? ret : SO_CONTINUE(int, g_hook_lua_is_user_online, L);
-}
-
 /* Prompt/platform identity: the Android binary contains the official Vita Lua
  * platform probe, but it returns false by default. Make scripts that branch on
  * Vita see the native handheld identity without changing TTPlatform's platform
@@ -6527,55 +7595,15 @@ static int hook_lua_is_user_online(void *L) {
 static so_hook g_hook_lua_is_engine_vita;
 static int hook_lua_is_engine_vita(void *L) {
     MCSM_DIAG_COUNTER(count);
-    if (count <= 12U) l_info("FIX: luaIsEngineVita -> true (#%u)", count);
+    if (MCSM_DIAG_LOG(count <= 12U)) l_info("FIX: luaIsEngineVita -> true (#%u)", count);
     int ret = lua_push_forced_bool(L, 1, "IsEngineVita");
     return ret >= 0 ? ret : SO_CONTINUE(int, g_hook_lua_is_engine_vita, L);
-}
-
-static so_hook g_hook_lua_is_joystick_xbox;
-static int hook_lua_is_joystick_xbox(void *L) {
-    MCSM_DIAG_COUNTER(count);
-    if (count <= 12U) l_info("FIX: luaIsJoystickXbox -> false (#%u)", count);
-    int ret = lua_push_forced_bool(L, 0, "IsJoystickXbox");
-    return ret >= 0 ? ret : SO_CONTINUE(int, g_hook_lua_is_joystick_xbox, L);
-}
-
-static so_hook g_hook_lua_is_engine_xbox360;
-static int hook_lua_is_engine_xbox360(void *L) {
-    MCSM_DIAG_COUNTER(count);
-    if (count <= 12U) l_info("FIX: luaIsEngineXbox360 -> false (#%u)", count);
-    int ret = lua_push_forced_bool(L, 0, "IsEngineXbox360");
-    return ret >= 0 ? ret : SO_CONTINUE(int, g_hook_lua_is_engine_xbox360, L);
-}
-
-static so_hook g_hook_lua_is_engine_xbone;
-static int hook_lua_is_engine_xbone(void *L) {
-    MCSM_DIAG_COUNTER(count);
-    if (count <= 12U) l_info("FIX: luaIsEngineXBOne -> false (#%u)", count);
-    int ret = lua_push_forced_bool(L, 0, "IsEngineXBOne");
-    return ret >= 0 ? ret : SO_CONTINUE(int, g_hook_lua_is_engine_xbone, L);
-}
-
-static so_hook g_hook_lua_is_engine_ps3;
-static int hook_lua_is_engine_ps3(void *L) {
-    MCSM_DIAG_COUNTER(count);
-    if (count <= 12U) l_info("FIX: luaIsEnginePS3 -> false (Vita-only device identity) (#%u)", count);
-    int ret = lua_push_forced_bool(L, 0, "IsEnginePS3");
-    return ret >= 0 ? ret : SO_CONTINUE(int, g_hook_lua_is_engine_ps3, L);
-}
-
-static so_hook g_hook_lua_is_engine_ps4;
-static int hook_lua_is_engine_ps4(void *L) {
-    MCSM_DIAG_COUNTER(count);
-    if (count <= 12U) l_info("FIX: luaIsEnginePS4 -> false (Vita-only device identity) (#%u)", count);
-    int ret = lua_push_forced_bool(L, 0, "IsEnginePS4");
-    return ret >= 0 ? ret : SO_CONTINUE(int, g_hook_lua_is_engine_ps4, L);
 }
 
 static so_hook g_hook_lua_input_has_joystick;
 static int hook_lua_input_has_joystick(void *L) {
     MCSM_DIAG_COUNTER(count);
-    if (count <= 12U) l_info("FIX: luaInputHasJoystick -> true (#%u)", count);
+    if (MCSM_DIAG_LOG(count <= 12U)) l_info("FIX: luaInputHasJoystick -> true (#%u)", count);
     int ret = lua_push_forced_bool(L, 1, "InputHasJoystick");
     return ret >= 0 ? ret : SO_CONTINUE(int, g_hook_lua_input_has_joystick, L);
 }
@@ -6583,7 +7611,7 @@ static int hook_lua_input_has_joystick(void *L) {
 static so_hook g_hook_lua_input_supports_joystick;
 static int hook_lua_input_supports_joystick(void *L) {
     MCSM_DIAG_COUNTER(count);
-    if (count <= 12U) l_info("FIX: luaInputSupportsJoystick -> true (#%u)", count);
+    if (MCSM_DIAG_LOG(count <= 12U)) l_info("FIX: luaInputSupportsJoystick -> true (#%u)", count);
     int ret = lua_push_forced_bool(L, 1, "InputSupportsJoystick");
     return ret >= 0 ? ret : SO_CONTINUE(int, g_hook_lua_input_supports_joystick, L);
 }
@@ -6591,7 +7619,7 @@ static int hook_lua_input_supports_joystick(void *L) {
 static so_hook g_hook_lua_input_is_joystick_enabled;
 static int hook_lua_input_is_joystick_enabled(void *L) {
     MCSM_DIAG_COUNTER(count);
-    if (count <= 12U) l_info("FIX: luaInputIsJoystickEnabled -> true (#%u)", count);
+    if (MCSM_DIAG_LOG(count <= 12U)) l_info("FIX: luaInputIsJoystickEnabled -> true (#%u)", count);
     int ret = lua_push_forced_bool(L, 1, "InputIsJoystickEnabled");
     return ret >= 0 ? ret : SO_CONTINUE(int, g_hook_lua_input_is_joystick_enabled, L);
 }
@@ -6599,17 +7627,9 @@ static int hook_lua_input_is_joystick_enabled(void *L) {
 static so_hook g_hook_lua_input_has_touch;
 static int hook_lua_input_has_touch(void *L) {
     MCSM_DIAG_COUNTER(count);
-    if (count <= 8U) l_info("FIX: luaInputHasTouch -> true while controller is active (#%u)", count);
+    if (MCSM_DIAG_LOG(count <= 8U)) l_info("FIX: luaInputHasTouch -> true while controller is active (#%u)", count);
     int ret = lua_push_forced_bool(L, 1, "InputHasTouch");
     return ret >= 0 ? ret : SO_CONTINUE(int, g_hook_lua_input_has_touch, L);
-}
-
-static so_hook g_hook_lua_input_supports_touch;
-static int hook_lua_input_supports_touch(void *L) {
-    MCSM_DIAG_COUNTER(count);
-    if (count <= 8U) l_info("FIX: luaInputSupportsTouch -> true while controller is active (#%u)", count);
-    int ret = lua_push_forced_bool(L, 1, "InputSupportsTouch");
-    return ret >= 0 ? ret : SO_CONTINUE(int, g_hook_lua_input_supports_touch, L);
 }
 
 /* CONNECT-FLOW INSTRUMENTATION (2026-06-22): after sign-in the boot script runs
@@ -6659,8 +7679,6 @@ CONNECT_TRACE_HOOK(luaGetConnectionStatus)
 CONNECT_TRACE_HOOK(luaBeginUpdateEpisodes)
 CONNECT_TRACE_HOOK(luaIsEpisodesUpdateAvailable)
 CONNECT_TRACE_HOOK(luaLocalContentEnumerationReady)
-CONNECT_TRACE_HOOK(luaUploadPendingObjectsToServer)
-CONNECT_TRACE_HOOK(luaUploadCachedObjectToServer)
 /* Episode-launch path (the real "start episode" C bindings). Menu_StartEpisode ->
  * SubProject_StartEpisode -> these. Tracing ENTER/RETURN pinpoints exactly which
  * step fails when confirming a character bounces back to the menu. */
@@ -7200,10 +8218,10 @@ static void patch_dlc_fast_path_hooks(void) {
                                   &g_hook_lua_lang_set_cur_language);
     }
     (void)hook_symbol_checked(&so_mod_gameengine,
-                              "_Z14luaGetDemoModeP9lua_State",
-                              "luaGetDemoMode",
-                              (uintptr_t)&hook_lua_get_demo_mode,
-                              &g_hook_lua_get_demo_mode);
+                              "_Z22luaInputMapperActivateP9lua_State",
+                              "luaInputMapperActivate",
+                              (uintptr_t)&hook_lua_input_mapper_activate,
+                              &g_hook_lua_input_mapper_activate);
     (void)hook_symbol_checked(&so_mod_gameengine,
                               "_Z17luaGetDemoTimeoutP9lua_State",
                               "luaGetDemoTimeout",
@@ -7230,31 +8248,6 @@ static void patch_dlc_fast_path_hooks(void) {
                               (uintptr_t)&hook_lua_is_storage_selected,
                               &g_hook_lua_is_storage_selected);
     (void)hook_symbol_checked(&so_mod_gameengine,
-                              "_Z28luaSaveLoadHasAvailableSpaceP9lua_State",
-                              "luaSaveLoadHasAvailableSpace",
-                              (uintptr_t)&hook_lua_save_load_has_available_space,
-                              &g_hook_lua_save_load_has_available_space);
-    (void)hook_symbol_checked(&so_mod_gameengine,
-                              "_Z27luaPlatformGetFreeDiskSpaceP9lua_State",
-                              "luaPlatformGetFreeDiskSpace",
-                              (uintptr_t)&hook_lua_platform_get_free_disk_space,
-                              &g_hook_lua_platform_get_free_disk_space);
-    (void)hook_symbol_checked(&so_mod_gameengine,
-                              "_Z30luaStorageDeviceErrorOnRemovalP9lua_State",
-                              "luaStorageDeviceErrorOnRemoval",
-                              (uintptr_t)&hook_lua_storage_device_error_on_removal,
-                              &g_hook_lua_storage_device_error_on_removal);
-    (void)hook_symbol_checked(&so_mod_gameengine,
-                              "_Z20luaIsSaveGameCorruptP9lua_State",
-                              "luaIsSaveGameCorrupt",
-                              (uintptr_t)&hook_lua_is_save_game_corrupt,
-                              &g_hook_lua_is_save_game_corrupt);
-    (void)hook_symbol_checked(&so_mod_gameengine,
-                              "_Z33luaFileIsLastErrorCorruptSaveFileP9lua_State",
-                              "luaFileIsLastErrorCorruptSaveFile",
-                              (uintptr_t)&hook_lua_file_is_last_error_corrupt_save_file,
-                              &g_hook_lua_file_is_last_error_corrupt_save_file);
-    (void)hook_symbol_checked(&so_mod_gameengine,
                               "_ZN10GameEngine15GetTrialVersionEv",
                               "GameEngine::GetTrialVersion",
                               (uintptr_t)&hook_gameengine_get_trial_version,
@@ -7264,16 +8257,6 @@ static void patch_dlc_fast_path_hooks(void) {
                               "GameEngine::GetTrialVersionSecure",
                               (uintptr_t)&hook_gameengine_get_trial_version_secure,
                               &g_hook_gameengine_get_trial_version_secure);
-    (void)hook_symbol_checked(&so_mod_gameengine,
-                              "_ZN10TTPlatform14IsTrialVersionEv",
-                              "TTPlatform::IsTrialVersion",
-                              (uintptr_t)&hook_ttplatform_is_trial_version,
-                              &g_hook_ttplatform_is_trial_version);
-    (void)hook_symbol_checked(&so_mod_gameengine,
-                              "_ZN10TTPlatform20IsUserSpaceAvailableEv",
-                              "TTPlatform::IsUserSpaceAvailable",
-                              (uintptr_t)&hook_ttplatform_is_user_space_available,
-                              &g_hook_ttplatform_is_user_space_available);
     (void)hook_symbol_checked(&so_mod_gameengine,
                               "_ZN16Platform_Android20IsUserSpaceAvailableEv",
                               "Platform_Android::IsUserSpaceAvailable",
@@ -7425,6 +8408,11 @@ static void patch_dlc_fast_path_hooks(void) {
                               (uintptr_t)&hook_eventstorage_delete_events,
                               &g_hook_eventstorage_delete_events);
     (void)hook_symbol_checked(&so_mod_gameengine,
+                              "_Z22luaCreateEventLogEventP9lua_State",
+                              "luaCreateEventLogEvent (explicit slot selection)",
+                              (uintptr_t)&hook_lua_create_event_log_event,
+                              &g_hook_lua_create_event_log_event);
+    (void)hook_symbol_checked(&so_mod_gameengine,
                               "_Z17luaEventLogCreateP9lua_State",
                               "luaEventLogCreate",
                               (uintptr_t)&hook_lua_event_log_create,
@@ -7507,11 +8495,6 @@ static void patch_dlc_fast_path_hooks(void) {
                               (uintptr_t)&hook_lua_platform_is_registered,
                               &g_hook_lua_platform_is_registered);
     (void)hook_symbol_checked(&so_mod_gameengine,
-                              "_Z15luaIsUserOnlineP9lua_State",
-                              "luaIsUserOnline",
-                              (uintptr_t)&hook_lua_is_user_online,
-                              &g_hook_lua_is_user_online);
-    (void)hook_symbol_checked(&so_mod_gameengine,
                               "_Z24luaPlatformRequestSignInP9lua_State",
                               "luaPlatformRequestSignIn",
                               (uintptr_t)&hook_lua_platform_request_sign_in,
@@ -7521,31 +8504,6 @@ static void patch_dlc_fast_path_hooks(void) {
                               "luaIsEngineVita",
                               (uintptr_t)&hook_lua_is_engine_vita,
                               &g_hook_lua_is_engine_vita);
-    (void)hook_symbol_checked(&so_mod_gameengine,
-                              "_Z17luaIsJoystickXboxP9lua_State",
-                              "luaIsJoystickXbox",
-                              (uintptr_t)&hook_lua_is_joystick_xbox,
-                              &g_hook_lua_is_joystick_xbox);
-    (void)hook_symbol_checked(&so_mod_gameengine,
-                              "_Z18luaIsEngineXbox360P9lua_State",
-                              "luaIsEngineXbox360",
-                              (uintptr_t)&hook_lua_is_engine_xbox360,
-                              &g_hook_lua_is_engine_xbox360);
-    (void)hook_symbol_checked(&so_mod_gameengine,
-                              "_Z16luaIsEngineXBOneP9lua_State",
-                              "luaIsEngineXBOne",
-                              (uintptr_t)&hook_lua_is_engine_xbone,
-                              &g_hook_lua_is_engine_xbone);
-    (void)hook_symbol_checked(&so_mod_gameengine,
-                              "_Z14luaIsEnginePS3P9lua_State",
-                              "luaIsEnginePS3",
-                              (uintptr_t)&hook_lua_is_engine_ps3,
-                              &g_hook_lua_is_engine_ps3);
-    (void)hook_symbol_checked(&so_mod_gameengine,
-                              "_Z14luaIsEnginePS4P9lua_State",
-                              "luaIsEnginePS4",
-                              (uintptr_t)&hook_lua_is_engine_ps4,
-                              &g_hook_lua_is_engine_ps4);
     (void)hook_symbol_checked(&so_mod_gameengine,
                               "_Z19luaInputHasJoystickP9lua_State",
                               "luaInputHasJoystick",
@@ -7566,11 +8524,6 @@ static void patch_dlc_fast_path_hooks(void) {
                               "luaInputHasTouch",
                               (uintptr_t)&hook_lua_input_has_touch,
                               &g_hook_lua_input_has_touch);
-    (void)hook_symbol_checked(&so_mod_gameengine,
-                              "_Z21luaInputSupportsTouchP9lua_State",
-                              "luaInputSupportsTouch",
-                              (uintptr_t)&hook_lua_input_supports_touch,
-                              &g_hook_lua_input_supports_touch);
 
 #ifdef DEBUG_SOLOADER
     /* CONNECT-FLOW trace hooks (find the "Connecting" blocker). */
@@ -7590,8 +8543,6 @@ static void patch_dlc_fast_path_hooks(void) {
     REG_CONNECT_TRACE(luaBeginUpdateEpisodes,         "_Z22luaBeginUpdateEpisodesP9lua_State");
     REG_CONNECT_TRACE(luaIsEpisodesUpdateAvailable,   "_Z28luaIsEpisodesUpdateAvailableP9lua_State");
     REG_CONNECT_TRACE(luaLocalContentEnumerationReady,"_Z31luaLocalContentEnumerationReadyP9lua_State");
-    REG_CONNECT_TRACE(luaUploadPendingObjectsToServer,"_Z31luaUploadPendingObjectsToServerP9lua_State");
-    REG_CONNECT_TRACE(luaUploadCachedObjectToServer,  "_Z29luaUploadCachedObjectToServerP9lua_State");
     REG_CONNECT_TRACE(luaNewGame,                      "_Z10luaNewGameP9lua_State");
     REG_CONNECT_TRACE(luaMountEpisode,                 "_Z15luaMountEpisodeP9lua_State");
     REG_CONNECT_TRACE(luaInstallEpisode,               "_Z17luaInstallEpisodeP9lua_State");
@@ -7600,9 +8551,8 @@ static void patch_dlc_fast_path_hooks(void) {
 #endif
 }
 
-// DIAGNOSTIC: trace the bootTitle login/connect/cloud-sync native primitives so
-// the next HW log pinpoints exactly where the "Checking For DLC" stall happens.
-static void patch_login_diag_hooks(void) {
+/* Offline service adapters, save/resource compatibility and optional Lua traces. */
+static void patch_offline_service_hooks(void) {
     (void)hook_symbol_checked(&so_mod_gameengine, "_Z18luaShowPasswordBoxP9lua_State",
                               "luaShowPasswordBox",
                               (uintptr_t)&hook_lua_show_password_box, &g_hook_lua_show_password_box);
@@ -7627,6 +8577,19 @@ static void patch_login_diag_hooks(void) {
     (void)hook_symbol_checked(&so_mod_gameengine, "_Z31luaUploadPendingObjectsToServerP9lua_State",
                               "luaUploadPendingObjectsToServer",
                               (uintptr_t)&hook_lua_upload_pending, &g_hook_lua_upload_pending);
+    if (mcsm_account_available()) {
+        patch_credentials_location();
+        (void)hook_symbol_checked(&so_mod_gameengine,
+                                  "_ZN12PlatformHttp11FetchStringERK6StringN4Http6MethodES2_iRK3MapIS0_S0_St4lessIS0_EERNS3_8ResponseE",
+                                  "PlatformHttp::FetchString",
+                                  (uintptr_t)&mcsm_account_fetch, &g_hook_http_fetch);
+        (void)hook_symbol_checked(&so_mod_gameengine, "_ZN12PlatformHttp12PushResourceERK6String3PtrI24ResourceConcreteLocationES0_iRK3MapIS0_S0_St4lessIS0_EERN4Http8ResponseEPFbPvyyESF_",
+                                  "PlatformHttp::PushResource",
+                                  (uintptr_t)&mcsm_account_push, &g_hook_http_push);
+        (void)hook_symbol_checked(&so_mod_gameengine, "_ZN12PlatformHttp13FetchResourceERK6String3PtrI24ResourceConcreteLocationES0_iRK3MapIS0_S0_St4lessIS0_EERN4Http8ResponseEPFbPvyyESF_",
+                                  "PlatformHttp::FetchResource",
+                                  (uintptr_t)&mcsm_account_pull, &g_hook_http_pull);
+    }
     (void)hook_symbol_checked(&so_mod_gameengine, "_Z12luaChorePlayP9lua_State",
                               "luaChorePlay",
                               (uintptr_t)&hook_lua_choreplay, &g_hook_lua_choreplay);
@@ -7643,9 +8606,11 @@ static void patch_login_diag_hooks(void) {
                               "luaResourceIsLoaded",
                               (uintptr_t)&hook_lua_resource_is_loaded, &g_hook_lua_resource_is_loaded);
 #endif
+#ifdef DEBUG_SOLOADER
     (void)hook_symbol_checked(&so_mod_gameengine, "_Z15luaScenePreloadP9lua_State",
                               "luaScenePreload",
                               (uintptr_t)&hook_lua_scene_preload, &g_hook_lua_scene_preload);
+#endif
 #ifdef DEBUG_SOLOADER
     (void)hook_symbol_checked(&so_mod_gameengine, "_Z30luaResourceAdvancePreloadBatchP9lua_State",
                               "luaResourceAdvancePreloadBatch",
@@ -7675,25 +8640,23 @@ static int render_quality_override(void) {
     static int v = -2;   /* -2 unread, -1 no override, >=0 forced level */
     if (v == -2) {
         v = -1;
-        /* MCSM boots at q=15 (logged) — outside the 0-4 desktop enum, so its mobile
-         * build uses a wider scale. Accept 0..15; the engine already runs 15 without
-         * crashing, so any value in range is safe to probe (revert = delete the file). */
-        /* Consolidated into settings/graphics.txt (`render_quality`); -1 = leave
-         * the engine's own value (it boots at 15). */
+        /* Native SetQuality takes the binary RenderQualityType enum in r0.
+         * The former two-argument hook logged unrelated r1 values as quality.
+         * GPU ranks and the Lua quality class are different interfaces. */
         const int q = mcsm_cfg()->render_quality;
-        if (q >= 0 && q <= 15) v = q;
+        if (q >= 0 && q <= 1) v = q;
     }
     return v;
 }
 static so_hook g_hook_set_render_quality;
-static void hook_set_render_quality(void *self, int quality) {
+static void hook_set_render_quality(int quality) {
     const int ov = render_quality_override();
 #ifdef DEBUG_SOLOADER
     static unsigned n = 0;
     if (n++ < 8U) l_info("RQUAL: RenderConfiguration::SetQuality(q=%d) override=%d", quality, ov);
 #endif
     if (ov >= 0) quality = ov;
-    SO_CONTINUE_VOID(g_hook_set_render_quality, self, quality);
+    ((void (*)(int))g_hook_set_render_quality.continuation)(quality);
 }
 
 static int outlines_disabled(void) { return !mcsm_cfg()->outlines; }
@@ -7808,8 +8771,9 @@ extern uintptr_t so_alloc_arena(so_module *so, uintptr_t range, uintptr_t dst, s
  * A blind cave copy would load from the cave's PC and corrupt the GOT base used by
  * the rest of the function. Build an exact-prologue trampoline that embeds the
  * original literal beside the resume address and rewrites only that load. Any
- * binary drift falls back to the slower live-unpatch path in the handler. */
+ * binary drift leaves the native entry unhooked. */
 static uintptr_t mcsm_build_metrics_new_frame_tramp(so_hook *h) {
+    if (h && h->continuation) return h->continuation;
     if (!h || !h->addr || h->thumb_addr ||
         h->orig_instr[0] != 0xE92D43F0u ||
         h->orig_instr[1] != 0xE59F43D8u) {
@@ -7841,71 +8805,40 @@ static uintptr_t mcsm_build_metrics_new_frame_tramp(so_hook *h) {
     return t;
 }
 
-/* Is this ARM instruction safe to EXECUTE FROM A DIFFERENT ADDRESS?
- *
- * mcsm_build_tramp copies the two stolen instructions into a code cave and runs
- * them there, so anything whose behaviour depends on its own address changes
- * meaning. The rule used to be "checked against the binary before writing this"
- * -- a one-time manual audit recorded in a comment, with nothing enforcing it.
- * That is a trap rather than a safeguard: RenderConfiguration::SetQuality, the
- * next hook in this very file and the obvious candidate for migrating off
- * SO_CONTINUE, begins
- *     ldr r3, [pc, #32]
- *     add r3, pc, r3
- * which is the standard GOT-base idiom. Relocated into the cave, that computes a
- * GOT base from the WRONG pc and every subsequent global access reads garbage --
- * silently, with no crash at the point of the mistake.
- *
- * Conservative: reject anything that reads or writes pc, or branches relatively.
- * Rejecting a safe instruction only costs us a lever; accepting an unsafe one
- * corrupts the renderer.
- * Verified against the three current users, all of which pass:
- *   Camera::SetFarClip          vldr s14,[r0,#392] / vmov s15,r1
- *   Scene::SetBrushFarDetail    str r1,[r0,#700]   / bx lr
- *   Scene::SetBrushNearDetail   str r1,[r0,#692]   / bx lr */
-static int mcsm_insn_is_relocatable(uint32_t insn) {
-    /* BX/BLX <register> encode Rn=Rd=0xF as should-be-one bits, so they trip the
-     * pc checks below despite being fully position-independent. Allow explicitly. */
-    const uint32_t noncond = insn & 0x0FFFFFF0u;
-    if (noncond == 0x012FFF10u || noncond == 0x012FFF30u) return 1;  /* BX / BLX reg */
-
-    const uint32_t op = (insn >> 25) & 0x7u;
-    if (op == 0x5u) return 0;                       /* B / BL: pc-relative target  */
-    if (((insn >> 25) & 0x7Fu) == 0x7Du) return 0;  /* BLX immediate               */
-    if (((insn >> 24) & 0xFu) == 0xFu)   return 0;  /* SVC                         */
-
-    /* Rn == pc for data-processing (00x), load/store (01x), block transfer (100),
-     * or coprocessor load/store (110) means the address is the operand. */
-    const uint32_t rn = (insn >> 16) & 0xFu;
-    if (rn == 0xFu && (op <= 0x3u || op == 0x4u || op == 0x6u)) return 0;
-
-    /* Writing pc is a branch by another name. */
-    const uint32_t rd = (insn >> 12) & 0xFu;
-    if (rd == 0xFu && op <= 0x3u) return 0;
-
-    return 1;
+/* Generic engine continuations are validated in engine_continuation.c. The
+ * optional rendering levers below need four additional, exact ARM prefixes.
+ * A broad Rn/Rd test is insufficient: MOV r0,pc, register shifts and register
+ * lists can still use PC. Accept only these audited pairs, never arbitrary
+ * instructions merely because the obvious PC fields look clear. */
+static int mcsm_render_prefix_is_relocatable(const so_hook *h) {
+    static const uint32_t prefixes[][2] = {
+        {0xed907a62u, 0xee071a90u}, /* Camera::SetFarClip: vldr/vmov */
+        {0xe58012bcu, 0xe12fff1eu}, /* Scene::SetBrushFarDetail: str/bx lr */
+        {0xe58012b4u, 0xe12fff1eu}, /* Scene::SetBrushNearDetail: str/bx lr */
+        {0xe5c01440u, 0xe12fff1eu}, /* RenderObject_Mesh::SetRenderToonOutline */
+    };
+    for (unsigned i = 0; i < sizeof(prefixes) / sizeof(prefixes[0]); ++i) {
+        if (h->orig_instr[0] == prefixes[i][0] &&
+            h->orig_instr[1] == prefixes[i][1]) return 1;
+    }
+    return 0;
 }
 
 static uintptr_t mcsm_build_tramp(so_hook *h) {
     if (!h || !h->addr) return 0;
+    if (h->continuation) return h->continuation;
     /* The cave sequence below copies two 32-bit ARM instructions. Thumb targets
-     * need instruction-width decoding and a Thumb-state resume branch; fall back
-     * to SO_CONTINUE instead of pretending this ARM-only builder can handle them. */
+     * need instruction-width decoding and a Thumb-state resume branch. Reject
+     * them so the installer restores the original entry. */
     if (h->thumb_addr) {
         l_error("TRAMP: REFUSING Thumb hook @0x%08X (ARM cave builder only)",
                 (unsigned)h->addr);
         return 0;
     }
-    /* Refuse rather than relocate something position-dependent. The caller must
-     * then leave the function UNHOOKED -- swallowing the call would be worse. */
-    for (int i = 0; i < 2; ++i) {
-        if (!mcsm_insn_is_relocatable(h->orig_instr[i])) {
-            l_error("TRAMP: REFUSING hook @0x%08X — stolen insn[%d]=0x%08X is "
-                    "position-DEPENDENT (reads/writes pc or branches relatively); "
-                    "copying it into the cave would compute from the wrong address",
-                    (unsigned)h->addr, i, (unsigned)h->orig_instr[i]);
-            return 0;
-        }
+    if (!mcsm_render_prefix_is_relocatable(h)) {
+        l_error("TRAMP: unrecognized ARM prefix @0x%08X; retain native entry",
+                (unsigned)h->addr);
+        return 0;
     }
     uintptr_t t = so_alloc_arena(&so_mod_gameengine, 0, h->addr, 16);
     if (!t) { l_error("TRAMP: no cave space for hook @0x%08X", (unsigned)h->addr); return 0; }
@@ -7937,8 +8870,7 @@ static int mcsm_install_tramp_hook(const char *symbol, const char *label,
     if (!hook_symbol_checked(&so_mod_gameengine, symbol, label, handler, h)) return 0;
     uintptr_t t = mcsm_build_tramp(h);
     if (!t) {
-        kuKernelCpuUnrestrictedMemcpy((void *)h->addr, h->orig_instr, sizeof(h->orig_instr));
-        kuKernelFlushCaches((void *)h->addr, sizeof(h->orig_instr));
+        so_hook_restore(h);
         l_error("TRAMP: %s left UNHOOKED (original instructions restored) — the "
                 "lever is off, but the engine's own call still runs", label);
         return 0;
@@ -7991,6 +8923,204 @@ static void hook_camera_far_clip(void *self, float v) {
     MCSM_DETAIL_TRAMPOLINE(g_hook_camera_far_clip, self, v);
 }
 
+/* ---- RENDER FEATURE POLICY (2026-11-01) ---------------------------------
+ *
+ * RenderConfiguration::SetFeatureEnabled @0xaa9e9c is the engine's own switch:
+ * it sets or clears a bit in the force-off mask at singleton+8, which
+ * TestFeature @0xaa9ef8 reads as `(~forced_off) & enabled[quality]`, and then
+ * tail-calls Scene::SetRenderDirtyAll. Using it costs one call at startup and
+ * nothing per frame -- no hot-path hook, no live-code rewriting, no poking at
+ * engine fields by offset.
+ *
+ * Feature indices come from RenderConfiguration::GetFeatureByName, which
+ * compares the Symbols stored at singleton+16, +24, +32 ... and returns 0, 1,
+ * 2 ...; Initialize builds those Symbols from string literals in this order:
+ *   0 normalmap  1 shadows  2 shadowshq  3 dof  4 glow  5 motionblur
+ *   6 brush  7 lowresalpha  8 lineardepth  9 shadowlineardepth
+ *  10 particlelineardepth
+ *
+ * We turn off dof, glow and motionblur: full-screen post passes, expensive in
+ * pixels on a 222MHz GPU, and each has its OWN shaders. Switching them off
+ * asks the engine for fewer programs and never for a new one, so the baked
+ * program cache keeps matching and nothing recompiles. normalmap is left ON
+ * for exactly that reason -- it is a material feature, and disabling it would
+ * change every lit material's permutation.
+ *
+ * Initialize is called once, from startup, on one thread, which is the only
+ * situation where SO_CONTINUE is safe. The fingerprints below pin both
+ * functions; on any mismatch nothing is hooked and the engine keeps its own
+ * configuration. */
+static so_hook g_hook_render_config_init;
+static void (*g_render_config_set_feature)(int feature, int enabled);
+static void hook_render_configuration_initialize(void) {
+    SO_CONTINUE_VOID(g_hook_render_config_init);
+    if (!g_render_config_set_feature) return;
+    /* Only after Initialize: SetFeatureEnabled returns immediately while the
+     * configuration singleton is still null. */
+    g_render_config_set_feature(3, 0);   /* dof */
+    g_render_config_set_feature(4, 0);   /* glow */
+    g_render_config_set_feature(5, 0);   /* motionblur */
+    l_info("PERF: dof, glow and motionblur disabled through "
+           "RenderConfiguration::SetFeatureEnabled; normalmap retained so the "
+           "baked shader cache keeps matching");
+}
+static void patch_render_feature_policy(void) {
+    so_module *m = &so_mod_gameengine;
+    const uintptr_t init = so_symbol(m, "_ZN19RenderConfiguration10InitializeEv");
+    const uintptr_t set = so_symbol(m, "_ZN19RenderConfiguration17SetFeatureEnabledE17RenderFeatureTypeb");
+    static const uint32_t init_words[] = {0xe59f32f4,0xe92d4ff0,0xe24dd00c,0xe79f6003};
+    static const uint32_t set_words[] = {
+        0xe59f3050,0xe08f3003,0xe5933000,0xe3530000,0x13700001,0x012fff1e};
+    if (!init || !set || init-m->text_base != 0xaa9968u || set-m->text_base != 0xaa9e9cu ||
+        !frame_words_match(init, init_words, sizeof(init_words)/4) ||
+        !frame_words_match(set, set_words, sizeof(set_words)/4)) {
+        l_warn("PERF: RenderConfiguration layout differs; engine feature set retained");
+        return;
+    }
+    g_render_config_set_feature = (void (*)(int,int))set;
+    (void)hook_symbol_checked(m, "_ZN19RenderConfiguration10InitializeEv",
+                              "RenderConfiguration::Initialize",
+                              (uintptr_t)&hook_render_configuration_initialize,
+                              &g_hook_render_config_init);
+}
+
+/* ★ RenderDevice::smTextureQuality IS "HOW MANY TOP MIP LEVELS TO SKIP".
+ *
+ * Found by disassembling the only function that reads it,
+ * T3Texture::_GetNumSurfacesToLoad @0xb0b390:
+ *
+ *     levels = mip count
+ *     if (levels > 1) {
+ *         q = max(smTextureQuality, 0);
+ *         levels -= (levels - 1 <= q) ? levels - 1 : q;   // never below 1
+ *     }
+ *     return levels * (cubemap ? 6 : 1);
+ *
+ * and its callers are _BeginAsyncRead, _SetRequiredSurfaces, IsFullyLoaded --
+ * so this does not merely pick a sampling level, it decides HOW MANY SURFACE
+ * BYTES COME OFF THE MEMORY CARD. Each mip is a quarter of the one above it, so
+ * skipping one level removes roughly three quarters of a texture's bytes, from
+ * both the read and the VRAM it occupies.
+ *
+ * That matters because 29% of the 2026-11-01 session ran under 11fps in scene
+ * loads. It is a plain word written to an engine global before any texture is
+ * requested -- no hook, no trampoline, no live instruction rewriting -- so the
+ * mechanical risk is as low as an engine change gets. The cost is purely
+ * visual: textures render one mip smaller. DEFAULT 0 (off), because trading
+ * sharpness for load time is the user's decision, not mine.
+ *
+ * Must be set ONCE, before loading starts: IsFullyLoaded reads it too, so
+ * changing it under a partly-loaded texture would make "fully loaded" mean a
+ * different thing than it did when the read was issued. */
+static void patch_texture_surface_budget(void) {
+    const int skip = mcsm_cfg()->texture_skip;
+    if (skip <= 0) return;
+    so_module *m = &so_mod_gameengine;
+    const uintptr_t quality = so_symbol(m, "_ZN12RenderDevice16smTextureQualityE");
+    const uintptr_t reader = so_symbol(m, "_ZN9T3Texture21_GetNumSurfacesToLoadEv");
+    /* Fingerprint the READER, not just the symbol: the meaning of this global is
+     * the thing being relied on, and only its code proves it. These six words are
+     * the clamp, the compare and the two subtract-selects quoted above. */
+    static const uint32_t reader_words[] = {
+        0xe2431001, 0xe79f2002, 0xe5922000, 0xe1c22fc2, 0xe1510002, 0xd0613003};
+    if (!quality || !reader || quality - m->text_base != 0x1098110u ||
+        reader - m->text_base != 0xb0b390u ||
+        !frame_words_match(reader + 0x10u, reader_words, sizeof(reader_words) / 4)) {
+        l_warn("TEXTURE: surface-budget layout differs; engine texture quality retained");
+        return;
+    }
+    const int capped = skip > 3 ? 3 : skip;
+    *(volatile int32_t *)quality = capped;
+    l_info("TEXTURE: skipping %d top mip level(s) — about %d%% fewer surface bytes "
+           "read and resident; textures render one step softer",
+           capped, capped == 1 ? 75 : capped == 2 ? 93 : 98);
+}
+
+/* ★★ THE SAME SKELETON IS POSED TWICE PER FRAME. Traced instruction by
+ * instruction from the only writer of Metrics::mSkelAnimFrameTime, which is the
+ * timer the device log reports as native_skeletal (2.3ms -> 10.2ms/frame across
+ * exactly the windows that fall off 30fps).
+ *
+ * RenderObject_Mesh::UpdateSkeletonAnimation @0xabddd8 opens with a per-frame
+ * memo, and SkeletonInstance::UpdateAnimation @0x8da14c carries a second one:
+ *
+ *     r8 = (this->[0x484] == Metrics::mFrameNum) ? force : (force | 1)
+ *     if (!r8) return;
+ *
+ * Both are overridable by `force`, and of the three call sites exactly one
+ * forces:
+ *
+ *     0xac2088  GetWorldBoundingBoxCorners   force=0   guard honoured
+ *     0xac30dc  Render                       force=0   guard honoured
+ *     0xac3d60  Render                       force=1   BOTH GUARDS BYPASSED
+ *
+ * The forced site is reached only when [fp,#-472] is zero (0xac3d2c-34 clear the
+ * latch and branch away otherwise), and 0xac3d58 loads its `variant` argument
+ * from that SAME slot -- so variant is always 0 there. variant=0 takes the
+ * 0xabdeb0 arm into UpdateAnimation(r1=0, r2=force=1), where r2 non-zero jumps
+ * to 0x8da194 and r1==0 falls to `bl _UpdateAnimation` -- the FULL pose, not the
+ * cheap _UpdateRoot next to it.
+ *
+ * So whenever anything asked for a mesh's bounds earlier in the frame -- which is
+ * what a cull pass does, through GetWorldBoundingBoxCorners, itself computing the
+ * pose and stamping mFrameNum -- Render then computes the identical pose a second
+ * time. That is up to half of native_skeletal.
+ *
+ * THE FIX IS ONE WORD: at 0xabde08, `moveq r8, r3` (r8 = force when the frame
+ * matches) becomes `moveq r8, #0`, so a matching frame returns early no matter
+ * what force says. Written once at init, before the engine runs it; no
+ * SO_CONTINUE, no per-call instruction rewriting, nothing hooked.
+ *
+ * ☠ DEFAULT OFF, AND IT STAYS OFF UNTIL A DEVICE SAYS OTHERWISE. The engine
+ * forces for some reason, and static analysis cannot say what it is -- if the
+ * pose legitimately needs recomputing because something mutated animation state
+ * between the cull and the draw, the result is a stale pose, which shows up as a
+ * character lagging a frame or an attachment in the wrong place, NOT as a crash
+ * or a gate failure. What makes the experiment reasonable is that skipping is a
+ * state the engine already tolerates: it is exactly what the other two call
+ * sites get whenever their guard matches. */
+static void patch_skeleton_frame_guard(void) {
+    if (!mcsm_cfg()->anim_dedupe) return;
+    so_module *m = &so_mod_gameengine;
+    const uintptr_t update = so_symbol(m,
+        "_ZN17RenderObject_Mesh23UpdateSkeletonAnimationEP16SkeletonInstancebb");
+    /* Fingerprint the whole guard, not just the word being replaced: the
+     * meaning of `moveq r8, r3` depends entirely on the compare before it and
+     * the branch after it. */
+    static const uint32_t guard_words[] = {
+        0xe154000a,   /* cmp   r4, sl            ; this->[0x484] vs mFrameNum */
+        0x01a08003,   /* moveq r8, r3            ; <- replaced                */
+        0x13838001,   /* orrne r8, r3, #1                                     */
+        0xe3580000,   /* cmp   r8, #0                                         */
+        0x0a00006c};  /* beq   <early out>                                    */
+    if (!update || update - m->text_base != 0xabddd8u ||
+        !frame_words_match(update + 0x2cu, guard_words, sizeof(guard_words) / 4)) {
+        l_warn("ANIMDEDUPE: skeleton frame-guard layout differs; engine behaviour retained");
+        return;
+    }
+    const uint32_t replacement = 0x03a08000u;   /* moveq r8, #0 */
+    kuKernelCpuUnrestrictedMemcpy((void *)(update + 0x30u), &replacement, sizeof(replacement));
+    kuKernelFlushCaches((void *)(update + 0x30u), sizeof(replacement));
+    l_info("ANIMDEDUPE: per-frame skeleton guard is now absolute — Render can no "
+           "longer re-pose a skeleton a cull pass already posed this frame");
+}
+
+#ifdef DEBUG_SOLOADER
+/* Same word as patch_skeleton_frame_guard, switchable while a scene is on
+ * screen so the two states can be compared on identical content. */
+void mcsm_live_anim_dedupe(int on) {
+    const uintptr_t update = so_symbol(&so_mod_gameengine,
+        "_ZN17RenderObject_Mesh23UpdateSkeletonAnimationEP16SkeletonInstancebb");
+    if (!update) return;
+    const uint32_t now = *(const uint32_t *)(update + 0x30u);
+    const uint32_t word = on ? 0x03a08000u : 0x01a08003u;
+    if (now != 0x03a08000u && now != 0x01a08003u) return;
+    kuKernelCpuUnrestrictedMemcpy((void *)(update + 0x30u), &word, sizeof(word));
+    kuKernelFlushCaches((void *)(update + 0x30u), sizeof(word));
+    l_info("TUNE: anim_dedupe=%d", on);
+}
+#endif
+
 static void patch_render_perf_hooks(void) {
     const int quality_override = render_quality_override();
     /* A production hook is useful only when it changes quality. The logging build
@@ -8001,10 +9131,13 @@ static void patch_render_perf_hooks(void) {
     const int install_quality_hook = quality_override >= 0;
 #endif
     if (install_quality_hook) {
-        (void)hook_symbol_checked(&so_mod_gameengine,
+        if (hook_symbol_checked(&so_mod_gameengine,
                                   "_ZN19RenderConfiguration10SetQualityE17RenderQualityType",
                                   "RenderConfiguration::SetQuality",
-                                  (uintptr_t)&hook_set_render_quality, &g_hook_set_render_quality);
+                                  (uintptr_t)&hook_set_render_quality, &g_hook_set_render_quality) &&
+            !g_hook_set_render_quality.continuation) {
+            so_hook_restore(&g_hook_set_render_quality);
+        }
     }
     if (quality_override >= 0) {
         l_info("PERF: render quality OVERRIDE -> %d (graphics.txt)", quality_override);
@@ -8043,16 +9176,53 @@ static void patch_render_perf_hooks(void) {
 }
 
 void so_patch(void) {
+    mcsm_gl_object_guard_patch();
+    mcsm_lightprobe_guard_patch(&so_mod_gameengine);
+    mcsm_texture_update_patch();
+    mcsm_texture_storage_patch(&so_mod_gameengine);
+    patch_mesh_vertex_copies();
+    mcsm_fmod_file_io_patch(&so_mod_gameengine);
+    mcsm_job_dispatch_patch(&so_mod_gameengine);
+    mcsm_job_pool_patch(&so_mod_gameengine);
+    mcsm_asset_decompress_patch(&so_mod_gameengine);
+    mcsm_animation_scene_patch(&so_mod_gameengine);
+    mcsm_animation_skin_patch(&so_mod_gameengine);
+    mcsm_animation_pose_patch(&so_mod_gameengine);
+    mcsm_animation_pose_cache_patch(&so_mod_gameengine);
+    mcsm_animation_transition_patch(&so_mod_gameengine);
+    mcsm_animation_property_patch(&so_mod_gameengine);
+    mcsm_property_watch_patch(&so_mod_gameengine);
+    mcsm_load_wait_patch(&so_mod_gameengine);
+    mcsm_crowd_perf_patch(&so_mod_gameengine);
+    mcsm_material_budget_patch(&so_mod_gameengine);
+    mcsm_animation_transform_patch(&so_mod_gameengine);
+    /* r234: restore native Matrix4 bodies after the costume-animation report.
+     * r233's arithmetic audit is not a hardware attachment regression test. */
+    mcsm_animation_clock_patch(&so_mod_gameengine);
+    mcsm_audio_stall_policy_patch(&so_mod_gameengine);
+    mcsm_audio_heartbeat_patch(&so_mod_gameengine);
+#ifdef DEBUG_SOLOADER
+    mcsm_page_probe(&so_mod_gameengine);
+    mcsm_pool_trial(&so_mod_gameengine);
+    { extern void mcsm_sound_read_timing_patch(so_module *); mcsm_sound_read_timing_patch(&so_mod_gameengine); }
+#endif
+    _log_print(LT_INFO,"VOICECLOCK: native authored playback; speech/controller overrides disabled");
+    mcsm_frame_work_patch(&so_mod_gameengine);
     patch_fmod_audio_hooks();
-    patch_engine_diag_hooks();
+    mcsm_sound_fast_patch(&so_mod_fmod);
+    mcsm_script_gc_patch(&so_mod_gameengine);
+    patch_engine_compatibility_hooks();
     patch_sdl_android_runtime_hooks();
 #ifdef DEBUG_SOLOADER
     patch_input_diag_hooks();
 #endif
     patch_dlc_fast_path_hooks();
-    patch_login_diag_hooks();
+    patch_offline_service_hooks();
     patch_boot_diag_hooks();
     patch_render_perf_hooks();
+    patch_render_feature_policy();
+    patch_texture_surface_budget();
+    patch_skeleton_frame_guard();
 
     /* ★ ZERO-COPY BUFFER PATH (2026-07-30) -----------------------------------
      * These four hooks replace T3VertexBuffer/T3IndexBuffer PlatformLock and
@@ -8128,6 +9298,7 @@ void so_patch(void) {
         patch_vertexbuffer_platform_unlock();
         patch_indexbuffer_platform_lock();
         patch_indexbuffer_platform_unlock();
+        patch_frame_vertex_entry();
     }
 
     /* mRenderCaps is resolved here but READ LATER, from mcsm_skin_report.
@@ -8141,4 +9312,8 @@ void so_patch(void) {
                             "_ZN12RenderDevice11mRenderCapsE");
     l_info("RENDERCAPS: mRenderCaps at %p (value read later, once the engine has "
            "run RenderDevice::Initialize)", (const void *)g_render_caps_ptr);
+    mcsm_engine_continuation_report();
+#ifdef DEBUG_SOLOADER
+    mcsm_engine_pack(&so_mod_gameengine); /* last: copies the engine as the patches above left it */
+#endif
 }

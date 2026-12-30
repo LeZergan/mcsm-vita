@@ -29,6 +29,7 @@ extern void *lookup_symbol_soloader_quiet(const char *symbol);
 
 typedef struct EglHandle {
     uint32_t tag;
+    uintptr_t token;
 } EglHandle;
 
 enum {
@@ -54,6 +55,22 @@ typedef struct EglThreadState {
 
 static atomic_flag g_egl_state_lock = ATOMIC_FLAG_INIT;
 static EglThreadState g_egl_thread_states[EGL_THREAD_STATE_CAP];
+/* Opaque handles are unique tokens, never caller-provided addresses to free or
+ * dereference. A destroyed/reused slot cannot resurrect a stale token. */
+static EglHandle g_egl_handles[64];
+static uintptr_t g_next_handle = 0x10000u;
+static char g_egl_config[] = "conf";
+static atomic_int g_egl_initialized;
+#define MCSM_EGL_BAD_ALLOC 0x3003
+#define MCSM_EGL_BAD_ATTRIBUTE 0x3004
+#define MCSM_EGL_BAD_CONTEXT 0x3006
+#define MCSM_EGL_BAD_SURFACE 0x300D
+
+static int valid_handle_locked(void *handle,uint32_t tag) {
+    for (unsigned i=0;i<64;++i)
+        if (g_egl_handles[i].tag==tag && g_egl_handles[i].token==(uintptr_t)handle) return 1;
+    return 0;
+}
 
 static void egl_state_lock(void) {
     while (atomic_flag_test_and_set_explicit(&g_egl_state_lock, memory_order_acquire)) {
@@ -81,7 +98,16 @@ static EglThreadState *get_thread_state_locked(SceUID tid, int create) {
     }
 
     if (!create || !free_slot) {
-        return NULL;
+        if (!create) return NULL;
+        /* Transient EGL callers may exit without eglReleaseThread. A record
+         * owning no current binding and no pending error can be reclaimed with
+         * no observable loss for that thread. Never evict a live binding/error. */
+        for (unsigned i=0;i<EGL_THREAD_STATE_CAP;++i) {
+            EglThreadState *s=&g_egl_thread_states[i];
+            if (!s->display && !s->context && !s->draw_surface && !s->read_surface &&
+                s->last_error==EGL_SUCCESS) { free_slot=s; break; }
+        }
+        if (!free_slot) return NULL;
     }
 
     memset(free_slot, 0, sizeof(*free_slot));
@@ -235,11 +261,18 @@ void mcsm_egl_get_current_state(EGLDisplay *dpy, EGLContext *ctx,
 }
 
 static void *alloc_egl_handle(uint32_t tag) {
-    EglHandle *handle = (EglHandle *)calloc(1, sizeof(EglHandle));
-    if (!handle) {
-        return NULL;
+    void *handle=NULL;
+    egl_state_lock();
+    for (unsigned i=0;i<64;++i) {
+        if (!g_egl_handles[i].tag && g_next_handle<=UINTPTR_MAX-16u) {
+            g_next_handle+=16u;
+            g_egl_handles[i]=(EglHandle){tag,g_next_handle};
+            handle=(void *)g_next_handle;
+            break;
+        }
     }
-    handle->tag = tag;
+    egl_state_unlock();
+    if (!handle) set_egl_last_error(MCSM_EGL_BAD_ALLOC);
     return handle;
 }
 
@@ -276,7 +309,17 @@ void (*eglGetProcAddress(char const *procname))(void) {
 EGLBoolean eglInitialize(EGLDisplay dpy, EGLint *major, EGLint *minor) {
     l_debug("eglInitialize(0x%x)", (int)dpy);
 
-    gl_init();
+    /* Multiple eglInitialize calls refer to one native vitaGL context. Repeating
+     * gl_init reallocates pools/FBOs and starts more maintenance workers. */
+    int expected=0;
+    if (atomic_compare_exchange_strong_explicit(&g_egl_initialized,&expected,1,
+            memory_order_acquire,memory_order_relaxed)) {
+        gl_init();
+        atomic_store_explicit(&g_egl_initialized,2,memory_order_release);
+    } else {
+        while (atomic_load_explicit(&g_egl_initialized,memory_order_acquire)!=2)
+            sceKernelDelayThread(1000);
+    }
 
     if (major) *major = 2;
     if (minor) *minor = 2;
@@ -287,6 +330,7 @@ EGLBoolean eglInitialize(EGLDisplay dpy, EGLint *major, EGLint *minor) {
 
 EGLBoolean eglQueryContext(EGLDisplay dpy, EGLContext ctx, EGLint attribute,
                            EGLint *value) {
+    if (!value) { set_egl_last_error(EGL_BAD_PARAMETER); return EGL_FALSE; }
     EGLBoolean ret = EGL_TRUE;
     switch (attribute) {
         case EGL_CONFIG_ID:
@@ -302,6 +346,7 @@ EGLBoolean eglQueryContext(EGLDisplay dpy, EGLContext ctx, EGLint attribute,
             *value = EGL_BACK_BUFFER;
             break;
         default:
+            set_egl_last_error(MCSM_EGL_BAD_ATTRIBUTE);
             l_error("eglQueryContext / EGL_BAD_ATTRIBUTE: 0x%x", attribute);
             ret = EGL_FALSE;
             break;
@@ -313,6 +358,7 @@ EGLBoolean eglQueryContext(EGLDisplay dpy, EGLContext ctx, EGLint attribute,
 
 EGLBoolean eglQuerySurface(EGLDisplay dpy, EGLSurface eglSurface,
                            EGLint attribute, EGLint *value) {
+    if (!value) { set_egl_last_error(EGL_BAD_PARAMETER); return EGL_FALSE; }
     EGLBoolean ret = EGL_TRUE;
     switch (attribute) {
         case EGL_CONFIG_ID:
@@ -349,8 +395,9 @@ EGLBoolean eglQuerySurface(EGLDisplay dpy, EGLSurface eglSurface,
             *value = 220 * EGL_DISPLAY_SCALING; // VITA DPI is 220
             break;
         case EGL_PIXEL_ASPECT_RATIO:
-            // Please don't ask why * EGL_DISPLAY_SCALING, the document says it
-            *value = mcsm_get_framebuffer_width() / mcsm_get_framebuffer_height() * EGL_DISPLAY_SCALING;
+            /* Pixel aspect ratio, not image width/height. Vita pixels are square
+             * at every existing selectable render resolution. */
+            *value = EGL_DISPLAY_SCALING;
             break;
         case EGL_RENDER_BUFFER:
             *value = EGL_BACK_BUFFER;
@@ -367,6 +414,7 @@ EGLBoolean eglQuerySurface(EGLDisplay dpy, EGLSurface eglSurface,
             *value = EGL_FALSE;
             break;
         default:
+            set_egl_last_error(MCSM_EGL_BAD_ATTRIBUTE);
             l_error("eglQuerySurface / EGL_BAD_ATTRIBUTE: 0x%x", attribute);
             ret = EGL_FALSE;
             break;
@@ -378,6 +426,7 @@ EGLBoolean eglQuerySurface(EGLDisplay dpy, EGLSurface eglSurface,
 
 EGLBoolean eglGetConfigAttrib(EGLDisplay display, EGLConfig config,
                               EGLint attribute, EGLint * value) {
+    if (!value) { set_egl_last_error(EGL_BAD_PARAMETER); return EGL_FALSE; }
     switch (attribute) {
         case EGL_ALPHA_SIZE: {
             *value = 8;
@@ -508,6 +557,7 @@ EGLBoolean eglGetConfigAttrib(EGLDisplay display, EGLConfig config,
             break;
         }
         default:
+            set_egl_last_error(MCSM_EGL_BAD_ATTRIBUTE);
             l_error("eglGetConfigAttrib / EGL_BAD_ATTRIBUTE: 0x%x", attribute);
             return EGL_FALSE;
     }
@@ -517,7 +567,7 @@ EGLBoolean eglGetConfigAttrib(EGLDisplay display, EGLConfig config,
 EGLBoolean eglChooseConfig(EGLDisplay dpy, const EGLint *attrib_list,
                            EGLConfig *configs, EGLint config_size,
                            EGLint *num_config) {
-    if (!num_config) {
+    if (!num_config || config_size<0) {
         set_egl_last_error(EGL_BAD_PARAMETER);
         return EGL_FALSE;
     }
@@ -528,8 +578,8 @@ EGLBoolean eglChooseConfig(EGLDisplay dpy, const EGLint *attrib_list,
         return EGL_TRUE;
     }
 
-    *configs = strdup("conf");
-    *num_config = 1;
+    if (config_size>0) *configs = g_egl_config;
+    *num_config = config_size>0 ? 1 : 0;
     set_egl_last_error(EGL_SUCCESS);
 
     return EGL_TRUE;
@@ -561,6 +611,12 @@ EGLBoolean eglMakeCurrent(EGLDisplay dpy, EGLSurface draw, EGLSurface read,
 
     egl_state_lock();
     EglThreadState *state = get_thread_state_locked(tid, 1);
+    int error=0;
+    if (ctx && !valid_handle_locked(ctx,EGL_HANDLE_CONTEXT)) error=MCSM_EGL_BAD_CONTEXT;
+    else if ((draw && !valid_handle_locked(draw,EGL_HANDLE_SURFACE)) ||
+             (read && !valid_handle_locked(read,EGL_HANDLE_SURFACE))) error=MCSM_EGL_BAD_SURFACE;
+    else if (!state) error=MCSM_EGL_BAD_ALLOC;
+    if (error) { egl_state_unlock(); set_egl_last_error(error); return EGL_FALSE; }
     if (state) {
         should_log = !state->saw_make_current ||
                      state->display != dpy ||
@@ -632,9 +688,12 @@ EGLBoolean eglWaitGL(void) {
 EGLBoolean eglDestroyContext (EGLDisplay dpy, EGLContext ctx) {
     (void)dpy;
     egl_state_lock();
+    if (!valid_handle_locked(ctx,EGL_HANDLE_CONTEXT)) {
+        egl_state_unlock(); set_egl_last_error(MCSM_EGL_BAD_CONTEXT); return EGL_FALSE;
+    }
+    for (unsigned i=0;i<64;++i) if (g_egl_handles[i].token==(uintptr_t)ctx) g_egl_handles[i].tag=0;
     clear_destroyed_context_locked(ctx);
     egl_state_unlock();
-    free(ctx);
     set_egl_last_error(EGL_SUCCESS);
     return EGL_TRUE;
 }
@@ -642,9 +701,12 @@ EGLBoolean eglDestroyContext (EGLDisplay dpy, EGLContext ctx) {
 EGLBoolean eglDestroySurface (EGLDisplay dpy, EGLSurface surface) {
     (void)dpy;
     egl_state_lock();
+    if (!valid_handle_locked(surface,EGL_HANDLE_SURFACE)) {
+        egl_state_unlock(); set_egl_last_error(MCSM_EGL_BAD_SURFACE); return EGL_FALSE;
+    }
+    for (unsigned i=0;i<64;++i) if (g_egl_handles[i].token==(uintptr_t)surface) g_egl_handles[i].tag=0;
     clear_destroyed_surface_locked(surface);
     egl_state_unlock();
-    free(surface);
     set_egl_last_error(EGL_SUCCESS);
     return EGL_TRUE;
 }
@@ -700,16 +762,17 @@ char const * eglQueryString(EGLDisplay display, EGLint name) {
 
 EGLBoolean eglGetConfigs(EGLDisplay display, EGLConfig * configs,
                          EGLint config_size, EGLint * num_config) {
-    if (!num_config) {
+    if (!num_config || config_size<0) {
+        set_egl_last_error(EGL_BAD_PARAMETER);
         l_error("eglGetConfigs / EGL_BAD_PARAMETER");
         return EGL_FALSE;
     }
 
     if (configs && config_size > 0) {
-        *configs = strdup("conf");
+        *configs = g_egl_config;
     }
 
-    *num_config = 1;
+    *num_config = (!configs || config_size>0) ? 1 : 0;
 
     return EGL_TRUE;
 }

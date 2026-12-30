@@ -1,0 +1,55 @@
+r341 (2026-12-23): characters that leave or appear stop the game for less time, and looking up a
+property reads less memory. No Vita used, nothing measured on one.
+
+HOW THE WORK WAS CHOSEN
+- The 213 recorded freezes of 80 ms to 6 s, with verified call chains, after leaving out what was
+  already replaced (r316-tools/hrank2.py, fpar.py, onefreeze.py).
+
+FOUND
+- PropertySet::RemoveAllCallbacks: 4.4 ms of an average freeze of 355 ms, but 50 to 128 ms of 230 to
+  265 ms in ten scene changes. Every texture and part of a model that goes away asks every listener
+  of its character whose it is, one after the other.
+- PropertySet::GetKeyInfo: 6.8 ms of an average freeze, 57 to 78 ms of 230 ms when many models
+  appear, 1.4 to 2.2 % of the game thread in the crowd. A property is searched in the set, then in
+  its parents: 13 sets for a character, 20 for Jesse (r341/tree.py, all 6349 .prop files).
+
+CHANGED
+- property_watch.c: the second object taken off the same set in a row notes which list nodes belong
+  to which object, the ones after it go straight there. Adding a listener, or anyone else destroying
+  a node, drops the notes. 80 objects with 793 listeners: 1 291 750 -> 280 840 instructions. Same
+  order, same nodes, same frees. Switch: load=512.
+- crowd_perf.c: sets that are asked often get a filter of 192 bits, two for each key, in one cache
+  line. "Not in this set" then takes that line instead of a walk down the tree. For a key that is in
+  none of 15 sets: 1445 -> 1010 instructions, 151 -> 62 cache lines read. Keys come into a set at one
+  place in the engine, so a filter always has at least the keys of its set. Game thread only; other
+  threads search without it, and a key they add takes the filter away. 32 KB. Switch: routines=2147483648.
+- Review of the change (a second reader) found that the property filter was never switched on in the
+  real order of start-up: PROPERTYKEY (animation_clock.c) rewrites the same function first, and the
+  check for the original code failed. It now builds on that patch and keeps its guard for a missing
+  set, which the first version did not have. Two memory barriers were added for keys that other
+  threads add. No fault found in the removal of listeners.
+
+LOOKED AT, NOT CHANGED
+- DoPreloadScene waits about 40 ms of a freeze for the render thread. More than half of it is empty
+  textures (solved in r337); the rest, 2499 ms in 56 of 213 freezes, is single frames being drawn.
+- The same parent searched twice for one property: does not happen in the game's files.
+- Lua's collector (10.8 ms of a freeze): nearly all of it are the full collections merged earlier.
+- Mutexes (11.6 ms): the recordings are older than the short way in and out.
+
+TESTS
+- arm_property_watch.py: real listener rings and the engine's own ring code now; 60 crowds taken off
+  in random order with adds, removals, changes and the switch in between.
+- arm_key_filter_revision.py (new): 9000 random steps over 90 sets with parents; keys added by the
+  engine's own CreateKeyInfo, also on another thread, erased, sets made again at the same address,
+  parents that load when first asked. Answers, loads and "last used" marks identical.
+- arm_install_order_revision.py (new): all 21 engine patches in the order of start-up in one engine;
+  any part that refuses is a failure. With the fault of the review put back, it fails. Every part of
+  the earlier versions installs.
+- Four faults put in on purpose: three are found by these tests; the fourth is caught at run time by
+  a second check (count, first and last node), so it changes nothing.
+
+
+RESULT
+- 189/189 on both builds, 0 warnings, package check passes.
+- releases/local-2.0/MCSM-2.0.vpk sha256 822c4a2bf3900772e648438aa9dc71ea834aaf8df57a788a925c51e2d59433f8
+- r340 kept in releases/local-2.0-r340. Tester kit not changed: still r325.

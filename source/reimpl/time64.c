@@ -520,6 +520,7 @@ Time64_T timelocal64(const struct TM *date) {
 
 struct TM *gmtime64_r (const Time64_T *in_time, struct TM *p)
 {
+    if (!in_time || !p) { errno = EINVAL; return NULL; }
     int v_tm_sec, v_tm_min, v_tm_hour, v_tm_mon, v_tm_wday;
     Time64_T v_tm_tday;
     int leap;
@@ -534,7 +535,7 @@ struct TM *gmtime64_r (const Time64_T *in_time, struct TM *p)
     if( SHOULD_USE_SYSTEM_GMTIME(*in_time) ) {
         time_t safe_time = *in_time;
         struct tm safe_date;
-        GMTIME_R(&safe_time, &safe_date);
+        if (!GMTIME_R(&safe_time, &safe_date)) return NULL;
 
         copy_tm_to_TM(&safe_date, p);
         assert(check_tm(p));
@@ -647,6 +648,7 @@ struct TM *gmtime64_r (const Time64_T *in_time, struct TM *p)
 
 struct TM *localtime64_r (const Time64_T *time, struct TM *local_tm)
 {
+    if (!time || !local_tm) { errno = EINVAL; return NULL; }
     time_t safe_time;
     struct tm safe_date;
     struct TM gm_tm;
@@ -661,7 +663,7 @@ struct TM *localtime64_r (const Time64_T *time, struct TM *local_tm)
 
         TRACE1("Using system localtime for %lld\n", *time);
 
-        LOCALTIME_R(&safe_time, &safe_date);
+        if (!LOCALTIME_R(&safe_time, &safe_date)) return NULL;
 
         copy_tm_to_TM(&safe_date, local_tm);
         assert(check_tm(local_tm));
@@ -751,6 +753,7 @@ static int valid_tm_mon( const struct TM* date ) {
 
 
 char *asctime64_r( const struct TM* date, char *result ) {
+    if (!date || !result) { errno = EINVAL; return NULL; }
     /* I figure everything else can be displayed, even hour 25, but if
        these are out of range we walk off the name arrays */
     if (!valid_tm_wday(date) || !valid_tm_mon(date)) {
@@ -758,7 +761,8 @@ char *asctime64_r( const struct TM* date, char *result ) {
     }
 
     /* Docs state this function does not support years beyond 9999. */
-    if (1900 + date->tm_year > 9999) {
+    if (date->tm_year > 9999 - 1900 || date->tm_year < -1900) {
+        errno = EOVERFLOW;
         return NULL;
     }
 
@@ -784,7 +788,7 @@ char *asctime64_r( const struct TM* date, char *result ) {
 char *ctime64_r( const Time64_T* time, char* result ) {
     struct TM date;
 
-    localtime64_r( time, &date );
+    if (!localtime64_r( time, &date )) return NULL;
     return asctime64_r( &date, result );
 }
 

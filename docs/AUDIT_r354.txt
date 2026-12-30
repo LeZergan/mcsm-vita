@@ -1,0 +1,68 @@
+MCSM 2.0 r354 | 26 December 2026 | Local release candidate
+
+Scope
+The prior packaged build was r352. This continues the uncommitted r353 source.
+No device access, install, upload, publication or game launch. Real saves were
+left alone. Test profiles used temporary PC files or simulated storage.
+
+Save integrity and threading
+- The r353 diagnostic binary reproduced a delete while the worker still had
+  the page open. The source on disk was newer than that binary. Retained the
+  pending open-page check and wait around file changes, then rebuilt it.
+- Reserve a stream record before settling a replacement file. If cutting to
+  length fails during adoption, leave the length pending for a retry on close.
+- If the position query fails after a write, report a failed close and avoid
+  truncating to a stale offset. This cannot undo already written bytes.
+- Close the writer record even when a write-capable handle never wrote.
+  Bypass caching for pages with buffered writers, which may flush later.
+- Release thread and semaphore resources on startup failure. On a missed
+  wakeup go straight to disk. One timed-out request cancels pending reads
+  in that batch. Existing handed-out buffers retain their lifetime.
+- Copies without an engine fingerprint skip a redundant open and header read.
+  Normal game writes still require sync, close and a complete file before reuse.
+
+Setup
+Install, copy everything into ux0:data/mcsm and open the game. The folder
+may be created manually or by a first launch. A compatible XAPK follows the
+ZIP path and must include a full APK candidate of the expected size. Normal
+base verification applies. Keep the originals. Split APK and ZIP64 imports
+are unsupported. The guide uses two dialogs if the translated text plus
+notes would exceed 511 bytes. Report missing core files across loose episodes
+in one run. Reuse file metadata during sorting and avoid creating a save
+folder from a download named Temp.zip or User.zip.
+
+Additional evidence in _AI_OUTPUTS/Codex/reviews/r354
+- endurance-extra/host-save-endurance.json records 5,000 atomic writes and
+  byte-for-byte readbacks on Windows. The standard suite also runs 1,000.
+- single-xapk.json covers two starts from a 1,641,420,564-byte stored XAPK
+  with both real OBBs, the real APK and 43 Episode 2 files. Compared hashes
+  of all 45 installed OBB and episode files and checked a test save on restart.
+- interrupts.log covers 150 sampled interruptions and failed operations in
+  a 1,312-operation setup with an XAPK and nested episode ZIP. All recovered.
+- quick/compare.json uses simulated storage timing in microseconds. Four pages
+  with a stalled worker took 1,713 ms in r352 and 514.5 ms in r354. Normal
+  loads took 45.8 ms in each. Four copied pages took 79.2 ms and 37.2 ms.
+  No device frame-rate or physical storage measurements were taken.
+
+Limits
+The tests exercise loader code, real PC files and isolated ARM instructions
+with modeled system services. They cannot establish real memory-card behavior
+under power loss, actual frame pacing, or complete episode progression.
+Before public release, verify a cold install, upgrade, multi-slot save and
+reload after a reboot, rewind, delete and restart, episode transitions,
+suspend and resume, and later episode saves on hardware with a backup.
+
+Local release
+The production and diagnostic builds completed without compiler warnings.
+All 212 checks passed after the host rerun (50 Windows, 81 production ARM,
+81 diagnostic ARM). The initial PC run picked up the SDK pthread DLL in
+two tests. Both passed separately and the full host rerun passed with GCC's
+matching DLL. The runner now sets this path for host tests. The original
+logs remain intact. verified-results.json combines both ARM builds with the
+complete host rerun after validate.py checked source, script and ELF hashes.
+
+The release checker verified the title ID MCSM00001, version 02.00, softfp ABI,
+archive integrity and all 27 members. Only eboot.bin changed from r352.
+releases/local-2.0/MCSM-2.0.vpk
+SHA256 25852dcd7c47379a90d7b13d3421d5d69588981e8d7212b662ff1e97bc4ff1ab
+Previous build preserved in releases/local-2.0-r352.

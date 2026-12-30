@@ -1,0 +1,1 @@
+Current player percentages in "My Choices" and menu news from The Interactive Archive. Works without Wi-Fi from a stored list. Optional sign-in sends your choices; cloud saves for Save 1 are off until you turn them on.

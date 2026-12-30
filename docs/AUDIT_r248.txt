@@ -1,0 +1,168 @@
+MCSM 1.50 / r248 fragment shading and overdraw candidate
+2026-10-10
+=====================================================
+
+Result and limits
+-----------------
+Four GPU-focused loader changes are implemented: existing cheaper material
+variants, removal of the native DOF blur branch, bounded authored PVRTC mip
+uploads, and opaque GXM operations for identity blends. Material lighting and
+camera blur quality are deliberately reduced. No resolution, frame-cap, SDK,
+original engine, game archive, save or UI asset changes are made in this revision.
+The changes do not require the separate r247 optimized-data add-on.
+
+Native 960x544 at stable 30 FPS with no drops remains the acceptance target.
+Configuration is byte-identical to r247: the existing native resolution option
+is retained; the existing 720x408 default is also unchanged. These local builds
+have no physical GPU/scene timing, visual or firmware validation. No device or
+emulator connection, upload, installation, execution or polling occurred.
+
+Decompilation and source investigation
+-------------------------------------
+The r248 review inventories all 1361 recovered fragment shader sources, including
+278 containing discard, in the 3109-source native shader package. Static source
+sample counts range from zero to nineteen; conditional/debug branches and unused
+effects mean these counts are NOT executed samples per pixel or GPU timing.
+Eleven focused engine decompilation targets completed with no failures, including
+revisited earlier bodies. Original ARM descriptor initialization, static-feature
+normalization, CRC bucket keys, program selection, TestFeature and DrawColorMain
+were executed locally with modeled external endpoints to check the hooks.
+
+Prior evidence remains in docs/AUDIT_r247.txt, docs/AUDIT_r246.txt and
+reviews/20261009-optimization-critical-engine/OPTIMIZATION_HANDOFF.txt: 972 critical
+engine bodies, 241 pinned driver bodies, 107508 focused pseudocode lines and the
+earlier whole-engine recovery (40986 candidate entries). Recovered pseudocode is
+not original source. The 0x10000 Ghidra label rebase and original ARM layout govern
+runtime addresses. Package parameter-use masks are distinct from effect features.
+
+PowerVR hidden-surface removal already eliminates hidden opaque fragment work.
+A generic opaque front-to-back sort or added opaque depth prepass would add work;
+neither is implemented. Real alpha/discard passes retain their native behavior.
+Primary architecture references:
+https://docs.imgtec.com/performance-guides/graphics-recommendations/html/topics/sorting-geometry-effectively-on-powervr.html
+https://docs.imgtec.com/starter-guides/powervr-architecture/html/topics/hidden-surface-removal-efficiency.html
+https://docs.imgtec.com/starter-guides/powervr-architecture/html/topics/rules/do-not-use-discard.html
+
+Implemented changes
+-------------------
+1. Material lighting budget (source/utils/material_budget.c)
+   The main NormalMap3Lights.fx effect (native type0, quality0/1) can select an
+   EXISTING cheaper variant without normal/detail-normal maps, environment maps,
+   specular maps, subsurface or texture environment features. Native dependency
+   normalization removes dependent lighting. Diffuse detail, AO, lightmaps,
+   skinning, vertex morph, alpha/clip flags and native dynamic validation remain.
+   Surface lighting/reflection detail changes; this is not pixel-identical output.
+
+   Authored creation/preload remains native. Original selection runs first, then
+   ready candidates with the same positive pass count and valid pass storage may
+   replace it. Missing/unready/mismatched variants retain authored output. A
+   bounded 256-entry memo stores only CRC keys, never candidate pointers or misses;
+   every hit resolves the live native bucket table under its mutex. No additional
+   shader creation is requested by this selector. Native first-use driver compile
+   can still occur. Actual scene selection coverage and GPU savings are unknown.
+
+   Full native span fingerprints cover GetProgram and its five dependencies.
+   The startup continuation preserves the original PUSH/SUB prologue; there is
+   no per-draw unpatch/repatch. Program pass_count is word12/+0x30, not word7
+   (a parameter-use mask). Tests exercise the actual native ARM layout.
+
+2. Native depth-of-field removal (same unit)
+   A fully fingerprinted startup replacement of RenderConfiguration::TestFeature
+   returns false for feature3 and reproduces original bit lookup for other values,
+   including null configuration and UINT32_MAX sentinel. The original ELF global
+   slot is +0x106b758 (Ghidra labels were rebased); no scene property is overwritten.
+
+   Actual native DrawColorMain in the tested active-DOF case builds pass IDs
+   [40,41,42,43,46,47,0]; the replacement builds [0]. Six preparation/blur passes
+   disappear while its final color pass remains. This is conditional on a scene
+   using DOF, not six eliminated passes on every frame. Tone mapping, gamma/color,
+   FXAA and other native feature results remain. Camera blur is deliberately lost.
+
+3. Bounded authored PVRTC mip support (source/utils/texture_mips.c)
+   The previous adapter dropped compressed levels above zero. Eligible private,
+   non-FBO/non-overridden/non-paletted 2D POT textures (128..2048 on both axes) can
+   now retain authored PVRTC-v1 RGB/RGBA 2bpp/4bpp pyramids, including rectangles
+   and explicitly planned shorter chains. No generated or converted mip data is
+   introduced. PVRTC minimum block dimensions are respected at every level.
+
+   Upload is consecutive and permitted only before the native driver ever stamps
+   last_frame for a draw. A complete replacement allocation and private descriptor
+   are prepared before publication; any allocation/setter failure retains valid
+   prior data. Old never-submitted storage is then freed. No native realloc, GPU
+   wait, forced collector, retry/sleep or in-flight allocation modification occurs.
+   Late uploads, unsupported formats and partial chains retain a valid fallback.
+   Complete chains use one bilinear mip sample, without trilinear double fetch;
+   explicit nearest filtering stays nearest. Mip transitions can look different.
+
+   Extra live mip storage is capped at 16 MiB. Each chosen mapped heap must retain
+   48 MiB free after optional allocation. Metadata adds 320 KiB BSS. Delete/name
+   reuse and successful uncompressed redefinition invalidate accounting. Pinned
+   56-byte native texture layout is statically checked. Actual firmware sampling,
+   cache savings and the percentage of assets uploaded before first draw remain
+   unverified. Optional mip storage can consume memory despite the bounds.
+
+4. Identity blend elimination (source/utils/glutil.c and source/dynlib.c)
+   ADD with source ONE/destination ZERO for BOTH RGB and alpha is a passthrough.
+   Its packed native GXM descriptor becomes opaque (functions NONE), retaining
+   color mask and other fields. GLES enabled state, requested factors/equations
+   and queries remain native. State changes re-evaluate the descriptor; core/OES
+   aliases share the wrappers. Native blend-key shader-patcher ownership remains.
+   Real alpha blending, subtract equations, alpha discard and transparent draw
+   order are unchanged. Actual identity-blend frequency and GPU benefit are unknown.
+
+Diagnostics and verification
+----------------------------
+Production and diagnostic builds are warning-free. All 29 local suite runs pass
+(seven host, eleven linked ARM suites per configuration). Reports are tied to the
+final ELFs. New linked ARM coverage includes native GLES state/query preservation,
+twelve authored mip chains across all four formats, byte copies, ownership and
+budget/reserve/failure paths, native material normalization/selection/fallback,
+and native DOF pass construction plus 1280 other feature-query cases.
+
+All 64 C units in BOTH configurations were analyzed (128 total); the C++ adapter
+was compiled by the actual builds. Both new units are clean. The same five reviewed
+ownership/path-merge warnings from r247 remain, with no new suppression. Retirement
+buffers, save faults, audio teardown, texture emulation, quality contracts and
+data-builder regressions also pass. GXM setters/allocators, synchronization and
+lookup endpoints in ARM tests are modeled; they cannot establish firmware safety,
+thread timing, visuals or FPS. The test's warm material selection count (261 ARM
+instructions) is not a device timing or percentage of a frame.
+
+Diagnostic-only session rows: AUTHORED_MIPS_SESSION, MATERIAL_BUDGET_SESSION,
+OPAQUE_BLEND_SESSION and POST_BUDGET_SESSION. Production has no frame reporter or
+material-selection/blend observation counters. Cold mip admission accounting remains.
+Build stamp: 2026-10-10-r248-FRAGMENT-OVERDRAW-1.5. Package APP_VER stays01.50.
+
+Pinned preservation:
+libGameEngine.so SHA256
+49FB717EB6336A532B511EAF1D93477C751E2CEFA5C1E42F14A1B41A0441FF3D
+SDK libvitaGL.a SHA256
+EA9110D0941EB961E09DA90F4BE034F0AAFEAAE83D8ACE03B69A889FE0F5C913
+Resolution/config/boot settings and Java resolution code match the r247 snapshot.
+VPK non-executable payload matches the frozen r236 baseline. All r247 CPU, loader
+and safety changes remain; its separate data candidate is not silently activated.
+
+Remaining performance and stability work
+----------------------------------------
+No measured total GPU reduction, perfect30 FPS, scene headroom or crash resolution
+is claimed. Real bottleneck attribution requires actual GPU/scene timing at960x544.
+Validate material coverage and visual lighting, DOF removal, mip descriptors/LOD,
+texture lifetime/late uploads, blend state transitions, shader cold compilation,
+attachments/morph/VFX, heap headroom and current crash cores on hardware when
+authorized. Original transparency/discard and expensive remaining post passes can
+still dominate. CPU animation/crowds, streaming, driver compilation and synchronization
+can still cause drops independently of fragment load. Existing historical render
+region measurements include CPU and waits; they are not hardware GPU busy timers.
+
+Speculative discard removal, transparent reorder, blind shader precision changes,
+tone/gamma removal and opaque prepasses are not justified by current contracts.
+The implementation covers the supported opportunities established here; it does
+not claim every conceivable optimization has been implemented or proven safe.
+
+Artifacts and evidence
+----------------------
+Frozen production/diagnostic VPKs, ELFs, source ZIP and checksums:
+_AI_OUTPUTS/Codex/vpk/r248/
+Detailed decompilation, fragment inventory, native descriptors, tests and analysis:
+_AI_OUTPUTS/Codex/reviews/r248-fragment-overdraw/
+Current source/navigation: docs/PROJECT_LAYOUT.txt and root AI_START_HERE.md.

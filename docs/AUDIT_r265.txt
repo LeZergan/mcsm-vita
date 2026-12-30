@@ -1,0 +1,134 @@
+MCSM 1.50 / r265 runtime systems candidate
+2026-10-18
+========================================
+
+Scope
+-----
+Continue from frozen r264 using PC work only. Game720x408/30, native960x544
+loader text, Settings theme, pre-game-only Settings, described Mods and prior
+DLC/account-splash/renderer/recovery fixes remain. Purple menu visuals are
+intentional. No physical Vita connection, observation, transfer, install or run.
+No new emulator run. Original engine/assets/player saves/SDK/plugins unchanged.
+The finished r264 package/source remain immutable and available for recovery.
+
+Scene continuation job allocation
+--------------------------------
+The existing64-slot pool covered AsyncExecute, but another native factory,
+AsyncExecuteAfterSuccess, still called native new(88). Its two direct native
+callers are in scene-adjacent/shadow-grid work following JobContext::Submit.
+Complete current installer/helpers plus fingerprinted native code demonstrate
+unused reserved slots while those continuation jobs use heap allocation.
+The constructor, vtable and final deleting destructor are shared with pooled
+jobs. Native last-reference/dependency release reaches that same destructor.
+
+r265 redirects only AfterSuccess's already-validated allocation call to the
+existing allocator. There is no additional pool reservation or new allocation
+class. Both factories share the same64 slots, bounded contention and native
+heap fallback. The exact112-byte factory signature, symbol size/address,
+constructor/destructor and existing factory signatures are checked. Every
+veneer is reserved before any original callsite is changed; mismatch or
+reservation failure leaves original factory instructions untouched.
+
+Only the allocation call word changes within AfterSuccess. Constructor, queues,
+priorities, dependency references, continuation/completion counters and caller
+behavior stay native. Its original full-pool plus heap-failure behavior remains:
+no new empty-handle guard is invented, because callers increment completion
+counters before scheduling. Blindly discarding that continuation could strand
+a scene. Other native dependency-vector allocations and whole-scene allocation
+failure recovery remain unproved. AsyncExecuteAfter (without Success) has no
+demonstrated caller and its allocator remains unchanged.
+
+132 current host cases and132 focused sanitizer replays pass. Final ARM tests
+on each exact configuration cover64 alternating native constructions,65th heap
+fallback, reuse, original fields/vtable/enqueue arguments, native dependency
+vector release before pool publication, actual single-dependency refcount3->2,
+26 patch-preflight cases and four old/current allocation-failure contracts.
+These show removed heap calls for eligible pooled jobs and retained behavior;
+they do not measure gameplay allocation frequency, scene latency or Vita FPS.
+The shared ARM fixture now supplies real native .dynsym symbol sizes. Its old
+missing size endpoint correctly made the strengthened installer decline the
+patch; isolated zero-size/actual112-byte metadata cases confirm that cause.
+The production signature check remains intact, and the new test no longer
+substitutes an unconditional112 result for actual library metadata.
+
+Runtime files and retry recovery
+-------------------------------
+Actual complete runtime-pack C and miniz use tiny synthetic text payloads.
+Frozen r264 accepts a failed stream close after pack verification or a loose
+input copy. Cleanup can remove a matching loose copy despite a close error;
+a short/read/seek error can instead leave a copy but clear its retry marker,
+preventing later cleanup. A verified matching packed copy still existed in
+the deletion case; no only-copy loss was reproduced.
+
+r265 rejects read_pack on stream error/failed close and rejects build publication
+on failed input close. Cleanup distinguishes successfully read different bytes
+(an intentional loose override) from read/seek/close failure. An I/O failure keeps
+the loose file and retry marker; a healthy later attempt completes cleanup.
+Once the packed generation is verified, cleanup remains nonfatal to gameplay.
+
+Source-copy CRC, closed staged-output CRC, current pack/generation verification
+immediately before cleanup, and per-loose-file CRC identity all remain. Tests
+demonstrate these protect different invariants: a changed payload with unchanged
+header/size passes header-only validation but full CRC rejects; a different valid
+generation cannot delete the mounted generation's originals. No validation pass
+is skipped for speed. Healthy4589-byte output and11reads/6closes/6opens/10seeks
+remain identical to r264.30 current/frozen host cases and30 ASan/UBSan replays
+pass. Linux overwrite vs Windows nonoverwrite rename leaves a different .old
+sidecar in three old/new observations; this platform difference is explicitly
+recorded, while result, CRC, source, marker and recovery assertions match.
+
+Recorded runtime evidence, without new runs
+------------------------------------------
+The exact isolated r262 diagnostic180.25s run has32 complete timing packets
+through160038ms and a partial165040ms packet. Its later loading window includes
+a2.055313s simulation maximum and three cold program-cache misses. The measured
+program_link scope includes cache work, link, diagnostic source dumps, binary
+extraction/persistence and metadata refresh; its0.990930s total is not established
+as compiler-only work. Vulkan waits mostly in intentional pacing, while brief
+OpenGL observation waits mostly in emulator display submission. These backend
+differences do not justify changing native frame pacing or reducing fidelity.
+
+Metadata-only replay verifies the three exact ordered patched-source keys at
+shader_opt2. All policy variants for those bytes are absent from the valid383-
+record starter cache. The copied cache retains its entire726616-byte prefix
+and adds only those three checksum-valid records, reaching386records/730208bytes.
+Current/installed/frozen starters match. No cache key/version/policy mismatch or
+repeated-miss defect is demonstrated. Later-process metadata confirms host-file
+records remained; same-key later cache hits are unknown. The emulator logs its
+sync-by-fd implementation as missing, so acknowledged sync telemetry does not
+prove native durability. Profile JSON/CSV/parsers capture spans and file hashes.
+
+Build and acceptance
+--------------------
+All93 host/final-ARM suites pass. Both64-unit analyzers retain the exact prior
+2/3 warning multisets; canonical builds have zero compiler warnings/errors.
+Final production/diagnostic VPK/SELF/ELF identities are recorded in release-gate.json
+and package-validation.json. New native job and
+runtime-file checks run on current source/binaries; unchanged UI/chapter/verifier/
+logger/controls/prefs/save sanitizer evidence is explicitly inherited only after
+pinned r264 source and external report/fixture hash checks. This is prior evidence,
+not a new run. Build capture binds247 inputs; package rechecks current source,
+headers/resources, reports, test support files and binaries before freezing.
+After the full suite, splitting two C statements onto separate lines removed
+an analyzer indentation warning. Both rebuilt ELFs remained byte-identical;
+the30 runtime-file cases and30 sanitizer cases were refreshed. The aggregate's
+post_suite_revalidation field records that other92 results were retained against
+identical binaries/unchanged source fixtures, not claimed as another full run.
+
+General34-variant sanitizer checks, both64-unit C analyzers, fresh1000 modeled
+resource cycles per final ELF,614 ARM buffer ranges/12 retirement rotations and
+builder smoke tests accompany the current suite. Unchanged1000host atomic-save
+cycles and source-only save/audio fault results retain explicit r264 provenance.
+Component evidence does not establish actual GPU fences, physical durability,
+native scheduler behavior or proprietary engine serialization/endurance.
+
+No game libraries/assets are bundled; package CRC/SFO/SELF/payload/source and
+checksums are verified. Only four product sources differ from r264: the two
+implemented C paths and two revision stamps. Full20 end-to-end feature groups
+remain PENDING; release BLOCKED. Native chapter/choices/save/audio/visual/input
+acceptance, whole-scene OOM recovery, the original earlier corruption writer,
+physical GPU/card/suspend behavior, sustained FPS and long gameplay are unproved.
+There is no locked30FPS, all-loads-faster, crash-free or official-release claim.
+
+Evidence _AI_OUTPUTS/Codex/reviews/r265-runtime-systems.
+Frozen artifacts _AI_OUTPUTS/Codex/vpk/r265; local shared latest after verification.

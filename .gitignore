@@ -25,6 +25,8 @@ eboot.bin.out
 # --- COPYRIGHTED GAME CONTENT — NEVER COMMIT ------------------------------
 #     (Telltale / Mojang. Requires the user's own game copy.)
 prepared_data/
+# Built-in mods hold edits of the retail art; packaged into the VPK only.
+bundled-mods/
 apk/
 apk_assets/
 *.apk
@@ -42,6 +44,7 @@ libSDL2.so
 # must never be pushed. Same for TROPHY.TRP, whose icons are game art.
 extras/livearea_placeholder_bak/
 extras/livearea_v1.10_bak/
+extras/livearea_r319_bak/
 extras/trophy/
 # proprietary PowerVR driver (Imagination Technologies — "Strictly Confidential",
 # NOT redistributable). The shipping build is vitaGL; these are never used or published.

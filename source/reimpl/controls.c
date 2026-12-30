@@ -7,15 +7,30 @@
 
 #include "reimpl/controls.h"
 #include "utils/logger.h"
+#include "utils/dialog.h"
+#include "utils/boot_settings.h"
 
 #include <math.h>
+#include <string.h>
 #include <pthread.h>
 #include <psp2/ctrl.h>
 #include <psp2/motion.h>
 #include <psp2/touch.h>
+#include "utils/input_bindings.h"
+#include "utils/config.h"
 #include <psp2/kernel/clib.h>
 
 static pthread_mutex_t g_controls_mutex = PTHREAD_MUTEX_INITIALIZER;
+static int g_dialog_owns_input; /* one snapshot per poll, under the input lock */
+static uint32_t dialog_held;
+static int boot_touch_wait;
+void controls_latch_boot_touch(void) {boot_touch_wait=1;}
+
+void controls_latch_boot_buttons(uint32_t buttons) {
+    /* Synchronous launcher only, before any controls worker. Reuse the same
+     * per-button release gate; scene changes and controls_init never re-arm it. */
+    dialog_held |= buttons;
+}
 
 typedef struct AnalogRuntimeState {
     int active;
@@ -29,6 +44,7 @@ typedef struct AnalogRuntimeState {
 #define ANALOG_ACTIVE_EPSILON 0.050f
 
 static AnalogRuntimeState g_analog_state[2];
+static int rear_mid_x = 960, rear_mid_y = 544;
 
 static float clamp_float(float value, float min_value, float max_value) {
     if (value < min_value) {
@@ -82,6 +98,15 @@ void controls_init() {
      * The front panel is gameplay input, so it cannot be reused for this. */
     sceTouchSetSamplingState(SCE_TOUCH_PORT_BACK, 1);
 
+    SceTouchPanelInfo rear;
+    if (sceTouchGetPanelInfo(SCE_TOUCH_PORT_BACK, &rear) >= 0 &&
+        rear.maxAaX > rear.minAaX && rear.maxAaY > rear.minAaY) {
+        rear_mid_x = (rear.minAaX + rear.maxAaX) / 2;
+        rear_mid_y = (rear.minAaY + rear.maxAaY) / 2;
+    }
+    l_info("INPUT: physical=L1/R1 rear=top L2/R2,bottom L3/R3 split=%d,%d",
+           rear_mid_x, rear_mid_y);
+
     // Enable accelerometer
     sceMotionStartSampling();
 }
@@ -94,6 +119,7 @@ void poll_stick(ControlsStickId which, float raw_x, float raw_y, float * reading
 
 void controls_poll() {
     pthread_mutex_lock(&g_controls_mutex);
+    g_dialog_owns_input = mcsm_ime_blocks_input() || mcsm_settings_blocks_input();
     /* Same reasoning as the sampling-mode re-assert in poll_pad(): touch sampling is
      * process-global state that controls_init() enabled exactly once, and a common
      * dialog / PS-button overlay / resume can hand it back disabled. This game is
@@ -101,83 +127,90 @@ void controls_poll() {
      * enabling an already-enabled port is a no-op, and a dialog reading touch for
      * itself is unaffected by us keeping OUR sampling on. Two syscalls per poll. */
     sceTouchSetSamplingState(SCE_TOUCH_PORT_FRONT, 1);
-    sceTouchSetSamplingState(SCE_TOUCH_PORT_BACK, 1);
+    /* Nothing reads the rear port while rear touch is off, so do not re-enable
+     * its sampling either -- one fewer syscall per poll, and the pad stops
+     * waking for a hand that is only holding the console. */
+    if (mcsm_bindings_back_touch()) sceTouchSetSamplingState(SCE_TOUCH_PORT_BACK, 1);
     poll_touch();
     poll_touch_back();
     poll_pad();
     pthread_mutex_unlock(&g_controls_mutex);
 }
 
-/* ---- REAR TOUCHPAD -> L3 / R3 ------------------------------------------------
- * The Vita's analog sticks do not click, so the two stick-click buttons have no
- * hardware to come from. The rear panel is otherwise completely unused here (the
- * front panel is the game's pointer), which makes it the natural home for them --
- * and it is what Vita ports conventionally do, so it is what players expect.
+/* Four rear buttons. Aggregate all contacts before reporting: lifting one of two
+ * fingers in a zone must not release its button. Held contacts stay held, so a
+ * 30 Hz game can observe them rather than missing a one-poll pulse.
  *
- * Left half of the pad = L3, right half = R3. Held state is edge-detected per
- * half, so a press emits exactly one DOWN and one UP no matter how the finger
- * slides or how many fingers land. Fingers resting on the back therefore cost a
- * single stuck DOWN at worst, never a repeat storm.
- *
- * Deliberately crude: these actions are not precision inputs in this game, so the
- * whole pad is live rather than a small target the player has to find blind. */
-typedef struct {
-    int contact_prev;   /* was this half being touched on the previous poll? */
-    int pulse_active;   /* a DOWN was emitted and still owes its UP          */
-} BackClickState;
+ * ACTIONS ARE LEVELS, NOT EDGES. Two controls may share an action, so the rear
+ * quadrants only report which actions they hold; poll_pad adds the buttons and
+ * shoulders and sends one press when the first goes down and one release when the
+ * last comes up. Runs before poll_pad inside one controls_poll, under
+ * g_controls_mutex. */
+static unsigned g_rear_actions;
 
-static BackClickState g_back_l3;
-static BackClickState g_back_r3;
-
-/* Emit a one-poll DOWN/UP PULSE on the rising edge of contact, then stay quiet
- * until the finger lifts and touches again.
- *
- * Deliberately not a held button: players rest their fingers on the back of a
- * Vita constantly, and mapping "contact" straight to "button held" would leave
- * L3/R3 stuck down for whole scenes. A pulse means a resting hand costs one
- * click when it lands and nothing afterwards, which is the failure mode we want.
- * These are momentary actions in this game, so nothing needs the held state. */
-static void back_click_update(BackClickState *s, int contact, int32_t keycode) {
-    if (contact && !s->contact_prev) {
-        controls_handler_key(keycode, CONTROLS_ACTION_DOWN);
-        s->pulse_active = 1;
-    } else if (s->pulse_active) {
-        controls_handler_key(keycode, CONTROLS_ACTION_UP);
-        s->pulse_active = 0;
+void poll_touch_back(void) {
+    static unsigned missed;
+    static int wait_for_release;
+    /* Zone order is UL, UR, LL, LR -- the same order as the rear sources in
+     * input_bindings.h, so the quadrant index IS the binding index. */
+    static const unsigned zone_source[4] = {
+        MCSM_SRC_BACK_UL, MCSM_SRC_BACK_UR, MCSM_SRC_BACK_LL, MCSM_SRC_BACK_LR };
+    SceTouchData back = {0};
+    /* OFF still reports no contacts, so anything held at the moment it was turned
+     * off is released instead of staying down forever. */
+    const int rear_on = mcsm_bindings_back_touch();
+    const int sample_valid = rear_on && sceTouchPeek(SCE_TOUCH_PORT_BACK, &back, 1) > 0;
+    if (!rear_on) { missed = 0; back.reportNum = 0; goto emit; }
+    if (!sample_valid) {
+        if (++missed < 15u && !g_dialog_owns_input) return;
+        memset(&back, 0, sizeof(back));
+        missed = 15u;
+    } else missed = 0;
+    if (g_dialog_owns_input) wait_for_release = 1;
+    if (wait_for_release) {
+        if (sample_valid && !g_dialog_owns_input && !back.reportNum) wait_for_release = 0;
+        back.reportNum = 0;
     }
-    s->contact_prev = contact;
-}
-
-void poll_touch_back() {
-    SceTouchData back;
-    if (sceTouchPeek(SCE_TOUCH_PORT_BACK, &back, 1) < 0) {
-        return;
+emit:;
+    unsigned actions = 0;
+    for (unsigned i = 0; i < back.reportNum && i < SCE_TOUCH_MAX_REPORT; ++i) {
+        unsigned zone = (back.report[i].x >= rear_mid_x ? 1u : 0u) |
+                        (back.report[i].y >= rear_mid_y ? 2u : 0u);
+        actions |= 1u << mcsm_binding_action(zone_source[zone]);
     }
-
-    /* Rear panel reports in the same 1920-wide space as the front. */
-    int contact_l = 0, contact_r = 0;
-    for (int i = 0; i < back.reportNum; i++) {
-        if (back.report[i].x < 960) contact_l = 1;
-        else                        contact_r = 1;
-    }
-
-    back_click_update(&g_back_l3, contact_l, AKEYCODE_BUTTON_THUMBL);
-    back_click_update(&g_back_r3, contact_r, AKEYCODE_BUTTON_THUMBR);
+    g_rear_actions = actions;
 }
 
 SceTouchData touch;
 SceTouchData touch_old;
 
 void poll_touch() {
+    static int wait_for_release;
     /* A failed peek leaves `touch` holding the PREVIOUS poll's contents, which
      * this function would then diff against touch_old as if it were fresh --
      * re-reporting stale fingers, or (worse) never producing the UP that frees a
      * slot in the engine-facing table. Bail instead: skipping a poll is harmless,
      * inventing input is not. */
-    if (sceTouchPeek(SCE_TOUCH_PORT_FRONT, &touch, 1) < 0) {
-        return;
-    }
+    static unsigned missed_samples;
+    const int sample_valid = sceTouchPeek(SCE_TOUCH_PORT_FRONT, &touch, 1) > 0;
+    if (!sample_valid) {
+        if (++missed_samples < 15u && !g_dialog_owns_input) return;
+        /* Release stale contacts after sustained loss; never replay old data. */
+        memset(&touch, 0, sizeof(touch));
+        missed_samples = 15u;
+    } else missed_samples = 0;
 
+    if (touch.reportNum > SCE_TOUCH_MAX_REPORT) touch.reportNum = SCE_TOUCH_MAX_REPORT;
+
+    /* Release any game contact once when the keyboard takes ownership, then
+     * ignore its touches until all fingers have left the screen. */
+    if (g_dialog_owns_input || boot_touch_wait) wait_for_release = 1;
+    if (wait_for_release) {
+        if (sample_valid && !g_dialog_owns_input && !touch.reportNum) {
+            wait_for_release = 0;boot_touch_wait=0;
+        }
+        touch.reportNum = 0;
+    }
     for (int i = 0; i < touch.reportNum; i++) {
         float x = (float) touch.report[i].x * 960.f / 1920.0f;
         float y = (float) touch.report[i].y * 544.f / 1088.0f;
@@ -226,39 +259,22 @@ void poll_touch() {
     sceClibMemcpy(&touch_old, &touch, sizeof(touch));
 }
 
-static ButtonMapping mapping[] = {
-        { SCE_CTRL_UP,        AKEYCODE_DPAD_UP },
-        { SCE_CTRL_DOWN,      AKEYCODE_DPAD_DOWN },
-        { SCE_CTRL_LEFT,      AKEYCODE_DPAD_LEFT },
-        { SCE_CTRL_RIGHT,     AKEYCODE_DPAD_RIGHT },
-        { SCE_CTRL_CROSS,     AKEYCODE_BUTTON_A },
-        { SCE_CTRL_CIRCLE,    AKEYCODE_BUTTON_B },
-        { SCE_CTRL_SQUARE,    AKEYCODE_BUTTON_X },
-        { SCE_CTRL_TRIANGLE,  AKEYCODE_BUTTON_Y },
-        /* ★ 2026-08-06 — ACCEPT BOTH SHOULDER ENCODINGS.
-         *
-         * psp2/ctrl.h defines TWO distinct bits per shoulder:
-         *     SCE_CTRL_LTRIGGER = SCE_CTRL_L2 = 0x0100   SCE_CTRL_L1 = 0x0400
-         *     SCE_CTRL_RTRIGGER = SCE_CTRL_R2 = 0x0200   SCE_CTRL_R1 = 0x0800
-         * Which one a press sets depends on the pad and the sampling mode: the
-         * handheld's own shoulders report as the TRIGGER bits, while an external
-         * DualShock (PS TV) and some extended-mode paths report L1/R1. This table
-         * only listed L1/R1, so on any path that reports the trigger bit the
-         * shoulder produced no event at all -- "L is kinda fucked" while the other
-         * side happens to work.
-         *
-         * Listing both bits per side means the press is seen either way. A pad that
-         * sets BOTH at once would deliver two edges, which is exactly what the
-         * per-side latch in controls_handler_key() collapses. */
-        { SCE_CTRL_LTRIGGER,  AKEYCODE_BUTTON_L1 },
-        { SCE_CTRL_RTRIGGER,  AKEYCODE_BUTTON_R1 },
-        { SCE_CTRL_L1,        AKEYCODE_BUTTON_L1 },
-        { SCE_CTRL_R1,        AKEYCODE_BUTTON_R1 },
-        { SCE_CTRL_START,     AKEYCODE_BUTTON_START },
-        { SCE_CTRL_SELECT,    AKEYCODE_BUTTON_SELECT },
+/* Physical source -> the pad bits that mean "this control is down". The shoulders
+ * are not here: game.txt and the SELECT chord can route them differently. */
+static const struct { unsigned source, mask; } pad_sources[] = {
+        { MCSM_SRC_DPAD_UP,    SCE_CTRL_UP },
+        { MCSM_SRC_DPAD_DOWN,  SCE_CTRL_DOWN },
+        { MCSM_SRC_DPAD_LEFT,  SCE_CTRL_LEFT },
+        { MCSM_SRC_DPAD_RIGHT, SCE_CTRL_RIGHT },
+        { MCSM_SRC_CROSS,      SCE_CTRL_CROSS },
+        { MCSM_SRC_CIRCLE,     SCE_CTRL_CIRCLE },
+        { MCSM_SRC_SQUARE,     SCE_CTRL_SQUARE },
+        { MCSM_SRC_TRIANGLE,   SCE_CTRL_TRIANGLE },
+        { MCSM_SRC_START,      SCE_CTRL_START },
+        { MCSM_SRC_SELECT,     SCE_CTRL_SELECT },
 };
 
-uint32_t old_buttons = 0, current_buttons = 0, pressed_buttons = 0, released_buttons = 0;
+uint32_t old_buttons = 0, current_buttons = 0;
 
 float analog_lx[3] = { 0 };
 float analog_ly[3] = { 0 };
@@ -266,7 +282,7 @@ float analog_rx[3] = { 0 };
 float analog_ry[3] = { 0 };
 
 void poll_pad() {
-    SceCtrlData pad;
+    SceCtrlData pad = {0};
 
     /* ★ RE-ASSERT THE ANALOG SAMPLING MODE EVERY POLL. This is the fix for "the
      * sticks work, then stop working".
@@ -320,36 +336,109 @@ void poll_pad() {
      * poll_touch() twenty lines below already got this right, and its comment states
      * the rule this path was missing: skipping a poll is harmless, inventing input is
      * not. Same rule, same fix. */
-    if (sceCtrlPeekBufferPositiveExt2(0, &pad, 1) < 0) {
-        return;
+    static unsigned missed_samples;
+    int samples = sceCtrlPeekBufferPositiveExt2(0, &pad, 1);
+    if (samples <= 0) {
+        /* The basic API remains usable when the extended path is unavailable. */
+        sceCtrlSetSamplingMode(SCE_CTRL_MODE_ANALOG_WIDE);
+        samples = sceCtrlPeekBufferPositive(0, &pad, 1);
+    }
+    if (samples <= 0) {
+        if (++missed_samples < 15u && !g_dialog_owns_input) return;
+        memset(&pad, 0, sizeof(pad));
+        pad.lx = pad.ly = pad.rx = pad.ry = 128;
+        missed_samples = 15u;
+    } else missed_samples = 0;
+    const int sample_valid = samples > 0;
+
+    if(mcsm_settings_blocks_input())g_dialog_owns_input=1;
+
+    /* The keyboard's Done/Cancel press must never become a fresh menu press
+     * on dismissal. Latch physical holds until their release, including sticks. */
+    static int wait_stick[2];
+    if (g_dialog_owns_input) {
+        /* A failed dialog read cannot tell which physical button dismisses it.
+         * Latch unknown holds until a valid sample proves each one released. */
+        dialog_held |= sample_valid ? pad.buttons | current_buttons : UINT32_MAX;
+        wait_stick[0] = wait_stick[1] = 1;
+    }
+    /* Synthetic neutral releases stale game state, but cannot prove that the
+     * physical Done/Cancel button or stick has actually been released. */
+    if (sample_valid) dialog_held &= pad.buttons;
+    pad.buttons = g_dialog_owns_input ? 0 : pad.buttons & ~dialog_held;
+    for (unsigned stick = 0; stick < 2; ++stick) {
+        unsigned char *x = stick ? &pad.rx : &pad.lx;
+        unsigned char *y = stick ? &pad.ry : &pad.ly;
+        if (wait_stick[stick]) {
+            int dx = (int)*x - 128, dy = (int)*y - 128;
+            if (sample_valid && !g_dialog_owns_input && dx*dx + dy*dy < 24*24) wait_stick[stick] = 0;
+            *x = *y = 128;
+        }
     }
 
     // Gamepad buttons
     old_buttons = current_buttons;
     current_buttons = pad.buttons;
-    pressed_buttons = current_buttons & ~old_buttons;
-    released_buttons = ~current_buttons & old_buttons;
-
-    /* Reconcile the shoulder latch in main.c against the REAL button levels every
-     * poll. Either encoding counts as pressed (see the mapping table). Without
-     * this a single missed edge -- failed peek, suspend, background gate -- leaves
-     * one side latched and silently eats every later press of that shoulder. */
-    controls_shoulder_level_sync(
+    const int shoulder_down[2] = {
         (current_buttons & (SCE_CTRL_LTRIGGER | SCE_CTRL_L1)) != 0,
-        (current_buttons & (SCE_CTRL_RTRIGGER | SCE_CTRL_R1)) != 0);
-
-    for (int i = 0; i < sizeof(mapping) / sizeof(ButtonMapping); i++) {
-        if (pressed_buttons & mapping[i].sce_button) {
-            controls_handler_key(mapping[i].android_button, CONTROLS_ACTION_DOWN);
-        }
-        if (released_buttons & mapping[i].sce_button) {
-            controls_handler_key(mapping[i].android_button, CONTROLS_ACTION_UP);
+        (current_buttons & (SCE_CTRL_RTRIGGER | SCE_CTRL_R1)) != 0 };
+    /* Keep a single route per poll. A chord is consumed until release. Never
+     * switch while the other shoulder is held, which would strand its key. */
+    static int temporary_mode, consumed_side = -1;
+    const unsigned masks[2]={SCE_CTRL_LTRIGGER | SCE_CTRL_L1, SCE_CTRL_RTRIGGER | SCE_CTRL_R1};
+    if (consumed_side >= 0 && !shoulder_down[consumed_side]) consumed_side=-1;
+    if ((current_buttons & SCE_CTRL_SELECT) && consumed_side < 0 &&
+        !(old_buttons & (masks[0] | masks[1])) && shoulder_down[0] != shoulder_down[1]) {
+        consumed_side=shoulder_down[1];
+        const int chosen=consumed_side ? MCSM_SHOULDERS_TRIGGERS : MCSM_SHOULDERS_BUMPERS;
+        temporary_mode=temporary_mode==chosen ? 0 : chosen;
+    }
+    const int mode=temporary_mode ? temporary_mode : mcsm_game()->shoulders;
+    unsigned want = g_rear_actions;
+    for (unsigned side=0;side<2;side++) {
+        if(!shoulder_down[side] || consumed_side==(int)side)continue;
+        if(mode==MCSM_SHOULDERS_BINDINGS) {
+            want |= 1u << mcsm_binding_action(side ? MCSM_SRC_R : MCSM_SRC_L);
+        } else {
+            if(mode!=MCSM_SHOULDERS_TRIGGERS)want |= 1u << (side ? MCSM_ACT_R1 : MCSM_ACT_L1);
+            if(mode!=MCSM_SHOULDERS_BUMPERS)want |= 1u << (side ? MCSM_ACT_R2 : MCSM_ACT_L2);
         }
     }
+    for (unsigned i = 0; i < sizeof(pad_sources) / sizeof(pad_sources[0]); i++)
+        if (current_buttons & pad_sources[i].mask)
+            want |= 1u << mcsm_binding_action(pad_sources[i].source);
+
+    /* L1/R1 keep their own latch in main.c, which compares levels and recovers an
+     * edge missed across a suspend. L2/R2 reach the engine as SDL trigger axes and
+     * need their released baseline repeated, because SDL can reopen the virtual
+     * joystick after an earlier edge was sent. */
+    #define HOLDS(action) ((want >> (action)) & 1u)
+    controls_shoulder_level_sync(HOLDS(MCSM_ACT_L1), HOLDS(MCSM_ACT_R1),
+                                 AKEYCODE_BUTTON_L1, AKEYCODE_BUTTON_R1);
+    controls_trigger_level_sync(HOLDS(MCSM_ACT_L2), HOLDS(MCSM_ACT_R2));
+    #undef HOLDS
+
+    /* Everything else is one press and one release per action. Releases go first, so
+     * moving between two controls that do opposite things never overlaps them. */
+    static unsigned sent;
+    for (unsigned action = 1; action < MCSM_ACT_COUNT; action++)
+        if ((sent & ~want) >> action & 1u) {
+            const int key = mcsm_action_keycode(action);
+            if (key >= 0) controls_handler_key(key, CONTROLS_ACTION_UP);
+        }
+    for (unsigned action = 1; action < MCSM_ACT_COUNT; action++)
+        if ((want & ~sent) >> action & 1u) {
+            const int key = mcsm_action_keycode(action);
+            if (key >= 0) controls_handler_key(key, CONTROLS_ACTION_DOWN);
+        }
+    sent = want;
 
     // Analog sticks
-    poll_stick(CONTROLS_STICK_LEFT, (float)pad.lx, (float)pad.ly, analog_lx, analog_ly, LEFT_ANALOG_DEADZONE);
-    poll_stick(CONTROLS_STICK_RIGHT, (float)pad.rx, (float)pad.ry, analog_rx, analog_ry, RIGHT_ANALOG_DEADZONE);
+    const int swap = mcsm_bindings_swap_sticks();
+    poll_stick(CONTROLS_STICK_LEFT, (float)(swap ? pad.rx : pad.lx), (float)(swap ? pad.ry : pad.ly),
+               analog_lx, analog_ly, LEFT_ANALOG_DEADZONE);
+    poll_stick(CONTROLS_STICK_RIGHT, (float)(swap ? pad.lx : pad.rx), (float)(swap ? pad.ly : pad.ry),
+               analog_rx, analog_ry, RIGHT_ANALOG_DEADZONE);
 }
 
 void poll_stick(ControlsStickId which, float raw_x, float raw_y, float * readings_x, float * readings_y, float deadzone) {

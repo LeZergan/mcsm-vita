@@ -1,0 +1,37 @@
+r327 (2026-12-22) - less repeated work each frame and at scene changes
+PC only. NOT measured on a Vita. Chosen from the r317-r318 recordings.
+
+CHANGED (all in crowd_perf.c, each with its own bit for tune/skip_1_<bits> and cmpa/cmpb)
+- active=268435456: a chore sets only the values that are between two keys. The others
+  sit on one key and cannot change while the time stays inside the known range. Up to 16
+  moving plain values; anything else takes the whole walk as before. chore_set_time is
+  3-5% of the game thread, and about half of its values sit on one key.
+- trail=536870912: playback controllers and movers are linked lists walked every frame.
+  Last frame's order says what comes next, so it is fetched ahead. Addresses are only
+  fetched, never read through.
+- gconce=1073741824: Scene::UpdateScenes and SaveLoadManager::Update run a full script
+  collection, then Scene::Shutdown runs another at once. The second is left out if it is
+  in the same frame and directly behind the first. 27-36 ms of each ~250 ms scene-change
+  hitch in the storm recording (r317e).
+
+CHECKED AND NOT DONE
+- Lua heap 10 MB (tune/luaheap_10): stays off. The heap does sit at 80% in heavy episodes,
+  but the pressure steps are only 0-0.5% of the game thread and 0.1-0.3% of hitch time.
+- Remaining locks: spread out, 0.1-0.4% each.
+- Steady frames are flat now: no single engine function above about 3%.
+
+TESTS
+- arm_frame_walk_revision.py (new): 2200 random chore steps through the engine's own code
+  and the replacement, memory of every controller identical; both list walks; collections.
+- Instructions against the walk shipped in r326: 4 fixed + 4 moving 1492 -> 715,
+  8 + 2: 1555 -> 417, 8 moving: 1875 -> 1303. Counts, not milliseconds.
+
+TO MEASURE ON THE VITA
+- Cutscene or crowd: cmpa/cmpb with and without 268435456, then 536870912.
+- Storm: scene-change hitches with and without 1073741824. Watch memory after many
+  scene changes, and faces and fades in cutscenes.
+
+RESULT
+- 148/148 on both builds, 0 warnings, package check passes.
+- releases/local-2.0/MCSM-2.0.vpk sha256 f5d0e0c3f687ef54bdaa30f195aef92698c44f98fb7de275e088a66b83c45be2
+- r326 kept in releases/local-2.0-r326. Tester kit not changed: still r325.

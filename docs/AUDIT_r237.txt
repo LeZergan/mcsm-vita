@@ -1,0 +1,208 @@
+MCSM 1.50 / r237 LOCAL AUDIT — 2026-10-01
+
+Scope: inspect and repair this workspace, compile/package locally, and run host
+and linked ARM regressions. The user's current instruction is ZERO Vita
+validation. No device connection, upload, installation, launch or input occurred.
+This is a local candidate. Stable 30 FPS with zero drops is NOT demonstrated.
+
+IMPORTANT FILES
+Production: ../../_AI_OUTPUTS/Codex/vpk/r237/MCSM-1.50-r237-LOCAL-AUDIT.vpk
+Diagnostic: ../../_AI_OUTPUTS/Codex/vpk/r237/MCSM-1.50-r237-DIAGNOSTIC.vpk
+Source archive and SHA256SUMS.txt: same r237 directory.
+Evidence: ../../_AI_OUTPUTS/Codex/reviews/r237-full-audit/
+Rollback baseline: ../../_AI_OUTPUTS/Codex/vpk/r236/ (preserved).
+Project map: PROJECT_LAYOUT.txt and ../../PROJECT_MAP.txt.
+
+CRASH EVIDENCE AND FIXES
+1. Supplied 1789438928 core faults at libGameEngine+0xaa7450, in
+   LightProbeData::Sample+0x430. Neighbour traversal uses index 0xa98c8883 on a
+   72-byte node array without repeating its initial range check. The new
+   lightprobe_guard checks every traversal index against the native node count,
+   invalidates the cached index, and enters the native empty-lighting completion
+   on failure. It preserves the original valid-node computation and return frame.
+   The origin of the corrupt index is not established.
+
+2. Supplied 1789440726 core stops in the mapped GPU heap allocator, reached from
+   a compressed texture upload. The 256x256 PVRTC4 RGB payload is a VALID 32,768
+   bytes. Heap corruption was already present when allocation detected it; the
+   earlier writer is UNKNOWN. The fixes below close reproduced unsafe paths,
+   but none is proven to be the writer responsible for this particular dump.
+
+3. Reproduced pinned vitaGL shader-slot exhaustion: index -1 writes into memory
+   preceding the shader array (program metadata). The failure arm now returns
+   shader name zero / GL_OUT_OF_MEMORY without that write. Program exhaustion
+   returned UINT_MAX; it now returns zero / GL_OUT_OF_MEMORY. Native successful
+   creation and slot reuse remain unchanged. Guards verify exact driver bytes.
+
+4. Two native compressed-allocation paths could memcpy/memset through NULL after
+   allocation failure. Fingerprinted failure branches now restore native ARM/VFP
+   frames and return GL_OUT_OF_MEMORY. Texture retirement behavior is unchanged.
+   Validate dimensions, border and exact PVRTC minimum footprint before upload.
+   Primary PVRTC rules: registry.khronos.org/OpenGL/extensions/IMG/
+   IMG_texture_compression_pvrtc.txt. Valid non-PVRTC format checks remain native.
+
+5. sigsetjmp used a normal C wrapper, saving that wrapper's dead stack frame.
+   An ARM tail branch now saves the Android caller's SP/LR. Existing newlib
+   jmp_buf mapping and unsupported signal-mask behavior are retained. Real linked
+   setjmp/longjmp restore caller registers after intervening stack overwrite.
+   __stack_chk_fail logged and returned; it now aborts, as its noreturn ABI requires.
+
+6. Concurrent read() calls on one virtual archive fd could snapshot the same
+   cursor and overwrite each other's updates. A separate per-VFD cursor lock
+   now covers the read/lseek transaction. Native IO runs outside the global
+   metadata lock. Other descriptors and pread remain concurrent; close/busy/
+   generation lifetime rules remain active.
+
+7. pthread_create silently capped explicitly requested stacks at 128 KiB. Explicit
+   larger stacks now survive creation/retry; only default stacks can use the
+   existing 128-to-64 KiB pressure fallback. Retries are bounded. Native unset
+   attributes report zero in this SDK, so this does not inflate every thread to
+   a presumed 1 MiB default. Unlocking Bionic static mutex sentinels now returns
+   EINVAL rather than following 0x4000/0x8000 as native pointers.
+
+8. Shader compilation skip state was global, so one shader's source failure could
+   suppress another shader's compilation. It is now per shader. Metadata uses
+   the pinned driver's 1..2048 direct slots. Native name reuse frees/reset old
+   source metadata; deleting an attached shader retains the key until reuse.
+   Multipart sources check null components and length overflow. Empty source
+   clears stale metadata, and negative count sets GL_INVALID_VALUE. Canonical
+   embedded-NUL trimming and compatible program-cache keys are retained.
+
+9. ELF validation now rejects bad allocated ranges/file mappings, malformed
+   dynamic strings/symbol tables/hash tables, invalid relocation destinations
+   and symbol indices, malformed dynamic names and init-array dimensions before
+   native loading/relocation. All five supplied Android libraries are accepted.
+   SysV symbol traversal has bounded chain indices/iterations, including misses.
+
+PERFORMANCE CHANGES AND LIMITS
+- Loader default imports use a boot-only open-addressed index with first-match
+  duplicate precedence and allocation-failure fallback. Matching overrides no
+  longer perform a dependency search whose result would immediately be replaced.
+  Native relocation addend behavior is retained; all 455 matching ABS32 addends
+  in the supplied libraries were zero.
+- A valid SysV hash-table miss no longer scans all 56,802 engine dynamic symbols.
+  All 59,496 defined exports across the five supplied libraries occur in their
+  native hash tables. Actual linked ARM lookup resolves sampled engine exports.
+- A bounded 64 x 4 KiB read-only archive cache coalesces loose-archive requests
+  up to 1 KiB within a page. Identity is VFD slot + generation + absolute offset.
+  Pages stay within their immutable archive slice. Cache contention never waits;
+  short/error fills fall back to exact demand IO. A resident hit can avoid opening
+  a descriptor that was trimmed. No prefetch worker or per-read allocation.
+- Null PVRTC uploads use the pinned native zero allocation directly, avoiding a
+  CPU scratch allocation/clear and redundant CPU-to-GPU payload copy. Other
+  formats retain their existing native compatibility path.
+- Production compiles out performance clocks/counters/reporter, health sampling,
+  GXM timing wrappers and observe-only heartbeat/maintenance timing veneers.
+  Diagnostic builds retain them. Native audio watchdog/channel updates remain
+  native. Core rendering, GPU completion and four-list retirement are preserved.
+- Production omits uniform-cache snapshot publication each frame. Frame pacing
+  and the rolling actual 30-frame FPS measure are preserved; its full-window
+  average uses constant division instead of variable 64-bit division.
+
+Local algorithm measurements, NOT Vita loading-time/FPS measurements:
+  868 default names: 376,445 linear strcmp vs 1,192 indexed strcmp in the harness.
+  32 absent actual engine exports: 56 comparisons, without full-table scans.
+  512 adjacent 8-byte archive reads: one native 4 KiB read in the harness.
+No shader compilations appeared in either supplied log session; these sessions
+do not support claiming shader compilation is their principal hitch source.
+Loose archive IO and long simulation/render work are material recorded costs.
+
+Recorded baseline sessions have 176 / 119 report windows. Worst CPU submit
+intervals are 5,337,920 / 2,207,789 us; simulation maxima 29,559,309 / 13,386,564 us;
+render-inclusive maxima 890,313 / 1,084,747 us. Asset reads total 209,919 / 129,733
+calls and 103,847,943 / 70,320,470 us. These scopes overlap; they cannot be added
+as CPU/GPU utilization, and aggregate reports cannot yield exact frame percentiles.
+GPU begin-scene and decompression scopes are included in evidence-summary.json.
+
+MEMORY TRADEOFF
+The cache intentionally adds 256 KiB ordinary CPU RAM, plus metadata/locks and
+per-shader state. Compared with the frozen r236 ELF, final production section
+totals are text 1,092,856 vs 1,108,894; data unchanged at 14,388; BSS 7,788,328 vs
+7,513,096 bytes (net +275,232 bytes). This is a bounded IO/CPU tradeoff, not a
+claim of an overall RAM reduction. The existing 224 MiB newlib heap budget and
+GPU retirement scheme remain. Removed disabled allocation-trace arrays were
+already optimized out, so their source removal did not recover 8 MiB at runtime.
+
+LOCAL VALIDATION
+Production Release / logging OFF and diagnostic Release / logging ON build and
+package with the pinned softfp, no-splash vitaGL archive. Final compile logs have
+no compiler warnings/errors. VPK CRC/SELF/SFO/assets and source byte checks are
+recorded by package-validation.json. The SDK archive was not modified.
+Git's whitespace check still flags existing THIRD_PARTY_LICENSES.md/LiveArea XML
+whitespace; it is not a clean diff-check result. Baseline package assets were
+preserved byte for byte, and these flags are separate from compiler/test results.
+
+Current-source host tests:
+  12,000 archive exact-byte/bounds/generation cases, short/error IO and contention;
+  five real ELF images and malformed/truncated layouts;
+  all 868 default import names, duplicates/misses/allocation fallback;
+  2,048 shader metadata keys, interleaved failures, empty/reused sources/NULs;
+  2,028 PVRTC dimension/payload cases plus invalid inputs;
+  explicit stack size, caller attribute preservation and failure/retry contracts;
+  eight pthread readers consuming 800 unique ranges, read/seek ordering,
+  independent pread, short/error cursor updates and close during an active read;
+  16 save IO fault/success cases, seven audio teardown cases;
+  383 starter-cache keys, malformed/truncated seeds, precedence and fallback;
+  Windows data-builder complete/partial chapters, renderer filtering, full and
+  chapter-only builds, add-ons, language-only settings and preserved backups.
+The builder smoke fixtures were stale: they supplied incomplete tiny archives
+and expected removed graphics settings. Updated fixtures test the current strict
+behavior; production chapter checks were not weakened.
+
+Linked ARM/Thumb tests (mocked allocator/kernel/GXM endpoints):
+  64 valid light-probe nodes exactly match native registers/CPSR/VFP;
+  six invalid indices, including the supplied crash index, use native empty state;
+  both compressed OOM arms, copy/zero outcomes and full stack restoration;
+  original and fixed shader/program exhaustion, successful slot reuse;
+  real setjmp/longjmp caller-frame restoration and canary abort dispatch;
+  null/static/native mutex unlock contracts;
+  512 actual engine exports / 32 absent names;
+  614 buffer boundary cases and 12 collector rotations;
+  existing texture growth, mip layouts and subimage bounds;
+  production absence of diagnostic reporter/wrappers/veneers.
+These tests do not emulate GPU rendering, the Vita scheduler, card IO or visuals.
+
+Run current-source host suite from this repository:
+  python tools/tests/offline_revision.py
+Run linked ARM suite (Python with unicorn + pyelftools; original workspace
+mcsm/libGameEngine.so and frozen r236 ELF must remain available):
+  py -3.12 -X utf8 tools/tests/arm_revision.py
+  py -3.12 -X utf8 tools/tests/arm_revision.py build_diagnostics_r237/so_loader
+    ../_AI_OUTPUTS/Codex/reviews/r237-full-audit/diagnostic-arm
+Data builder:
+  dotnet run --project data-builder/tests/MCSMDataBuilder.SmokeTests.csproj -c Release
+
+CLEANUP AND AUDIT COVERAGE
+Current repository is the canonical build; legacy active_source junction is
+preserved as active_port_source_legacy. Old root releases/build trees were moved
+under _AI_OUTPUTS/_ARCHIVE/project-cleanup-r237, and change notes under
+docs/history/change-notes. moves.jsonl journals destinations and file hashes.
+Original game inputs, saves, prepared data, backup clones and reference ports
+were preserved. The historical AI_START_HERE was copied before replacing its
+222 KiB history with the current handoff.
+
+Disabled voice-clock/native FMOD probe/matrix rewrite and allocation-trace code
+are preserved under docs/history/retired-r237 and omitted from active compilation.
+Active memory allocation/recovery/mmap and authored audio/matrix behavior remain.
+No r235 managed uniform/dirty-state experiment or r233 matrix rewrite was restored.
+
+Review concentrated on the loader, dynamic imports/ELF boundaries, Android IO/
+pthread/system/memory ABI, startup/import/cache lifetimes, GL/shaders/uniforms,
+buffers/textures, GPU completion/retirement, animation/frame work, FMOD IO/output
+and the supplied cores/log. source-inventory.json identifies compilation units
+and source hashes. Vendored dependencies were pinned/built and relevant ABI/
+allocator paths inspected; this is not a proof of every vendored line. patch.c
+and glutil.c remain large legacy files; a wholesale untested rewrite was avoided.
+
+REMAINING RISKS
+- The mapped-heap corrupting writer in the first core remains unidentified.
+- Invalid light-probe data now fails safely, but its producer is not established.
+- GXM completion, uniform-ring lifetime and native retirement cannot be proven
+  by CPU-only emulation. Previous renderer experiments produced black screens.
+- Visual behavior, loading times, hardware RAM/VRAM pressure, suspend/resume and
+  sustained frame-time percentiles have not been measured for r237.
+- Existing compatibility hooks, native data formats and user preferences still
+  constrain the port. No quality/resolution reduction or authored timing change
+  was forced to manufacture a performance claim.
+- All crashes fixed / locked 30 FPS / zero drops would be false conclusions from
+  the local evidence. Hardware work is excluded until the user changes scope.

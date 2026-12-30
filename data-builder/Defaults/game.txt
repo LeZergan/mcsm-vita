@@ -4,11 +4,12 @@
 #
 #   Edit the two values below, save this file, then restart the game.
 
-language = en
+language = auto
 chapters = auto
 
 #   LANGUAGE CODES
 #   ------------------------------------------------------------------------
+#   auto  Follow the Vita system language on each launch (default)
 #   en  English       fr  French          de  German
 #   es  Spanish       pt  Portuguese      ru  Russian
 #   zh  Chinese
@@ -29,7 +30,7 @@ chapters = auto
 #   INDIVIDUAL EPISODE CONTROL                         OPTIONAL / ADVANCED
 # ============================================================================
 #
-#   auto   Show it only when its files are installed (recommended)
+#   auto   Follow chapters above (installed episodes by default)
 #   on     Always show it in Episode Select
 #   off    Always hide it
 #
@@ -45,9 +46,65 @@ chapter7 = auto    # Access Denied
 chapter8 = auto    # A Journey's End?
 
 # ============================================================================
+#   TROPHIES                                            OPTIONAL / ADVANCED
+# ============================================================================
+#
+#   Trophies you EARN always pop over gameplay. That banner is a system
+#   notification and no setting here affects it.
+#
+#   This setting controls the one-time trophy REGISTRATION dialog, which is
+#   full-screen. It normally runs once, at boot. It only reaches gameplay if the
+#   console reports the set as unregistered at the moment you earn something.
+#
+#   trophy_setup_ingame = on
+#
+#   on (default)   Open it there and then, the way the original Vita Telltale
+#                  games behave: the system trophy UI draws over the running game.
+#   off            Save the request and register the set on the NEXT launch, over
+#                  the loading screen. You lose that session's achievements, but a
+#                  full-screen dialog never appears in the middle of a scene.
+
+# trophy_setup_ingame = on
+
+# ============================================================================
+#   CONTROLS                                             OPTIONAL / ADVANCED
+# ============================================================================
+#
+#   bindings    Use your boot menu layout and rear touch (recommended)
+#   bumpers     Physical shoulders send L1 and R1
+#   triggers    Physical shoulders send L2 and R2
+#   both        Send both pairs together
+#
+#   Hold SELECT and tap L or R to select bumpers or triggers for this session.
+#   Repeat the same shortcut to restore your saved choice.
+
+shoulders = bindings
+
+# ============================================================================
+#   SOUND                                                OPTIONAL / ADVANCED
+# ============================================================================
+#
+#   audio_gain = 100
+#
+#   Output volume as a percentage, 50 to 200. 100 is the mix exactly as the
+#   game mastered it, and is the default.
+#
+#   ABOVE 100 CLIPS. The game's audio already peaks close to full scale, so
+#   asking for more does not make it louder -- it flattens the tops of the
+#   loud parts. That is heard as crackling, or a "crunchy" distortion on loud
+#   moments, and it has nothing to do with the frame rate or with any
+#   overclock plugin, so it sounds the same however the console is running.
+#   This setting was 125 for a while, and that was the cause of exactly that
+#   complaint.
+#
+#   Raise it only if you would rather have volume than fidelity.
+
+# audio_gain = 100
+
+# ============================================================================
 #   RESET
 # ============================================================================
 #
-#   Restore `language = en`, `chapters = auto`, and every chapter to auto.
+#   Restore `language = auto`, `chapters = auto`, and every chapter to auto.
 #
 # ============================================================================

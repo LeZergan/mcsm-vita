@@ -1,0 +1,560 @@
+r279 — rebindable controls, earned-trophy ledger, logging in the shipped build
+       (builds on the r278 render policy and settings work), 2026-11-01
+
+Settings policy
+SELECT at boot is the ONLY settings surface, and it offers exactly two things:
+game language and mods. There is no settings file. An earlier draft of this
+revision read ux0:data/mcsm/graphics.txt, and a later one put a Graphics
+section in the menu; both were withdrawn on request. The render policy is
+therefore fixed in source/utils/config.c, and arm_fidelity_revision asserts
+both that policy and that config.c contains no fopen and no "graphics.txt" --
+so a settings file cannot reappear as a second, undocumented surface.
+
+Change 1: cast shadows off
+The shadow pass renders scene geometry a SECOND time and costs CPU in
+Scene::PrepareToRenderShadows -- device-measured as a large share of the
+488k-vert frames that sat at ~20fps. Its lever is the safest one the loader
+owns: LightInstance::IsShadowLight @0x89533c is a leaf predicate
+(cmp/cmp/mov/mov/bx, no calls) and IsContributingShadowLight calls it, so both
+become a constant 0 with no live-code rewriting, no SO_CONTINUE and no float
+argument. Objects lose cast shadows. Toon outlines are KEPT: they are the art
+style, and the outline lever costs a per-mesh hook.
+
+Change 2: switch the expensive post passes off, without a shader recompile
+The engine gates its optional render features on the GL_RENDERER string:
+RenderDevice::SetGPUType @0xaaacb8 maps it through a 22-entry table @0xfe5bf0
+to a RenderGPUType, and RenderConfiguration::Initialize @0xaa9968 ladders on
+the result -- type <= 9 enables none, 10..14 adds normalmap, 15..18 adds glow
+and (with one device cap bit) dof, > 18 adds shadows and shadowshq. We report
+"PowerVR SGX 543MP" = type 15, so a 222MHz GPU sat in the second-highest
+bracket the engine knows. The table was decoded programmatically: SGX 544MP=16,
+543MP=15, 544=13, 543=12, 542=8, 541=7, 540=6, Adreno 330=17, Adreno 30=11,
+Adreno 320=10, Adreno 305=4, Adreno 2=3, Mali-400=5, Tegra 3=2, GC1000=1,
+NVIDIA X1=19. Order matters: the match is strstr, and "PowerVR SGX 543MP"
+precedes "PowerVR SGX 543".
+
+An earlier draft reported a weaker part to drop into the low bracket. That was
+withdrawn: it also turns NORMALMAP off, which changes the shader permutations
+the engine asks for, so the baked extras/shadercache/programs.bin stops
+matching and those programs recompile during the first session. The GPU
+identity is therefore left exactly as it was.
+
+What actually costs frame time in that bracket is not normalmap but glow --
+T3PostEffectUtil::DrawGlow, a four-level full-screen blur chain -- and dof.
+Those are post passes with their own shaders, so switching them off asks the
+engine for FEWER programs and never for a new one: nothing recompiles.
+
+RenderConfiguration::SetFeatureEnabled @0xaa9e9c is the engine's own switch for
+exactly this. It sets a bit in the force-off mask at singleton+8, which
+TestFeature @0xaa9ef8 reads as (~forced_off) & enabled[quality], then tail-calls
+Scene::SetRenderDirtyAll. One call each at startup for dof, glow and motionblur;
+nothing per frame, no hot-path hook, no poking engine fields by offset, and it
+returns harmlessly while the singleton is still null.
+
+The indices are not guessed. GetFeatureByName compares the Symbols at
+singleton+16, +24, +32 ... and returns 0, 1, 2 ... (confirmed from its own
+return constants), and Initialize builds those Symbols from string literals in
+this order: 0 normalmap, 1 shadows, 2 shadowshq, 3 dof, 4 glow, 5 motionblur,
+6 brush, 7 lowresalpha, 8 lineardepth, 9 shadowlineardepth,
+10 particlelineardepth.
+
+Initialize is called once, from startup, on one thread -- the only situation
+where SO_CONTINUE is safe. Both functions are pinned by address and instruction
+fingerprint; on any mismatch nothing is hooked and the engine keeps its own
+configuration.
+
+Change 3: the settings touch hit-test lands on the control that was drawn
+The General page treated its whole 120..252 card as ONE left/right band split
+at x=592, so a tap on the "Game language" heading -- or on any blank pixel
+beside it -- changed the language, and the direction depended on which half of
+the card was hit. The row geometry now lives in setup_screen.h, shared by the
+drawing code and the hit-test, and a tap is only a change when it lands on the
+left arrow, the right arrow, or the value box between them. Anything else
+selects the row. The sidebar tab bands are derived from the same constants
+instead of being open-coded (they were correct; they are now provably so).
+
+The page also says what the setting does ("Changes spoken dialogue and
+subtitles.") instead of leaving a mostly empty card, and the heading sits above
+its control rather than being a tap target.
+
+In-game touch: no defect found, and nothing changed. The path was traced end to
+end -- poll_touch scales the 1920x1088 panel to 960x544, rs_map_px_x/y scale
+that to the render-scale size, and force_native_render_dimensions sets the
+engine's own width/height to that SAME render-scale size, so the pixel
+coordinates and the engine's hit-testing space agree; normalized finger
+coordinates are resolution-independent. The engine-direct delivery path is
+deliberate and documented. Changing a verified path on a guess is how this
+project has regressed input before, so this needs a concrete symptom or a
+device log first.
+
+Change 4: a durable save closes the game
+Settings are read during startup, and some of them -- the mod set above all --
+are consumed by work that has already begun by the time the menu closes. Rather
+than reason about which can still be applied safely part-way through a startup,
+anything durable now ends the process after a short confirmation page, and the
+next launch reads one consistent record from the first line of main(). Nothing
+is lost: the record is committed and read back before the exit.
+
+Only a DURABLE write triggers it. "Discard & play" changes nothing and
+continues into the game, and so does opening the menu and backing out of it. A
+failed or unverifiable save keeps the menu open, exactly as before. Mod folder
+switches are durable the moment they are toggled, so they count even if Save is
+never pressed, and the Mods status line says so. The General button is now
+"Save & close" and both page hints say that saving closes the game, so the exit
+is expected rather than looking like a crash.
+
+A FIRST run is exempt, so the one-time setup screen appears on the launch that
+builds the data rather than after an apparent crash on the next one. Nothing
+has been consumed at that point, so a first-run save applies by carrying on.
+Both gates cover it, and they caught a real bug in the first version of this
+change: settings_saved_exit() returns on a first run, and the code fell through
+from a SUCCESSFUL save into the failure status -- telling the user the save had
+failed and leaving the menu open forever.
+
+Change 5: the platinum could never unlock
+The engine fires AchievementManager_Unlock once, at the story beat that earns
+it, and never again. If sceNpTrophy refuses that unlock -- set not registered
+yet, NoTrpDrm absent on that boot, context dropped after a suspend -- the
+achievement is lost for good, because nothing re-sends it. The device log of
+2026-08-06 records a whole session where every unlock returned 0x80551612.
+Finish the game with one such boot in the middle and the system is permanently
+short a trophy, and Sony awards the platinum only when every other trophy is
+held: unreachable. The loader kept no record of what the game had awarded, only
+two marker files describing registration state.
+
+trophy_earned_<commid>.bin is that record: magic, version, a 128-bit map and a
+CRC, beside the existing markers and keyed the same way. The worker writes an
+id down BEFORE attempting the unlock -- doing it on success would fail to
+record exactly the ids that need re-pushing. trophy_reconcile() then re-sends
+everything the system does not hold, at boot and again the moment a
+registration succeeds. The system's own bitmap is folded into the ledger on
+load, so it is a superset by construction and nothing is re-sent needlessly.
+Trophy 0 is never pushed: the system awards the platinum itself.
+
+Ruled out, not fixed: music cutting out mid-session is NOT the asset fd cache
+evicting the stream. The trim closes raw_fd but keeps the slot and reopens
+lazily, every read is a pread with an absolute offset so there is no cursor to
+lose, and entries with busy != 0 are skipped. That hypothesis is dead; the
+symptom needs a diagnostic log.
+
+Change 6: every control is rebindable
+A binding is just which Android key code a physical control sends, because the
+key code is all the engine ever sees. Sixteen sources cover everything the Vita
+offers that is not an analog stick: four face buttons, both shoulders, START,
+SELECT, the four d-pad directions and the four rear-touch quadrants. Each maps
+to one of seventeen actions, including "Not used".
+
+They live in their own checksummed file, assets/runtime/controls.bin, not in
+the boot preference record -- that record packs its fields into a single atomic
+word and sixteen five-bit values do not belong there. Read once from
+soloader_init_all before any worker, so the input poll only ever does array
+reads. A save is published only after it reads back byte-identical, exactly as
+the preference record does, and the settings screen closes the game afterwards
+-- which also means a binding can never change under a running engine.
+
+Three delivery routes had to follow the binding rather than a fixed table:
+  - Pad buttons: the old ButtonMapping table became a source->pad-bit table and
+    the action is looked up per edge.
+  - Shoulders: controls_shoulder_level_sync keeps its per-side latch (it exists
+    to recover an edge missed across a suspend) but now takes the key codes. A
+    negative code means that side is unbound or is an axis, and the latch
+    stands down for it.
+  - L2/R2: these reach the engine as SDL trigger AXES, not key edges. Any
+    source bound to them contributes a level instead of an edge, the levels are
+    collected from the rear quadrants and the shoulders, and poll_pad publishes
+    them once per poll -- after every contributor, since poll_touch_back runs
+    first inside the same controls_poll.
+
+The page is a scrolling list in the new Controls tab, with a reset row,
+Save & close and Discard. Covered by the render gate (two goldens, and the list
+must stay inside its card) and by the behaviour gate (rebind, reset, commit on
+save, and a refused save that must NOT close the game).
+
+Change 7: the shipped build can produce a log
+Logging was already the right shape and this revision only had to use it: the
+l_info/l_warn family is compiled into every build and gated at RUNTIME on
+mcsm_logging_enabled(), which latches on whether ux0:data/mcsm/logging/ exists.
+The heavy instrumentation behind DEBUG_SOLOADER is gated the same way --
+mcsm_perf_begin returns 0 after one relaxed atomic load when the reporter never
+started, and the hot-path diagnostic counters are plain non-atomic increments.
+So the telemetry build costs essentially nothing with the folder absent, and
+the release VPK is now built from it. Create the folder to get loader.log and
+performance.log; delete it to turn them off. The perf log header said r277 and
+now reports the real revision, because a log that misidentifies its own build
+has caused a wrong diagnosis here before.
+
+Load time: measured plan, nothing shipped
+The large mechanical wins are already in the tree and were re-checked rather
+than redone: a 16-window 64KiB sequential read-ahead cache over the mounted
+packs (pack_read_cache.c), libdeflate with four independent contexts replacing
+the engine's miniz raw-DEFLATE (asset_decompress.c), batched job-pool semaphore
+posts and pooled job allocations (job_dispatch.c), a baked shader program cache
+in the VPK, and the earlier pread syscall reduction.
+
+One structural cost remains and is worth the next pass. Every packed-asset
+access pays a DOOMED card syscall first: mcsm_data_stat and mcsm_data_fopen
+call stat()/fopen() on the real path, and only on ENOENT consult the in-memory
+asset index (game_data.c:863, :888). That ordering is deliberate -- a loose file
+must override its packed copy, which is how mods and chapter imports work -- so
+it cannot simply be reversed. The fix is a boot-time snapshot, taken at mount
+beside the existing loose-file walk, of the loose regular files actually present
+under assets/, excluding assets/runtime/ (the only subtree written during a
+session). A binary search over that set then answers "is there a loose
+override?" with no syscall, and the card is touched only when the answer is yes.
+Any enumeration failure, or exceeding the entry cap, must disable the
+optimisation and keep today's behaviour. It needs a host gate proving loose
+precedence survives, and a device run to show the win, before it ships: this is
+the asset resolution critical path.
+
+Verification
+Fresh production and diagnostic builds, zero warnings in BOTH -- the logging
+build is compiled separately on purpose, because "0 warnings" has previously
+been true only for the production one. The full local suite passes for r278.
+arm_fidelity_revision caught both default changes on its first run, which is
+what it is for: it calls mcsm_cfg() on the linked ARM ELF and pins the first
+twelve policy fields. Its expected tuple was updated to the r278 values rather
+than relaxed, and it now also asserts that config.c reads no settings file.
+
+Limits
+No device ran this build. The frame-rate effect of both default changes is
+UNMEASURED: each is argued from the shipped binary's own code, not from a frame
+time. Nothing recompiles shaders: the GPU identity is unchanged and the three
+disabled features only remove post passes, so the baked program cache keeps
+matching. No device log was available this session. The settings touch fix and the
+new General layout have not been seen on a panel. Everything the earlier audits
+list as unproved -- physical crashes, sustained FPS, all chapters, save and
+suspend acceptance -- remains unproved.
+
+Outputs
+Production VPK: build_local/MCSM-1.50.vpk
+Diagnostic ELF: build_diagnostics_r278/so_loader
+Audit: _AI_OUTPUTS/Codex/reviews/r278-perf-graphics
+Full local suite: tools/tests/run_local_r276.py r278 <audit-directory>
+
+================================================================================
+r280 — SKINNING COST, MEASURED (device log performance.log, 2026-11-01)
+================================================================================
+The r279 log (275s, 55 windows) settled where the frame time goes, and it is not
+where this port has been looking.
+
+  regime            fps   draws/f  verts/f  skeletal/f  upl calls/f  upl KB/f
+  locked (capped)   30.0      357   281196      2.3-2.8        40-46     50-62
+  starved        19-25.8  100-250  100-170k     4.5-10.2       60-105   135-225
+
+The slow windows carry HALF the draw calls and HALF the geometry of the windows
+that hold 30, and are 40% slower. Per-vertex render cost is 1.8x worse in them.
+sim-minus-render goes 13ms -> 22ms across the two regimes (+9ms) while the
+engine's own skeletal timer goes 2.3ms -> 10.2ms (+8ms): the skeletal work IS
+the frame-time delta, essentially all of it.
+
+★ THE SLOW-PATH UPLOAD IS NOT THE COST. buffer_upload totals 1.5ms/frame at
+worst. The long-standing theory (malloc + glBufferData respecify per skinned
+mesh) describes a real inefficiency worth ~1.5ms, not the ~9ms that decides
+whether a scene holds 30. Do not spend the map_buffers risk budget on it until
+native_skinning says otherwise.
+
+In the locked windows present_pacing is 22ms of every 33ms frame (66% of wall),
+so those scenes have enormous headroom and the cap is what holds them.
+
+Three changes, all CPU-side, no GL semantic change, no new hooks:
+
+1. vb_cpu_refresh mirror (patch.c VbCpuSlot mirror_*). The staging buffer already
+   holds what we last uploaded, so the read-back copied the VBO over a copy of
+   itself. Self-validating: ptr, size, GL name and a 4-frame age bound all have
+   to still agree, so storage rotation, respecification, a resized buffer, a
+   recycled name and a re-leased slot each invalidate it without a callback.
+   Removes one whole-buffer read of GPU-visible memory per lock.
+2. Adaptive unchanged-compare (VbSizeSlot churn). mcsm_bytes_equal read the whole
+   VBO back to decide whether to skip an upload. Skinned vertex data differs every
+   frame, so for it the compare can never pay off; after VB_CHURN_LIMIT=8
+   consecutive misses it stops, and a probe every 64 frames lets geometry that
+   settles rejoin. Static index buffers keep the skip, which is what it is for.
+3. native_skinning (Metrics::mSoftwareSkinningTime) reported beside
+   native_skeletal. One timer could not say whether the +8ms is pose evaluation
+   or vertex transform, and the two have completely different fixes.
+
+Also instrumented, not changed: asset_probe counts the doomed loose-file stat/
+fopen that precedes every packed-asset access (game_data.c). 29% of the session
+ran under 11fps with single simulation steps of 10-17s, of which asset_read
+explains only a third, and these probes read nothing so asset_read cannot see
+them. Eliminating them means touching asset resolution, so measure first.
+
+PRE-EXISTING GATE BREAKS FIXED (both failed on the r278 ELF too, so they
+predate this work and the r279 "112/112" claim was wrong):
+ - offline/arm_boot_dlc_revision expected the boot policy to WRITE the account
+   -link splash session property. That moved to a C read-interception
+   (lua_is_optional_account_splash_lookup) and the gates were never updated.
+   Contract inverted: the policy must now NOT touch session properties.
+ - arm_boot_dlc_revision additionally faulted READ_UNMAPPED executing the bare
+   sceKernelGetSystemTimeWide NID import thunk, AFTER a perfectly correct
+   install. Stubbed in the fixture like _log_print.
+
+Suite: 111/111. Zero warnings in both the telemetry-ON and telemetry-OFF builds.
+Nothing device-tested; nothing committed or pushed.
+
+--------------------------------------------------------------------------------
+r280, second pass — controls, trophy durability, honest instruments
+--------------------------------------------------------------------------------
+CONTROLS. The Controls page gains two rows above the sixteen sources:
+
+  Layout          Default (rear touch) | Buttons only (L = R2) |
+                  Buttons only (L/R = triggers) | Custom
+  Rear touch pad  On | Off
+
+A layout changes only the two shoulders and the rear switch; the quadrants keep
+L2/R2/L3/R3 in every layout, so switching rear touch back on restores a working
+pad instead of four dead corners. "Buttons only (L = R2)" is the requested
+layout: L is the shoulder the game rarely asks for and R2 is the one it asks for
+most, so L sends R2 and nothing needs the back of the console.
+
+★ THE LAYOUT IS NOT STORED. controls.bin holds the sixteen actions and the rear
+flag; the name in settings is DERIVED by mcsm_bindings_match. Storing a preset
+id beside the state it expands to is two owners for one resource -- the shape
+that silently underclocked the ARM in mcsm-clock-ownership-gap -- and they would
+eventually disagree. Reset restores the rear switch too, or "default layout"
+would quietly mean "default buttons, whatever you left the pad set to".
+
+Rear touch OFF runs poll_touch_back once more with no contacts so the release
+loop fires for anything held at that moment (a stuck key is worse than the
+resting-hand problem the switch exists to solve), then stops peeking, and
+controls_poll stops re-enabling the rear port's sampling. Record v2 adds the
+flag; v1 files still load and take rear touch ON, which is what they ran under.
+
+TROPHIES. ☠ ledger_save() used fopen(path,"wb") -- truncate, then write 32
+bytes. An app killed or a console powered off inside that window would find an
+EMPTY ledger next boot: not a partial loss, but every achievement the game has
+ever awarded, erased by the mechanism meant to protect them, with the platinum
+unreachable again. Now file_save_atomic + readback, like every other durable
+write in this tree. Only the worker reaches it after init and the one init call
+precedes that thread, so no lock is needed. A new boot line reports
+earned/held/platinum so "do trophies work?" is one line, not an inference over
+scattered per-id warnings.
+
+INSTRUMENTS, AND WHY THEY ARE SHAPED THIS WAY. ENABLE_TELEMETRY_LOGGING defines
+DEBUG_SOLOADER, so the build that produces these logs is the build the player
+runs, and an instrument's own cost lands in the number it reports.
+ - asset_probe became a COUNTER, not a timed scope. Two clock syscalls around
+   one card syscall, thousands of times per load, would have been a measurable
+   part of what they measured. probes/found now says how often the probe is
+   doomed, which is all that is needed to decide whether removing it is worth
+   touching asset resolution.
+ - draw_submit_s64 times one glDraw* call in 64 (~10 clock calls a frame rather
+   than ~700). Scale mean_us by the draw count against render_inclusive: that is
+   what says whether the ~20ms render is our GL path or engine logic above it.
+   Nothing in the 2026-11-01 log could separate those two.
+
+NOT DONE, DELIBERATELY: outlines stay ON. graphics.txt outlines=off is the
+biggest remaining draw-count lever, but the log shows the struggling scenes are
+skeletal-bound on the CPU, not draw-bound -- so it would trade a visible part of
+the art style for GPU time that is not the constraint. The locked-30 windows sit
+66% idle in the pacer.
+
+Suite 111/111, zero warnings in both builds. Nothing device-tested; nothing
+committed or pushed.
+
+--------------------------------------------------------------------------------
+r280, engine disassembly pass — where native_skeletal actually goes
+--------------------------------------------------------------------------------
+New reusable tooling (scratchpad, not shipped): a GOT cross-referencer that maps
+an engine global to every function touching it (read .got straight from the file
+-- R_ARM_RELATIVE has already put the link-time address in each slot -- then
+resolve every `ldr rB,[pc,rA]` back to its slot through the literal that fed
+rA), plus a direct-BL caller scan and a struct-offset access scan.
+
+★★ native_skeletal IS RenderObject_Mesh::UpdateSkeletonAnimation(SkeletonInstance*,
+bool,bool) @0xabddd8. Metrics::mSkelAnimFrameTime (0x1084ad8) has exactly ONE
+writer, and that is it. So the 2.3ms -> 10.2ms per frame in the device log is
+that function and its callees, not "animation" in the abstract.
+
+Its shape, from the disassembly:
+
+    r4 = this->[0x484];  sl = Metrics::mFrameNum
+    r8 = (r4 == sl) ? force : (force | 1)
+    if (!r8) return;                      <-- once per mesh per frame
+    ... SDL_GetPerformanceCounter ...      <-- the timer we read
+    if (!variant) SkeletonInstance::UpdateAnimation(skel, variant, force)
+    else          GetNode + transform, then UpdateAnimation(skel, 1, force)
+
+and SkeletonInstance::UpdateAnimation(bool,bool) @0x8da14c carries a SECOND
+frame guard of the same shape on this->[0x50], also overridable by `force`,
+stamping mFrameNum after the work. Below it sit _UpdateAnimation (1168 bytes,
+the full pose) and _UpdateRoot (956 bytes, root node only).
+
+THREE CALLERS, and one of them forces:
+  0xac2088  GetWorldBoundingBoxCorners   r2=[this+0x3b5]^1, r3=0   (guard honoured)
+  0xac30dc  Render                       r2=[this+0x3b5]^1, r3=0   (guard honoured)
+  0xac3d60  Render                       r2=<stack>,        r3=1   ★ FORCED
+
+So a bounds query animates the skeleton (force 0, which the guard absorbs), and
+then Render reaches a site that bypasses BOTH frame guards. [0x3b5] is touched
+only in Render, the constructor and GetWorldBoundingBoxCorners -- it is a latch
+within one Render call, not a per-frame flag.
+
+WHAT THIS DOES AND DOES NOT ESTABLISH. The forced call definitely re-enters
+UpdateAnimation with both frame guards disabled. Whether it then runs the full
+_UpdateAnimation or only _UpdateRoot depends on r2, loaded at 0xac3d58 from a
+stack slot computed earlier in Render, and static analysis cannot settle that.
+If it is the full path, up to half of native_skeletal is redundant and a
+one-word patch at 0xabde08 (`moveq r8, r3` -> `moveq r8, #0`) would make the
+frame guard absolute. That patch is NOT in this build: it would be a guess, and
+a wrong one shows up as a stale or T-posed character, not as a crash. Measure
+the call site first.
+
+★ THE POSE CACHE HAD NO TELEMETRY. mcsm_animation_pose_cache_patch installs an
+elaborate exact-reuse cache on CompressedSkeletonPoseKeys::ComputeValue -- the
+decoder inside this very path -- and nothing anywhere reported whether it ever
+hit. This project has already shipped three installed-but-never-running
+optimisations (the VBOPT staging owner, vitaGL's stubbed scratch pool, the
+drifting shader key), so "installed" is not evidence. POSE_SAMPLE_SESSION now
+reports misses / ineligible / epoch_aborts / denied_bones / max_bones.
+Note what a hit requires: an exact (time, mirror, epoch) match. A character
+playing an animation has a new time every frame, so only the cross-controller
+`shared` path can help, and only when crowd characters share a clip at the same
+offset. denied_bones says whether the 128-bone cap excludes them instead.
+
+☠ AND THE FIRST VERSION OF THAT TELEMETRY WAS WRONG. Counting local and shared
+hits made a cache hit five instructions dearer, and arm_bulk_cache_revision --
+which pins executed-instruction counts on these paths against a frozen r270
+baseline -- refused the build. The gate was right. Every counter now sits where
+the native decode is about to run anyway; `misses` answers the question on its
+own, and hit counts would have been arithmetic rather than evidence.
+
+★ smTextureQuality IS "HOW MANY TOP MIP LEVELS TO SKIP". Its only reader is
+T3Texture::_GetNumSurfacesToLoad @0xb0b390:
+    if (levels > 1) levels -= min(max(q,0), levels-1);
+    return levels * (cubemap ? 6 : 1);
+and that feeds _BeginAsyncRead, _SetRequiredSurfaces and IsFullyLoaded -- so it
+decides how many surface BYTES come off the card, not just which level samples.
+Each mip is a quarter of the one above, so skipping one level removes about
+three quarters of a texture's bytes from both the read and its VRAM. Exposed as
+`texture_skip` (0-3), set once before loading begins as a plain word to an engine
+global -- no hook, no trampoline, no live instruction rewriting -- with the
+READER fingerprinted, because its code is the only proof of what the global
+means. DEFAULT 0: this buys load time and costs sharpness, and that trade is the
+user's to make.
+
+RULED OUT, so nobody spends time here again:
+ - RenderDevice::smbFXAntialiasing (0x109b514) is read by NOTHING but its own
+   setter, SetFXAntialiased. FXAA is dead code in this build; disabling it buys
+   nothing. smFXAntialiaseType and smFXBrushQuality are in the same family.
+ - Metrics::mSoftwareSkinningTime (0x1084e70) is exported with a GOT slot and
+   has NO reference anywhere in .text. Checked twice: the strict scan (match the
+   literal back to the register that indexes the GOT) finds nothing, and the ten
+   hits from a deliberately permissive scan all disassemble to a `ldr rX,[pc,rY]`
+   whose literal is a different GOT offset -- false positives by construction,
+   and none of them lies inside DoSoftwareSkinning. So the native_skinning scope
+   added earlier in r280 could only ever have reported 0.0 while looking like a
+   measurement; it has been REMOVED rather than shipped. The expectation that it
+   would separate pose work from vertex transform was simply wrong -- the engine
+   keeps one skeletal timer, mSkelAnimFrameTime, and it covers the whole
+   UpdateSkeletonAnimation subtree.
+
+--------------------------------------------------------------------------------
+r280, choice persistence review + a second optimisation pass
+--------------------------------------------------------------------------------
+CHOICE SAVE/READ-BACK, traced end to end. Verified intact:
+ - <Temp> resolves to ux0:data/mcsm/Temp/ -- on the memory card, durable. It is
+   not a real temp directory, so a redirected write survives a reboot, and
+   nothing in startup deletes the directory or its contents wholesale.
+ - Both spellings redirect: logical:<User>/ and logical://<User>/ (the two-slash
+   form menu_stats.lua uses). Bare-name reads (ResourceExists('choice.prop'),
+   PropertyGet) redirect to the SAME place as the writes, so read and write
+   cannot diverge.
+ - The DeleteAllEventsAfterEvent underflow guard -- which otherwise wipes the
+   whole event log on every load when the anchor is missing -- is live and keyed
+   on sceKernelGetThreadId, not on _Thread_local (which was silently dead on this
+   toolchain because emutls reallocates per call on non-pthread threads).
+ - Namespace verbs (unlink/rename/rmdir) still bypass canonicalisation, so a
+   delete cannot land on the live prefs through a path rewrite.
+
+☠ ONE REAL DEFECT FOUND. seed_empty_prefs_files() sweeps strictly-zero-byte
+property files, because a zero-byte file is the worst state for a PROBED
+resource: ResourceExists answers yes, PropertyGet finds nothing, and the engine
+loads an empty set and stops looking. Its list covered prefs/user/game_prefs and
+choicestats.prop at both the root and Temp/ -- but NOT choice.prop, the one file
+whose history explicitly includes being seeded empty by an older build.
+mirror_crowd_choice_data() repairs the common case (one copy real, one zero) by
+removing the empty side and copying across. What it cannot repair is BOTH copies
+zero: it warns and returns. So any console that ran an older build without the
+real ~114KB data drop kept two zero-byte choice.prop files, lying to
+ResourceExists for the life of the install, and the end-of-episode "% of players"
+screen stayed blank for good. Both paths are now in the sweep, and the ordering
+already guaranteed safety: the mirror runs first, so anything still strictly zero
+has no real copy anywhere to lose.
+
+AND THAT WHOLE MECHANISM HAD NO GATE. Neither seed_empty_prefs_files nor
+mirror_crowd_choice_data was covered anywhere, despite the empty seed being a
+root cause this project has already paid for twice. offline_prefs_recovery_revision
+now compiles both (current variant only; r262 predates them) and exercises: the
+mirror in BOTH directions, both-copies-empty -> both removed, a one-byte file
+never swept, and an empty choicestats.prop removed. Verified to have teeth --
+reverting just the two added list entries makes it abort.
+
+★ READ AMPLIFICATION NOW MEASURABLE. The device log read 156 MB off the card
+(native_bytes) while serving 25 MB of cache hits, and 4586 fills earned only 1.8
+hits each at ~3 KB per hit, which makes most of every 64 KiB window look wasted.
+But a fill also satisfies the read that triggered it, and NOTHING recorded how
+many bytes callers actually asked for -- so the ratio could not be computed and
+"shrink STREAM_BYTES" would have been a guess. STREAM_READ_SESSION now carries
+request_calls/request_bytes, so native_bytes / request_bytes reads straight off
+the next log: near 1 means the read-ahead earns its keep, near 4 means we read
+the card four times over and the window is wrong for this access pattern.
+
+☠ AND line() HAD NO format ATTRIBUTE. Every telemetry line in perf_trace.c was
+unchecked by -Wall: a wrong specifier, a missing argument or a surplus one all
+compiled clean in BOTH builds. That is precisely how the first attempt at the
+above passed nine arguments under seven specifiers -- clean build, wrong output.
+line() is now __attribute__((format(printf,4,5))), which found nothing else
+wrong and will catch the next one at the call site.
+
+Suite 111/111, zero warnings in both builds. Nothing device-tested; nothing
+committed or pushed.
+
+--------------------------------------------------------------------------------
+r280, deeper decomp — the double pose is PROVEN, and switchable
+--------------------------------------------------------------------------------
+The open question from the first engine pass was whether the forced call at
+0xac3d60 runs the full pose or only the cheap root update. It runs the FULL pose.
+Chain, every step read off the binary:
+
+ 1. The forced site is reached ONLY when [fp,#-472] == 0. At 0xac3d24-34 a
+    non-zero value clears the [this+0x3b5] latch and branches past the call.
+ 2. 0xac3d58 loads the `variant` argument from that SAME slot -- so variant is
+    always 0 at 0xac3d60, and force is 1 (mov r3,#1 at 0xac3d48, untouched to the
+    branch).
+ 3. variant==0 takes the 0xabdeb0 arm -> SkeletonInstance::UpdateAnimation(skel,
+    r1=0, r2=force=1).
+ 4. Inside, r2 non-zero jumps to 0x8da194; r1==0 falls through to
+    `bl SkeletonInstance::_UpdateAnimation` -- the full pose, NOT the
+    _UpdateRoot sitting next to it.
+
+The slot itself is written at 0xac34d8 (`mov r3,#1; str r3`) and narrowed at
+0xac3a64 (`cmp r9,#1 / movne lr,#0 / andeq lr,lr,#1`), i.e. it is a per-view
+flag, and the forced pose happens on the pass where it is clear.
+
+So: whenever anything asked for a mesh's bounds earlier in the frame -- exactly
+what a cull pass does, via GetWorldBoundingBoxCorners @0xac2088, which itself
+poses the skeleton with force=0 and stamps mFrameNum -- Render computes the
+identical pose a second time. Up to HALF of native_skeletal, which the device log
+puts at 7-10ms/frame in the windows that miss 30fps.
+
+SHIPPED AS A SWITCH, NOT A DEFAULT: `anim_dedupe`. One word at 0xabde08,
+`moveq r8, r3` -> `moveq r8, #0`, so a matching frame returns early regardless of
+force. Written once at init before the engine runs the function -- no
+SO_CONTINUE, no per-call rewriting, nothing hooked -- and the entire guard
+(cmp / moveq / orrne / cmp / beq) is fingerprinted, because the meaning of the
+replaced word depends on the compare before and the branch after it. Verified
+against the shipped binary: the five words at +0x2c are exactly
+e154000a / 01a08003 / 13838001 / e3580000 / 0a00006c.
+
+☠ DEFAULT 0. The engine forces for a reason and the disassembly does not say
+what it is. If the pose legitimately needs recomputing because something mutated
+animation state between the cull and the draw, the result is a stale pose -- a
+character lagging a frame, an attachment in the wrong place -- which no gate and
+no crash will reveal. What makes the experiment defensible is that skipping is
+already a state the engine tolerates: it is precisely what the other two call
+sites get whenever their own guard matches. arm_fidelity_revision pins both
+anim_dedupe and texture_skip at 0, so flipping either default has to change that
+line and be argued for rather than slipping in.
+
+Suite 111/111, zero warnings in both builds.

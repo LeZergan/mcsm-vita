@@ -1,0 +1,43 @@
+r336 (2026-12-23): smaller costs of drawing a crowd. No Vita used, nothing measured on one.
+
+HOW THE WORK WAS CHOSEN
+- New tools (r316-tools): rankall.py ranks the whole game thread using only call chains the
+  engine's code confirms, with the work replaced since r317 taken out; parents.py shows who calls.
+- Several big entries of older rankings were leftovers on the stack: _UpdateCachedTransform (252 ms
+  -> 0.1%), the job queue (0.5%), memory allocation in the storm.
+- What is left of the crowd scene is flat. Largest: RenderObject_Mesh::Render 6% in its own code,
+  spread over hundreds of places, _RenderTriangleSetInstance 3.4%, the same.
+
+CHANGED (all part of routines=-2147483648 unless noted)
+- Marks "used in this frame" (2.0% with everything): one loop for the 17 buffers of a model, one for
+  a parameter group, instead of a call for each. Instructions 75% and 65% of r335.
+- Light resets (0.2-1.0%): a light that moved is looked for in every model of its group. Leaner
+  search (90% of the engine's instructions) and the next model fetched early. A light reported
+  several times while characters are posed is handled once (part of pose).
+- Look-ahead (trail=536870912) for models now also covers the list in which Render looks for the
+  skeleton (1.2-1.8%).
+
+FIXED
+- crowd_perf.c was built with fast maths, which removes checks for "not a number". The check that
+  a character's box is renewed when a bone has no valid position did nothing. The file now keeps
+  such checks.
+- While characters are posed, at most 64 light movements were remembered, repeats included; any more
+  were lost and those lights kept their old place. Room for 512 now. Never seen to happen.
+
+LOOKED AT, NOT CHANGED
+- Memory barriers: 23452 in the engine, 5599 of them "is this type registered". The ones that cost
+  time were removed in r326; no other place has more than 0.1-0.2%.
+- PropertySet::GetKeyInfo (1.4-2.2%): waiting for memory in a tree; about 0.3% to gain.
+- Rotating a vector (1.3-1.7%): 34 instructions already, at most 0.4% to gain.
+
+TESTS
+- arm_marks_revision.py (new, both builds): random models, parameter groups and light groups with
+  the engine's functions beside the loader's: every byte the same, including timers that are not a
+  number. It found two mistakes while this was written.
+- A separate review of the changes (source and compiled code) found no fault in them; it pointed out
+  the 64 light movements above.
+
+RESULT
+- 174/174 on both builds, 0 warnings, package check passes.
+- releases/local-2.0/MCSM-2.0.vpk sha256 117fd7d85e1915551281b14f4da25ab743062c2afde85fe644b5a1e6873a663e
+- r335 kept in releases/local-2.0-r335. Tester kit not changed: still r325.

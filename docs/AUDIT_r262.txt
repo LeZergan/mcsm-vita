@@ -1,0 +1,152 @@
+MCSM 1.50 / r262 local refinement candidate
+2026-10-18
+========================================
+
+Scope and release status
+------------------------
+Canonical source remains MCSM_VITA_RELEASE. No physical Vita, FTP, installation,
+telemetry or boot-plugin changes were used. Original Android engine libraries,
+APKs/OBBs, game assets, player saves and pinned SDK remain unchanged. r261 frozen
+source/packages and diagnostic build are retained as recovery. This is an
+unofficial local candidate; public-release acceptance remains BLOCKED.
+
+Rendering and presentation
+--------------------------
+Fixed 720x408/30 replaces native 960x544/30.720x408 has exactly the panel aspect:
+75% of each dimension,56.25% of the native pixel count. Native 960x544 startup
+scanout keeps the baked text clear; existing bilinear display blit fills the panel
+without cropping/stretching. JNI metrics, SDL/game output and touch bounds use
+the same dimensions. No lower texture-size policy or material/geometry/detail
+reduction was introduced. The 43.75% target-pixel reduction is arithmetic, not a
+measured GPU-time or Vita FPS gain. Existing exact-vblank cap remains.
+
+Render-scale creation now checks every generated name/storage/status and frees
+only its own color/depth/FBO objects on failure. It cannot silently keep720x408
+engine coordinates while falling back to a different native render target.
+Allocation failure reports a restart error; it does not enter a broken renderer.
+
+Startup and mods
+----------------
+Continue/Settings launcher replaces the post-render SELECT overlay. Settings
+open through the startup button/SELECT shortcut only; Continue latches loading
+before setup/data/module work. No runtime button/present path calls settings.
+Compatible callbacks are inert and cannot re-arm or reopen the menu.
+
+General has language, Manage mods, verified Save changes and Back. Save returns
+to Continue and applies this boot; no app re-exec. Mods contains the global
+switch, scrolling folder toggles and bounded folder .txt descriptions. Preferred
+readme/description/info files precede alphabetical fallback. Each description
+reads at most 2 KiB into a 511-byte cleaned description. Missing/unreadable optional
+descriptions do not reject the catalog. Latin-1 font coverage remains a limit.
+
+Folder choices save immediately (labeled); global/language drafts publish only
+after verified Save. Cancel discards those drafts. Failed post-write readback
+plus failed rollback marks the durable state dirty, so a later flush repairs the
+last published preferences rather than leaving unverified edits on disk.
+A reproduced duplicate-root marker mismatch is fixed by a narrow legacy-mod
+merge before the pre-game catalog. Explicit UI choices survive later preparation;
+conflicting asset generations remain preserved. Catalog failures retain prior
+complete data and navigation remains bounded after folder removal.
+
+Texture correctness and safety
+------------------------------
+Frozen r261 ARM reproductions establish legal empty-cube width underflow,
+zero-byte storage, ignored authored higher-mip pixels, and stale color FBO
+completeness after a depth-shadow redefinition. Current paths use legal private
+cube placeholder storage, actual cube binding, logical empty-mip state, guarded
+authored higher-mip writes and correct depth/color attachment invalidation.
+Cube face uploads cannot downsample or mutate an unrelated 2D binding's metadata.
+
+Higher-mip aliases stage before native relocation; OOM preserves live storage.
+Half-float formats compare after effective format promotion. A fingerprinted
+15-argument native transfer bridge skips redundant generation only for authored
+image uploads. Native generated transfers keep exact arguments and their pending
+completion is respected before CPU-authored writes; failed completion rejects
+before source access. Successful glGenerateMipmap/core/OES imports clear stale
+empty-level metadata. Existing retirement horizons and native constructors remain.
+A 32x32 authored higher image uses 0 redundant downscales versus 1 in frozen r261;
+this is an instruction/model result, not GPU timing.
+
+The pinned driver still does not implement arbitrary independent nonempty mip
+layouts or every cube-face redefinition. Unsupported requests fail before mutation.
+Depth sampling/DOF compatibility restrictions remain. Native GPU sampling and
+all scenes still need actual visual acceptance.
+
+CPU and runtime startup
+-----------------------
+Exact shader-layout sentinel verification now checks bounded chunks with NEON.
+All bytes and independent native-setter validation remain. Worst 128-parameter /
+8192-byte cold layout proof: 10,280,756 -> 443,445 modeled ARM instructions (-95.69%).
+79,165 alignment/length/corruption cases and 7,996,084 bounded reads pass. This is cold
+validation work, not a 95% frame-time or FPS improvement. Job/pose/cache/audio
+review found no additional justified fast-path change; their safety stays.
+
+A usable copied-emulator watchdog breakpoint identified the prior nativeInit
+stall: engine ResourceDirectory::CreateImpl repeatedly searched for '/' through
+sceClibMemchr, which this emulator leaves unimplemented/alwaysNULL. Android
+memchr now resolves to already-linked newlib memchr.14,208 import-bound binary,
+high-byte/NUL/count/guard-page checks pass per final ELF; original engine ARM loop
+repeats 357 searches with the broken HLE model and escapes after 1 with newlib.
+
+The old copied emulator also has a second-continue debugger self-lock in its
+exact 6063154f source; post-input continuation aborts the host. No product display
+lifetime change was made to hide that debugger bug. To test the corrected engine
+independently, a separately labeled EMULATOR_ONLY/NEVER_PROMOTE build changes only
+mcsm_boot_settings_start to finish/return. All 512 copied canonical source hashes
+were verified; only eboot.bin differs in that diagnostic VPK. That variant ran
+120.84s, reached FIRST_FRAME and scene 1, with 3212 frame heartbeats.
+This is not the production executable or UI-input acceptance, and its PC cadence
+is not physical Vita performance. The exact diagnostic VPK also reaches a rendered scene through its actual
+startup launcher in the isolated October 17 official emulator. This exact-package
+observation completed 180.25s with 4714 frame heartbeats and no observed
+process termination before the harness ended it. A debugger supplies
+a neutral input latch and START in the genuine controller sample; menu control
+flow and executable bytes are retained. The startup 4 MiB allocation is retired
+after the first game display, with free-user memory increasing from 50331648 to
+54525952 bytes. The GDB trace and exact package hash are separate evidence in
+emulator-modern-exact-running/. Physical controller operation, screenshots,
+chapter acceptance and Vita FPS are not established by this observation.
+
+Verification
+------------
+Both production8C24EFC8B79B38ACB39FA04C93F5C953AFC2AC01E9431BE765F77F45004BFF12
+and diagnostic7936DB2CD55F68F505AE92B10D2C929972E384334484B45449701C30F802A4F6
+ELFs build through pinned softfp SDK/vitaGL, without compiler warnings.
+76 host/final-linked-ARM suites pass. Both 64-unit C analyzer configurations
+have exactly the frozen r261 warning multisets (production 2, diagnostic 3), no new
+warnings. An independent review of 24 changed source/header files found no further
+actionable defect; it retains all limits above.
+
+Linux ASan+UBSan runs 34 current-C variants for122.12s /
+1428 fixture executions. Four additional current UI/raster/catalog/migration
+sanitizer fixtures pass. Both final ARM resource binaries pass 1000 persistent
+modeled cycles each (3000 allocations/frees,143 injected failures,0 live bytes
+after every drain).1000 actual host atomic-save/fsync/full-readback cycles pass.
+These are not game scene transitions, proprietary engine saves or gameplay hours.
+Supplemental save faults, audio teardown, retirement, texture layout/quality and
+Windows data-builder tests pass. Five actual-C UI pixel previews were inspected.
+
+Cleanup and recovery
+--------------------
+16 obsolete generated diagnostic build trees (r245-r260),580688080 bytes, are
+removed after checking canonical absolute paths, reparse points, generated CMake
+identity and each frozen source/package recovery. Their intent/results manifest
+is cleanup/generated-builds.json. Current production,r261/r262 diagnostic builds,
+all frozen releases and unique original/reference/backup resources remain.
+
+Open acceptance
+---------------
+Physical Vita 30 FPS/headroom, GPU/card/suspend behavior, full chapter/choices/
+audio/controller/visual/save-load acceptance, whole-scene OOM recovery and long
+uninterrupted gameplay remain unverified. The original earlier core corruption
+writer remains unidentified. Component tests and emulator frames cannot certify
+those results. No crash-free, locked-minimum-FPS or official-release claim.
+
+Evidence
+--------
+_AI_OUTPUTS/Codex/reviews/r262-polish/: release-gate, 76-suite aggregate, analyzer
+reports, sanitizers, UI previews/faults, independent review, resource/save cycles,
+emulator traces, source-variant identity, cleanup and package validation.
+Additional reproduced-before/after evidence: r262-renderer and r262-performance-audit.
+Frozen deliverables: _AI_OUTPUTS/Codex/vpk/r262/ (production/diagnostic VPK,
+ELF/SELF, current source snapshot and SHA256SUMS).

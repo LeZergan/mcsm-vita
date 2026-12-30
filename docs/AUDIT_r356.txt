@@ -1,0 +1,100 @@
+Minecraft Story Mode 2.0 | r356 local release audit | 2026-12-26
+
+Candidate and scope
+
+../releases/local-2.0/MCSM-2.0.vpk
+SHA-256 e4eabc07d9c9bc44e86ea73b561015ca8e26e08097a8745f1757af871cb6f698
+Title ID MCSM00001, APP_VER 02.00. The previous package and its guide are
+preserved in ../releases/local-2.0-r355/. Only eboot.bin changed across 27
+package entries. No game data or saves were added.
+
+Built production and diagnostics locally. Both builds completed without
+reported warnings. All 212 checks passed, 50 host tests plus 81 ARM tests
+on each build. Checked 327 build input hashes, both loader hashes, test
+script hashes and exit codes, VPK integrity and all member hashes.
+The production build has telemetry logging disabled.
+
+Setup
+
+Copy the full Android PowerVR 1.37 APK, main and patch OBBs, and optional
+episodes to ux0:data/mcsm. They can arrive together or in stages. Setup
+recognizes individual mod folders alongside episodes in the same archive.
+Put modinfo inside each mod's own folder. Reserved directories such as
+mods, Temp and backup folders are skipped during download scans.
+Split packages need a full APK. Extract RAR, 7z and archives of at least
+2 GB on a PC. Keep originals off the card. Setup consumes installed APKs
+and extracted downloads.
+
+A modinfo nested in an archive could make setup take the entire download
+for a single mod. Setup now separates the folders. A failed cleanup leaves
+the next archive intact. The existing progress display gets updates within
+large files. Required episode files appear first, with a path to the
+report on long lists. The base file check reports multiple damaged inputs.
+
+The first run of the suite caught a same-size damaged runtime pack accepted
+within the verification timestamp window. The receipt now has to match
+exactly and be newer than that window for the fast check. The repeated
+suite covered corruption both inside and outside that window. The fix
+keeps cached checks for previously verified files. It cannot catch every
+possible change that preserves size and timestamps.
+
+* Full setup checked 144 base files and 168 real chapter archives.
+* A 1,641,421,526-byte XAPK contained the APK, two OBBs, 43 Episode 2
+  files and two mods, one in a nested ZIP. Two starts gave identical
+  results for 167 file lookups. The 45 OBB and episode file hashes matched.
+  Both mods installed. All 17 unsupported downloads remained, each listed
+  once in the report. The synthetic save was unchanged.
+* A separate mixed setup ran 770 interruption and failure cases. Across
+  1,333 recorded operations, injection covered opens, directory creation,
+  renames, file and directory removal, and a sample of writes. Recovery
+  matched the expected file names, sizes, lookups, mod and test save.
+  This fault harness stubbed main OBB verification for speed.
+* Checked 313 texts across seven languages. Also inspected 14 short and
+  long chapter error messages and rendered 960 x 544 fallback screens
+  with simulated display calls. Fallback text wraps by glyph and can
+  split a word. The device's system dialog still needs hardware review.
+
+Saves and threading
+
+* Reproduced a short preference write that could replace both copies.
+  Close uses the same engine header length check as startup. Recovery
+  leaves files in place when a comparison fails. Startup tested 651
+  current and 13 older recovery cases. Deletion tested 60 cases.
+* The extra recovery checks covered 2,560 truncations, 40 stat or open
+  errors, and 12 timestamp ties. Checked 3,072 combinations over two
+  starts each. In 24 backup recoveries the first pass left an unusable
+  temporary fragment. The second pass cleared it.
+* The host ran 1,000 plus 5,000 atomic save and readback cycles with the
+  same seed. The test checked bytes and generations on host storage.
+* The read-ahead worker keeps the same synchronization. The reader
+  rechecks the cached index and name under lock on every retry. Failed
+  closes invalidate reads or verification. ARM tests exercised 40 slot
+  deletion timings, 591 page opens across 40 simulated games, and seven
+  write or verification failures. Eight simulated games wrote 202 pages
+  and skipped 888 redundant writes, with file checks after successful saves.
+
+Performance
+
+A host comparison of r355 and r356 used nine matching 43,821-byte pages
+and three matching 4,096-byte preference pairs. Startup stat calls fell
+from 132 to 84 and opens from 54 to 48. A delayed ninth page required 39
+name comparisons instead of 208, with 21 lock acquisitions and the same
+modeled 10 ms delay. These counts do not measure actual device speed.
+
+Verification limits
+
+This pass used a PC and ARM emulation. No console access, installation,
+game launch, changes to real saves, upload or publication. Hardware storage
+behavior, native dialog rendering, sleep and resume, frame times and full
+campaign playthroughs remain unverified.
+
+Local evidence
+
+../_AI_OUTPUTS/Codex/reviews/r356/
+  verified-results.json, verify.py, package.json, changes.diff
+  suite/local-suite-results.json, suite/build-source-identity.json
+  mixed/results.json, interrupts.log, performance/counts.json
+  extra-recovery/results.log, two-boot-matrix/matrix.log
+  endurance-extra/host-save-endurance.json
+  ui-check/unpacking.png, ui-check/incomplete.png
+  before-clock-fix/ contains the superseded run

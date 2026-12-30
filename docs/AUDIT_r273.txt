@@ -1,0 +1,125 @@
+INTERMEDIATE PC VALIDATION — NOT PUBLISHED
+The user added DLC-speed/account-screen work before this revision was packaged.
+No frozen r273 VPK or shared alias was created. See AUDIT_r274.txt for delivery.
+The remainder is the retained intermediate validation description.
+
+MCSM r273 — synchronization and whole-loader PC validation
+2026-10-24
+========================================================
+
+Resolved defects, reproduced against frozen r271
+
+[P1] Block actual futex waiters and report actual wakes — source/reimpl/sys.c:183
+The previous adapter returned success immediately for WAIT without inspecting
+the synchronization word or sleeping. WAKE returned the requested count even
+with no sleepers. A contended caller retrying its initialization condition can
+therefore spin instead of yielding its CPU. This is an ordinary loader ABI
+defect, not a demonstrated cause of the supplied Vita memory-corruption cores.
+The source-only host test reproduces the old behavior without inspecting or
+altering proprietary native synchronization code.
+
+[P1] Translate timed condition-wait results to Android — source/reimpl/pthr.c:530
+pthread_cond_timedwait returns the error directly. The pinned Vita SDK uses
+ETIMEDOUT116, while the target Android ABI uses110. The old wrapper forwarded116,
+so an Android caller checking its expected timeout code could take an unexpected
+error path. __errno_soloader does not participate in direct pthread results.
+Both frozen and final linked ARM cases demonstrate116 ->110. This does not
+establish that a particular physical crash was a timeout-error abort.
+
+[P2] Translate direct mutex/join deadlock results — source/reimpl/pthr.c:452
+The same direct-return ABI problem exposes native EDEADLK45 where Android
+expects35. Lock, its lazy-initialization path and join now translate the result.
+Success and ordinary equal-valued error results remain exact. Frozen/final ARM
+tests reproduce and verify the correction. No thread/stack/affinity policy is
+changed and no real physical deadlock is claimed to have been reproduced.
+
+Implementation and ownership
+
+The new reimpl/futex.c/h implements process-local WAIT0/WAKE1, both plain and
+PRIVATE_FLAG variants. Each admitted waiter owns one stack record and one
+kernel semaphore. Comparison/enqueue and wake selection share a native pthread
+mutex. A wake before kernel waiting leaves a consumable semaphore credit.
+Removal and notification serialize so a successful wake wins a timeout race;
+no waker retains the stack record or semaphore after removal. Mismatch returns
+EAGAIN. Relative deadlines use monotonic time, round up to microseconds and
+chunk waits beyond the kernel's32-bit timeout. Errors remove the record and
+delete its semaphore. There is no fixed waiter table, polling worker, permanent
+heap allocation, unhook/re-hook sequence or new proprietary-engine patch.
+
+Unsupported futex operations return ENOSYS rather than fake synchronization.
+WAIT_BITSET, requeue, PI and cross-process sharing are not implemented. The old
+241/242 affinity stubs remain unchanged. WAKE reads only its actual three
+arguments; WAIT reads its fourth timeout argument. No speculative native guard
+replacement or reproduction of the previously stopped proprietary-code task.
+
+Exactly seven product inputs differ from frozen271: CMake, sys.c, pthr.c,
+new futex.c/h and the two revision stamps. All other product-input hashes match.
+The native graphics allocations, four-frame retirement, uniform/pose fast paths,
+720x408/30 policy, authored timing/audio, save/input/UI and patch fingerprints
+retain their r271 bytes. New product code is ordinary compatibility C.
+
+Review and verification scope
+
+The actual loader contains67 compilation units:66C plus the Android asset C++
+adapter. All compile in production and diagnostics with no compiler warnings.
+All132 actual C compilation cases receive fresh GCC analyzer runs. The same
+two production/three diagnostic warnings remain as frozen267; none is in the
+changed system/thread/futex units. JNI's returned JavaDynArray owns its array;
+the shader rewrite transfers its replacement buffer through src_io after freeing
+the old buffer. Prior ownership fixtures remain in the fresh regression run.
+These existing analyzer messages are retained, not silently filtered away.
+
+Fresh108 host/final-linked-ARM suites pass against exact final product inputs and
+both ELF hashes. Two additional original native moving-animation mismatch suites
+pass12cases per build, preserving decoder continuation/output. The common uniform,
+array, byte-copy, pose, texture, buffer/framebuffer, save, IO, startup, JNI, shader,
+controls and UI component suites all pass. This is not a manual line-by-line proof
+of the proprietary engine or end-to-end gameplay acceptance.
+
+The new real-thread fixture checks400 release/admission races,24 simultaneous
+sleepers across two addresses, exact wake counts, wake-before-wait,200 timeout
+races, failed creation/signal/wait, interrupted wait and >71-minute chunking.
+The old adapter's immediate wait and fictitious INT_MAX wakes reproduce locally.
+Five fresh Linux ASan+UBSan runs cover this production C fixture. The broader
+host fixtures pass204 sanitizer executions and the UI/input fixtures pass30.
+These are finite component checks, not an endurance guarantee.
+
+Exact current diagnostic VPK was observed for60seconds in a new isolated copy
+of the existing PC Vita3K profile, with its assets/saves copied. No debugger
+input, GPU readback/color capture, original-profile edit or physical Vita use.
+The frame heartbeat advanced in retained samples; no unexpected
+process termination occurred before bounded shutdown. The loader milestone
+remained NATIVEINIT_CALL; first-frame evidence is not menu/chapter acceptance.
+Its boot-frame cap behavior is not a measurement of physical Vita gameplay FPS.
+The created emulator process was stopped and confirmed absent afterwards.
+
+Existing crash/performance evidence
+
+The retained r236-era core pair still identifies a bad LightProbeData index
+and mapped-heap corruption detected during a later graphics allocation. The
+former has an existing bounded guard; the earlier writer in the latter remains
+unidentified. Old source/core identities must not be presented as a new r271
+or r273 crash. Prior GPU lifetime/OOM/native timing fixes are preserved.
+The r265 recorded profile and r266 readback/capture audit do not justify another
+fence/vblank change or a universal30FPS claim. No fresh r271 physical crash core
+or matching scene trace was supplied in this request.
+
+Artifacts and remaining limits
+
+Frozen production/diagnostic VPKs and source: _AI_OUTPUTS/Codex/vpk/r273.
+Evidence: _AI_OUTPUTS/Codex/reviews/r273-stability.
+Shared tester: _AI_OUTPUTS/LATEST_SHARED/vpk/MCSM-1.50-r273-TESTER.vpk.
+Canonical finished-copy folder: D:\Мой диск\MCSM VITA.
+
+A preliminary r272 package was withheld before promotion: its gate hashed its
+own actively written packaging log. Its bytes are retained unchanged for audit.
+The final r273 gate excludes the active packaging/promotion logs and requires a
+separate post-package verification of every evidence hash before promotion.
+Fresh r273 tests and observation run against r273 source/ELFs.
+
+The gate binds current source, final ELFs, tests, analyzer diagnostics, sanitizer
+fixtures and the exact bounded emulator observation. Frozen271 remains intact.
+Local tester readiness can pass; whole-game release_ready remains false. All20
+feature groups retain PENDING end-to-end acceptance. Actual Vita crash freedom,
+sustained performance, long-session GPU/card behavior and full chapter/save/
+suspend/visual regression are unknown. This build does not claim perfection.

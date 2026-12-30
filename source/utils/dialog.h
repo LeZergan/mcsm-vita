@@ -27,11 +27,18 @@ char *get_ime_dialog_result(void);
 void mcsm_ime_begin(const char *initial);
 void mcsm_ime_begin_titled(const char *title, const char *initial);
 int mcsm_ime_is_active(void);
+/* Includes pending opens and compositor teardown; read by the input thread. */
+int mcsm_ime_blocks_input(void);
+int mcsm_ime_needs_compositing(void);
 int mcsm_ime_poll(char **out);
+/* Yes/no question over the running game; on_yes runs on the presenter thread. */
+void mcsm_ask(const char *text, void (*on_yes)(void));
 
 /* Engine virtual-keyboard bridge (drives the SAME Vita IME, but captures the result
  * for TTPlatform::GetVirtualKeyboardResult instead of injecting keys). */
 void mcsm_ime_begin_vkbd(const char *title, const char *initial);
+/* The same, for a sign-in address or code: no capitals or suggestions added. */
+void mcsm_ime_begin_account(const char *title);
 int mcsm_vkbd_finished(void);
 const char *mcsm_vkbd_result(int *cancelled);
 void mcsm_vkbd_reset(void);
@@ -39,6 +46,10 @@ void mcsm_vkbd_reset(void);
 int init_msg_dialog(const char *msg);
 
 int get_msg_dialog_result(void);
+
+/* Synchronous loader/graphics-init owner only, before game presentation starts.
+ * The themed CPU setup renderer is not a cross-thread runtime error takeover. */
+void fatal_loader_error(const char *fmt, ...) __attribute__((noreturn));
 
 void fatal_error(const char *fmt, ...) __attribute__((noreturn));
 

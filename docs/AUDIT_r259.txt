@@ -1,0 +1,61 @@
+MCSM 1.50 / r259 vertex attribute boundary guards
+2026-10-14
+==============================================
+
+Scope: local crash repairs. Native960x544/30, SELECT-only Minecraft-font settings,
+authored fidelity and earlier save/resource ownership fixes retained. Original
+engine/assets/saves/SDK/plugins unchanged. Frozen r250-r258 remain immutable.
+Vita access/testing remains deferred; this is a local candidate.
+
+Confirmed frozen-r258 failures
+-----------------------------
+glVertexAttrib4f(index67) overwrites the intrusive registry link after the424-byte
+native VAO prefix without a GL error. Large invalid indices in integer/float/
+pointer attribute queries read outside the object and fault. Enable/disable and
+divisor index256 aliases attribute0 through the native ARM shift operand. These
+are actual frozen linked ARM reproductions with modeled allocation/OS endpoints.
+They do not prove that the engine supplied invalid indices, or identify the earlier
+writer in the supplied chapter-load core.
+
+Repair
+------
+All eight scalar/vector generic setters, enable/disable, divisor and all three
+attribute query entrypoints validate the16-attribute index limit before native
+memory access. Null vector/query pointers, missing current VAO and unsupported
+query pnames fail before mutation. Generic setters reject missing, undersized,
+misaligned or out-of-range pool metadata before native cursor/value publication.
+Current-value queries reject missing native value storage before dereference.
+The r258 attribute-pointer argument and buffer-reference guards remain intact.
+
+Valid calls still execute the original pinned native attribute routines. No pool
+allocation, reservation, wrap policy, GPU retirement, float rewriting, draw count,
+enabled-state semantics or divisor policy is replaced. Guards use bounded checks
+and add no allocation, registry scan, GPU query, fence or sleep. The native424-byte
+VAO prefix and432-byte wrapper objects stay unchanged. Generic1/2/3 setters and
+three query functions are now exposed through the same guarded import/dlsym/egl
+table as existing4-component and mask/divisor functions; no unguarded export.
+This repair does not claim full GLES query/spec conformance.
+
+Validation
+----------
+tools/tests/arm_attribute_revision.py executes the frozen failures and final ARM
+instructions. All14 entrypoints reject six invalid indices without changing VAO,
+pool or output canaries. All eight valid setters match frozen bytes and softfp
+argument forwarding at indices0/15, including normal, exact-tail and wrapped pool
+reservations. Every supported native query pname matches enabled/disabled output.
+Null vector/output pointers, invalid pnames and invalid pool metadata are checked.
+The final engine import pointer table is checked against actual wrapper addresses.
+
+Required freeze gates:58 host/final-ARM suites, both64-C-unit analyzers with the
+same five reviewed baseline warnings, supplemental save/audio/texture/retirement/
+quality checks, data-builder tests and SELF/SFO/VPK/source integrity validation.
+Evidence: _AI_OUTPUTS/Codex/reviews/r259-attribute-boundaries.
+
+Remaining acceptance
+--------------------
+The originating corruption writer is still unidentified. Physical GPU lifetime,
+worker scheduling, main/chapter playthrough, full-scene OOM recovery, end-to-end
+choice-save carryover and FPS acceptance remain unproved. Empty cube/higher-mip/
+depth-zero texture paths still need audit. Native pool wrap/reuse and sampler
+correctness require further evidence. External installed Menu GPU test mod remains
+untouched. No all-crashes-fixed, never-crash or release-ready claim is established.
