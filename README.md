@@ -12,8 +12,8 @@ You need your own copy of the Android game; no game files are included.
 [Report a problem](../../issues/new?template=bug-report.yml) ·
 [Discord](https://discord.gg/spjFgQUGmE)
 
-**Status:** the source here is 2.0 and only partly tested on a Vita (see the
-[changelog](CHANGELOG.md)). The newest [download](../../releases) is still 1.11.
+**[Download 2.0](../../releases)** · only partly tested on a Vita so far, see the
+[changelog](CHANGELOG.md).
 
 ## What you need
 

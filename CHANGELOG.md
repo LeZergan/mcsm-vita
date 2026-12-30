@@ -4,7 +4,7 @@ Each entry says what changed and why. Nothing in an entry marked *untested* has
 been confirmed on a Vita yet. A report from the logging build is the fastest way
 to confirm a fix or reopen it.
 
-## 2.0 — unreleased
+## 2.0 — 2026-12-30
 
 Installs over 1.x with the same title ID and keeps saves, settings, mods and
 trophies. The items marked *untested* have not been checked on a Vita by themselves.
