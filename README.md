@@ -46,6 +46,9 @@ Tap the gear on the LiveArea, or hold **SELECT** while the game starts, to chang
 language, buttons and mods. Picture quality is set in a text file. Buttons, graphics
 profiles, mods and cloud saves are explained in the [guide](docs/GUIDE.md#settings).
 
+Optional mod: download `Evil_PlayStation.zip` from the [release page](../../releases) and
+copy it to `ux0:data/mcsm/mods`.
+
 ## Reporting a problem
 
 Make an empty folder `ux0:data/mcsm/logging`, play until it happens, close the game and

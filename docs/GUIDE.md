@@ -104,14 +104,16 @@ All of them aim for 30 FPS. Busy scenes can run below that.
 
 ## Mods
 
-Three mods are built in, each with its own switch on the Mods page:
+Two mods are built in, each with its own switch on the Mods page:
 
 - **MCSM Vita Essentials** — PlayStation buttons, bright quick-time prompts, and
   current player percentages (see below).
 - **MCSM Vita Optimisations** — a lighter Wither Storm for Episodes 3 and 4.
-- **Evil PlayStation**
 
-To add one, put its folder or its **ZIP** into `ux0:data/mcsm/mods` and start the
+**Evil PlayStation** is an optional download, `Evil_PlayStation.zip`, on the
+[release page](https://github.com/LeZergan/mcsm-vita/releases).
+
+To add a mod, put its folder or its **ZIP** into `ux0:data/mcsm/mods` and start the
 game. A loose `.ttarch2` file works too. New mods are on by default.
 
 - When two mods change the same file, the lower one in the list wins. **Square** and

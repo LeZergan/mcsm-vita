@@ -128,9 +128,9 @@ episode, a first install, long sessions and the new LiveArea.
   rejected as damaged.
 - **Plugins page.** Shows which plugins this Vita has and how to add the others.
 - **New LiveArea.** Tap the logo to play and the gear to open Settings. *Untested.*
-- **Three built-in mods**, each with its own switch: MCSM Vita Essentials, MCSM Vita
-  Optimisations and Evil PlayStation. If you changed your copy of one, it is kept as
-  "(old)", switched off. *First install untested.*
+- **Two built-in mods**, each with its own switch: MCSM Vita Essentials and MCSM Vita
+  Optimisations. If you changed your copy of one, it is kept as "(old)", switched off.
+  *First install untested.* Evil PlayStation is a separate download on the release page.
 
 ### The Interactive Archive
 
