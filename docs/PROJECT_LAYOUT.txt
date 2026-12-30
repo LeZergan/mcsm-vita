@@ -128,7 +128,7 @@ ORIGINAL DATA / REFERENCES — PRESERVED
 mcsm/                        Supplied Android libraries and existing data/reference.
 Minecraft-Story-Mode-v1-37-PowerVR-unlocked.apk  Original input.
 chapters/, chapters_vita_ready/, com.telltalegames.minecraft100/  Existing chapter inputs.
-_AI_GAME_DATA_CURRENT/, _AI_ASSET_WORK/, mcsm_progcache/  Existing prepared data/cache work.
+_AI_GAME_DATA_CURRENT/, _AI_ASSET_WORK/  Existing prepared data.
 new loading screen/, NEW VITA LIVERAEI ASS/, sce_sys/    Existing artwork/reference; active package uses extras/.
 tester kit USE THIS SHIT/, tester kit backup ...  Existing kits; not r245 output.
 port/, port_codex_work/, _refports/, ai port efforts/, efforts/, old clone/backup folders

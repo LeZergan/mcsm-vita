@@ -470,7 +470,7 @@ release says otherwise.
   BGRA subimage reductions reuse up to 2.5 MiB of scratch space.
 - **Shader caches from 1.10 and 1.11 still load.** The cache key comes from the
   patched shader source and the shader optimisation level, and neither has
-  changed, so progcache captures made with 1.10 stay valid.
+  changed.
 - From the review branch: shader and uniform lookups are indexed; symbol and import
   lookups use one bounded index; asset opens and directory reads allocate less;
   JNI method lookups are cached by ID; and disabled JNI logging costs nothing.
